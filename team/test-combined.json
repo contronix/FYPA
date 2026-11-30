@@ -3,7 +3,6 @@
   "testBranch": "test/combined",
   "deleteTestBranchFirst": true,
   "extraFeatureBranches": [
-    "feature/topology-rules-foundation",
-    "fix/repeat-local-rail-groups"
+    "feature/3d-component-models"
   ]
 }
