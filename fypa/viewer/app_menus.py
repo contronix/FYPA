@@ -1,4 +1,4 @@
-"""About dialog, log-file access, and the Help / recent-projects menus."""
+"""About dialog, log-file access, and the Help menu."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -15,13 +15,6 @@ from PySide6.QtWidgets import (
 )
 
 from fypa.viewer.assets import _load_app_icon, _load_fypa_fangs_pixmap
-from fypa.viewer.prefs import (
-    clear_recent_projects,
-    load_recent_projects,
-    recent_project_label,
-    recent_project_tooltip,
-)
-from fypa.viewer.project_open import _open_recent_project
 from fypa.viewer.theme import _T
 
 
@@ -39,11 +32,11 @@ _GITHUB_URL: str = "https://github.com/anarthrous-eda/FYPA"
 
 
 def _open_log_file(parent: QWidget) -> None:
-    """Help > Open Log — open FYPA's log file with the OS default handler.
+    """Help > Open Log - open FYPA's log file with the OS default handler.
 
     The path comes from :data:`fypa.cli._LOG_FILE`, which is anchored next to
     FYPA.exe in a PyInstaller build and in the source tree's ``log/`` folder
-    in a dev checkout — so this works identically either way."""
+    in a dev checkout - so this works identically either way."""
     try:
         from fypa.cli import _LOG_FILE
         log_path = Path(_LOG_FILE)
@@ -69,7 +62,7 @@ def _open_log_file(parent: QWidget) -> None:
 
 
 def _show_about_dialog(parent: QWidget) -> None:
-    """Help > About — a small themed dialog showing the version and a
+    """Help > About - a small themed dialog showing the version and a
     clickable link to the project's GitHub page."""
     try:
         from fypa.cli import __version__ as fypa_version
@@ -98,7 +91,7 @@ def _show_about_dialog(parent: QWidget) -> None:
     body = QLabel(
         "<div style='text-align:center;'>"
         f"<h2 style='color:{t['fg']}; margin:6px 0 0 0;'>FYPA</h2>"
-        f"<p style='color:{t['accent']}; margin:2px 0;'>Altium / Gerber PDN Analyser</p>"
+        f"<p style='color:{t['accent']}; margin:2px 0;'>{product_title_html(t)}</p>"
         f"<p style='color:{t['fg_muted']}; margin:2px 0;'>Version {fypa_version}</p>"
         f"<p style='margin:12px 0 2px 0;'>"
         f"<a href='{_GITHUB_URL}' style='color:{t['accent']};'>{_GITHUB_URL}</a>"
@@ -129,36 +122,18 @@ def _show_about_dialog(parent: QWidget) -> None:
 
 
 
-def _build_recent_projects_menu(file_menu, window) -> None:
-    """Add File > Recent Projects to *file_menu* (shared by launcher + viewer)."""
-    recent_menu = file_menu.addMenu("Recent &Projects")
+def product_title_html(t: dict) -> str:
+    """``Altium / Gerber / KiCad (beta) PDN Analyser`` as rich text, the
+    "(beta)" set small and dimmed so it reads as a qualifier on KiCad rather
+    than part of the name. Shared by the start window and About.
 
-    def _populate() -> None:
-        recent_menu.clear()
-        # No existence pruning here: Path.exists() on a dead network share
-        # can block for seconds, and this runs on the GUI thread every time
-        # the menu opens. Stale entries are dropped when opening them fails.
-        entries = load_recent_projects()
-        if not entries:
-            empty = recent_menu.addAction("(none)")
-            empty.setEnabled(False)
-            return
-        for entry in entries:
-            # Parent to the menu, not the window — QMenu.clear() only
-            # deletes actions it owns, so window-parented actions would
-            # accumulate on every menu open.
-            act = QAction(recent_project_label(entry), recent_menu)
-            act.setStatusTip(recent_project_tooltip(entry))
-            act.triggered.connect(
-                lambda checked=False, e=entry: _open_recent_project(window, e)
-            )
-            recent_menu.addAction(act)
-        recent_menu.addSeparator()
-        clear_act = QAction("Clear Recent Projects", recent_menu)
-        clear_act.triggered.connect(lambda: (clear_recent_projects(), _populate()))
-        recent_menu.addAction(clear_act)
-
-    recent_menu.aboutToShow.connect(_populate)
+    ``<small>``, not a ``font-size`` on the span: inside an ``<h2>`` Qt's rich
+    text ignores an explicit font size (pt or keyword) but honours the
+    relative ``<small>``.
+    """
+    return ("Altium / Gerber / KiCad"
+            f"<small><span style='font-weight:normal; color:{t['fg_dim']};'>"
+            "&nbsp;(beta)</span></small> PDN Analyser")
 
 
 
@@ -169,6 +144,34 @@ def _build_help_menu(window) -> None:
     Shared by :class:`LauncherWindow` and :class:`PdnViewer` so both show
     the same Help entries immediately after their File menu."""
     help_menu = window.menuBar().addMenu("&Help")
+
+    # Viewer only: the routes it offers act on an open design.
+    if hasattr(window, "_topology_run_autosetup"):
+        setup = QAction("&Set up sources and sinks…", window)
+        setup.setStatusTip(
+            "The ways to define where power enters the board and where it "
+            "is drawn: in Altium, on the board, Auto setup or Manual setup.")
+
+        def _open_setup() -> None:
+            from fypa.viewer.setup_chooser import open_setup_chooser
+            open_setup_chooser(window)
+
+        setup.triggered.connect(_open_setup)
+        help_menu.addAction(setup)
+
+        review = QAction("&Review saved setup…", window)
+        review.setStatusTip(
+            "Decide what to do with saved setup entries this version of the "
+            "design no longer matched: move each to a part, keep it for the "
+            "next import, or remove it.")
+
+        def _open_review() -> None:
+            from fypa.viewer.setup_restore import open_setup_review
+            open_setup_review(window)
+
+        review.triggered.connect(_open_review)
+        help_menu.addAction(review)
+        help_menu.addSeparator()
 
     open_log = QAction("Open &Log", window)
     open_log.setStatusTip(

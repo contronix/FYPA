@@ -7,6 +7,20 @@ from fypa.viewer.overlays import _EDITOR_SCHDOC
 from fypa.viewer.session import _viewer_has_adaptive_smps
 from fypa.viewer.theme import _T
 from fypa.viewer.widgets import _esc
+from fypa.worst_case import range_text
+
+
+def _editor_range_text(ed) -> str:
+    """An editor SOURCE / REGULATOR's output range for the summary - its
+    tolerance as typed, or ``"3.135–3.465 V"``; ``""`` when it has none."""
+    if getattr(ed, "role", None) not in ("SOURCE", "REGULATOR"):
+        return ""
+    tol = getattr(ed, "v_tol", None)
+    if tol:
+        return f"±{tol}" if tol[0].isdigit() else str(tol)
+    return range_text({"value": ed.voltage,
+                       "v_min": getattr(ed, "v_min", None),
+                       "v_max": getattr(ed, "v_max", None)})
 
 
 class _AttachedPdnMixin:
@@ -14,7 +28,7 @@ class _AttachedPdnMixin:
 
     # --- Attached-PDN summary (copper selection) ---------------------------
     #
-    # Clicking copper answers "what is on this rail?" — the panel lists every
+    # Clicking copper answers "what is on this rail?" - the panel lists every
     # source / sink / regulator / series element coupling into the selected
     # net's connected group, with the value the solve uses for it.
 
@@ -37,7 +51,7 @@ class _AttachedPdnMixin:
 
     @staticmethod
     def _terminal_nets(term: dict | None) -> set[str]:
-        """Every net a metadata directive terminal couples to — the net it
+        """Every net a metadata directive terminal couples to - the net it
         asked for plus the nets of the pads it resolved to. Empty for an
         ideal 0 V return, which owns no copper."""
         if not term or term.get("ideal_return"):
@@ -52,13 +66,13 @@ class _AttachedPdnMixin:
         return nets
 
     def _net_attachment_rows(self, net: str) -> list[dict]:
-        """PDN elements coupling into ``net``'s connected group — one row
+        """PDN elements coupling into ``net``'s connected group - one row
         per source / sink / regulator / series element, carrying the
         terminal(s) that land on the group and the element's headline
         value (V for a source, A for a sink, ohms for a series element).
 
-        Both directive lists are read — solved directives from the last
-        run's metadata and the project's own editor directives — with the
+        Both directive lists are read - solved directives from the last
+        run's metadata and the project's own editor directives - with the
         same de-dupe the rail-load sum uses (see :meth:`_rail_sink_load`):
         a schematic directive an editor directive overrides is dropped,
         and an editor directive that survived a re-solve is owned by the
@@ -74,8 +88,8 @@ class _AttachedPdnMixin:
         from fypa.topology import format_directive_value
 
         directives = (self.metadata or {}).get("directives") or []
-        # Editor directives the last solve actually applied — the rest are
-        # still pending a Resolve, and say so in the panel.
+        # Editor directives the last solve actually applied - the rest are
+        # still pending a Solve, and say so in the panel.
         solved_editor = {d.get("designator") for d in directives
                          if d.get("schdoc") == _EDITOR_SCHDOC}
         overridden = self._overridden_designators()
@@ -108,6 +122,8 @@ class _AttachedPdnMixin:
                 "value": format_directive_value(d),
                 "terminals": hits,
                 "min_voltage": d.get("min_voltage"),
+                "max_voltage": d.get("max_voltage"),
+                "range": range_text(d),
                 "ref": ("component", des) if des else None,
                 "pending": False,
             })
@@ -115,16 +131,20 @@ class _AttachedPdnMixin:
         if self._project is not None:
             for ed in self._project.editor_directives:
                 # A single-net SOURCE / SINK returns through an ideal 0 V
-                # node, not through copper — only its P terminal can land
+                # node, not through copper - only its P terminal can land
                 # on the selected group.
                 two_net = (not ed.single_net) or ed.role == "SERIES"
-                terms = [("P", ed.p_net)]
-                if two_net:
-                    terms.append(("N", ed.n_net))
+                if ed.role == "REGULATOR":
+                    terms = [("OUT_P", ed.p_net), ("OUT_N", ed.n_net),
+                             ("IN_P", ed.in_p_net), ("IN_N", ed.in_n_net)]
+                else:
+                    terms = [("P", ed.p_net)]
+                    if two_net:
+                        terms.append(("N", ed.n_net))
                 hits = [name for name, n in terms if n and n in group]
                 if not hits:
                     continue
-                if ed.role == "SOURCE":
+                if ed.role in ("SOURCE", "REGULATOR"):
                     value, unit = ed.voltage, "V"
                 elif ed.role == "SINK":
                     value, unit = ed.current, "A"
@@ -133,12 +153,15 @@ class _AttachedPdnMixin:
                 ed_id = getattr(ed, "id", "") or ""
                 rows.append({
                     "role": ed.role,
-                    "label": ed.designator or f"free {ed_id[:6]}",
+                    "label": (getattr(ed, "name", None) or ed.designator
+                              or f"free {ed_id[:6]}"),
                     "value": (format_directive_value(
                         {"role": ed.role, "value": value, "unit": unit})
                         if value is not None else ""),
                     "terminals": hits,
                     "min_voltage": getattr(ed, "min_voltage", None),
+                    "max_voltage": getattr(ed, "max_voltage", None),
+                    "range": _editor_range_text(ed),
                     "ref": (("component", ed.designator)
                             if ed.kind == "component" and ed.designator
                             else ("free", ed_id)),
@@ -152,7 +175,7 @@ class _AttachedPdnMixin:
 
     def _net_summary_html(self, net: str) -> str:
         """Rich-text block listing what is attached to the selected copper
-        — one line per element (role glyph, name, terminal, value), the
+        - one line per element (role glyph, name, terminal, value), the
         rail's total sink load, and a pending tag for editor directives the
         current solve hasn't applied yet."""
         if not net or net == "(none)":
@@ -163,7 +186,7 @@ class _AttachedPdnMixin:
         rows = self._net_attachment_rows(net)
         head = "<b>Attached PDN elements</b>"
         if not rows:
-            return (f"{head}<br><span style='color:{muted};'>None — no "
+            return (f"{head}<br><span style='color:{muted};'>None - no "
                     "source, sink or series element couples into this "
                     "net.</span>")
 
@@ -180,7 +203,10 @@ class _AttachedPdnMixin:
 
         cells = []
         for r in rows[:self._ATTACH_MAX_ROWS]:
-            style = self._ROLE_MARKER_STYLE.get(r["role"], {})
+            # A regulator shows the end it has on this net: ▲ where the net
+            # is its output, ▼ where it is its input.
+            style = self._ROLE_MARKER_STYLE.get(
+                self._marker_style_key(r["role"], r.get("terminals")), {})
             glyph = self._LEGEND_GLYPHS.get(style.get("symbol", ""), "\u25cf")
             color = style.get("color", t["fg"])
             label = _esc(r["label"])
@@ -189,10 +215,16 @@ class _AttachedPdnMixin:
                         or self._component_record(ref[1]) is not None):
                 label = (f"<a href='sel:{_esc(ref[0])}:{_esc(str(ref[1]))}' "
                          f"style='color:{t['fg']};'>{label}</a>")
-            value = _esc(r["value"] or "\u2014")
+            value = _esc(r["value"] or "-")
+            if r.get("range"):
+                value += (f" <span style='color:{muted};'>"
+                          f"{_esc(r['range'])}</span>")
             if r.get("min_voltage") is not None:
                 value += (f" <span style='color:{muted};'>&ge;"
                           f"{float(r['min_voltage']):.4g}&nbsp;V</span>")
+            if r.get("max_voltage") is not None:
+                value += (f" <span style='color:{muted};'>&le;"
+                          f"{float(r['max_voltage']):.4g}&nbsp;V</span>")
             if r.get("pending"):
                 value += f" <span style='color:{muted};'>*</span>"
             cells.append(
@@ -215,7 +247,7 @@ class _AttachedPdnMixin:
         if hidden > 0:
             foot.append(f"+ {hidden} more not shown")
         if any(r.get("pending") for r in rows):
-            foot.append("* pending \u2014 press Resolve")
+            foot.append("* pending - press Solve")
 
         html = (f"{head} <span style='color:{muted};'>"
                 f"{' &middot; '.join(bits)}</span>"
@@ -292,7 +324,7 @@ class _AttachedPdnMixin:
         if kind == "copper" and sel and not unnamed_copper:
             self._editor_hint.setText(
                 f"Copper net <b>{_esc(sel.get('net', '') or '')}</b> "
-                "selected — connected copper is highlighted. Select a "
+                "selected - connected copper is highlighted. Select a "
                 "component or drop a free marker to add a source / sink."
             )
         elif not has_form:
@@ -310,7 +342,25 @@ class _AttachedPdnMixin:
                         "net attachment summary failed")
             summary.setText(html)
             summary.setVisible(bool(html))
-        # The net inventory table is the "idle" view — show it only in
+        # Copper selection: the same primitive-properties form viewer mode
+        # shows (kind / polygon pour, net, layer, geometry), below the
+        # attached-PDN summary. Only touched in editor mode - in viewer mode
+        # the host is owned by _select_copper_primitive. Not repopulated
+        # while a Tab expansion of this selection is showing its group
+        # summary, so an unrelated panel refresh doesn't undo it.
+        if self._editor_mode:
+            hit = sel.get("hit") if kind == "copper" and sel else None
+            if hit is not None:
+                tab = self._tab_expand
+                if not (tab and tab["seed"] is sel and tab["level"]):
+                    try:
+                        self._populate_copper_props_form(hit)
+                    except Exception:
+                        logging.getLogger(__name__).exception(
+                            "copper properties form failed")
+                        hit = None
+            self._copper_props_host.setVisible(hit is not None)
+        # The net inventory table is the "idle" view - show it only in
         # editor mode with nothing selected, so a component / marker /
         # copper selection gives its form (or hint) the full panel.
         if hasattr(self, "_net_table"):
@@ -322,8 +372,8 @@ class _AttachedPdnMixin:
         self._sync_marker_buttons()
 
     _MARKER_TIPS: dict = {
-        "SOURCE": "Drop a free SOURCE (S) — click, then click copper",
-        "SINK": "Drop a free SINK (L) — click, then click copper",
+        "SOURCE": "Drop a free SOURCE (S) - click, then click copper",
+        "SINK": "Drop a free SINK (L) - click, then click copper",
     }
     _MARKER_TIP_DISABLED = (
         "At least one piece of copper needs a net name in the project "
@@ -332,7 +382,7 @@ class _AttachedPdnMixin:
 
     def _design_has_named_copper(self) -> bool:
         """True iff the board carries at least one piece of copper with
-        a real net name — either named at extract time (Altium nets,
+        a real net name - either named at extract time (Altium nets,
         Gerber pours with apertures resolved to a net) or via a user
         :class:`~fypa.project_file.CopperName` rename. Free markers
         anchor to a net, so the SOURCE / SINK overlay buttons stay
@@ -384,7 +434,7 @@ class _AttachedPdnMixin:
         """Arm 'drop a free <role> marker on the next viewport click'.
         Clicking the same button again disarms it."""
         if not self._design_has_named_copper():
-            # Defensive — the button is disabled in this state, but a
+            # Defensive - the button is disabled in this state, but a
             # programmatic call still shouldn't arm a placement that
             # can't succeed.
             self._editor_pending_marker = None
@@ -404,25 +454,21 @@ class _AttachedPdnMixin:
         """Force-flag the displayed solve as stale (used at viewer load
         when the loaded solve pre-dates the project's editor directives).
         Editor / settings dirty flags can independently extend
-        staleness — see :meth:`_refresh_solve_stale_overlay`."""
+        staleness - see :meth:`_refresh_solve_stale_overlay`."""
         self._initial_solve_stale = bool(stale)
         self._refresh_solve_stale_overlay()
 
     def _mark_awaiting_first_solve(self) -> None:
-        """Stub loaded with design info but no FEM run yet — show ↻ Solve."""
+        """Stub loaded with design info but no FEM run yet - Solve is on."""
         self._awaiting_first_solve = True
         self._set_solve_stale(True)
 
-    def _stub_action_word(self) -> str:
-        """Button / hint label for the next FEM run from a stub viewer."""
-        return "Solve" if self._awaiting_first_solve else "Resolve"
-
     def _refresh_solve_stale_overlay(self) -> None:
-        """Recompute ``_solve_stale`` and refresh the solve / adaptive overlay."""
+        """Recompute ``_solve_stale`` and refresh the Solve button, the
+        adaptive-gain box and the tab strip's results state."""
         self._solve_stale = (bool(self._project_dirty)
                              or bool(self._settings_dirty)
                              or bool(self._initial_solve_stale))
-        visible = self._solve_overlay_visible()
         has_smps = _viewer_has_adaptive_smps(
             getattr(self, "metadata", None),
             getattr(self, "_loaded_project", None),
@@ -445,40 +491,131 @@ class _AttachedPdnMixin:
                     "using the solved input voltage (includes SERIES and "
                     "copper IR drop). LDO regulators are unaffected."
                 )
-        rbtn = getattr(self, "_resolve_btn", None)
-        if rbtn is not None:
-            rbtn.setVisible(visible)
-            if visible:
-                enabled = self._resolve_button_enabled()
-                rbtn.setEnabled(enabled)
-                solveable = enabled or self._has_solveable_directives()
-                if self._awaiting_first_solve:
-                    rbtn.setText("↻  Solve")
-                    rbtn.setToolTip(
-                        "Run the FEM solver on the loaded design"
-                        if solveable else self._NOTHING_TO_SOLVE_TIP
-                    )
-                else:
-                    rbtn.setText("↻  Resolve")
-                    if enabled:
-                        rbtn.setToolTip(
-                            "Re-run the solver with the current editor "
-                            "changes and settings applied"
-                        )
-                    elif not solveable:
-                        rbtn.setToolTip(self._NOTHING_TO_SOLVE_TIP)
-                    else:
-                        rbtn.setToolTip(
-                            "Check Adaptive SMPS gain to re-solve, or edit "
-                            "directives / settings"
-                        )
-            self._position_editor_overlays()
+        self._refresh_solve_button()
+        self._position_editor_overlays()
+        refresh_strip = getattr(self, "_refresh_tab_strip_state", None)
+        if refresh_strip is not None:
+            refresh_strip()
+
+    # --- the Solve button -----------------------------------------------------
+    #
+    # One button for the whole window, pinned at the right-hand end of the
+    # tab row so it is in the same place on every tab. Always there and
+    # always called Solve: green when there is something to solve, greyed
+    # with a tooltip that says why when there is not.
+
+    _SOLVE_GREEN = "#2ca92c"
+    _SOLVE_WIDTH_SCALE = 1.5
+
+    def _build_solve_button(self):
+        from PySide6.QtCore import QSize, Qt
+        from PySide6.QtWidgets import QPushButton
+
+        btn = QPushButton("Solve")
+        btn.setObjectName("fypaSolveButton")
+        btn.setIconSize(QSize(18, 18))
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFocusPolicy(Qt.NoFocus)
+        btn.setEnabled(False)
+        btn.clicked.connect(lambda _checked=False: self._on_solve_requested())
+        self._solve_btn = btn
+        self._restyle_solve_button()
+        # Half as wide again as the text and icon need, so the window's main
+        # action stands out in the tab row; the label stays centred.
+        btn.setFixedWidth(round(btn.sizeHint().width() * self._SOLVE_WIDTH_SCALE))
+        return btn
+
+    def _restyle_solve_button(self) -> None:
+        """Theme the Solve button (build time and a live theme switch)."""
+        btn = getattr(self, "_solve_btn", None)
+        if btn is None:
+            return
+        from fypa.viewer.assets import _solve_icon
+        from fypa.viewer.theme import _T
+
+        t = _T()
+        green = self._SOLVE_GREEN
+        # A fixed "go" green (not a theme token) so Solve reads as the
+        # thing to press in both themes.
+        btn.setIcon(_solve_icon(green, t["bg"], t["fg_dim"]))
+        btn.setStyleSheet(
+            "QPushButton#fypaSolveButton {{ border: 1px solid {green};"
+            "  border-radius: 6px; padding: 4px 14px 4px 8px;"
+            "  font-weight: bold; background-color: {bg}; color: {green}; }}"
+            "QPushButton#fypaSolveButton:hover:enabled {{"
+            "  background-color: {hover}; }}"
+            "QPushButton#fypaSolveButton:pressed {{"
+            "  background-color: {green}; color: {bg}; }}"
+            "QPushButton#fypaSolveButton:disabled {{ color: {dim};"
+            "  border-color: {dim}; }}"
+            .format(green=green, bg=t["bg"], hover=t["bg_hover"],
+                    dim=t["fg_dim"]))
+
+    def _solve_button_state(self) -> tuple[bool, str]:
+        """``(enabled, tooltip)`` for the Solve button."""
+        if not self._has_design_to_solve():
+            return False, ("This result isn't linked to a design, so there "
+                           "is nothing to solve it from.")
+        enabled = bool(self._resolve_button_enabled())
+        solveable = self._has_solveable_directives()
+        if enabled and not solveable:
+            tip = ("Rebuild the design with the Bridges-tab changes "
+                   "(nothing to solve yet: the design needs a SOURCE "
+                   "and a SINK on the same rail)")
+        elif enabled and self._awaiting_first_solve:
+            tip = "Run the solver on the loaded design"
+        elif enabled:
+            tip = ("Run the solver again with the current setup and "
+                   "settings")
+        elif not solveable:
+            tip = self._NOTHING_TO_SOLVE_TIP
+        else:
+            tip = ("The result is up to date. Change the setup or a "
+                   "setting, or check Adaptive SMPS gain, to solve again.")
+        return enabled, tip + (" (F5)" if enabled else "")
+
+    def _refresh_solve_button(self) -> None:
+        btn = getattr(self, "_solve_btn", None)
+        if btn is None:
+            return
+        try:
+            enabled, tip = self._solve_button_state()
+        except Exception:  # noqa: BLE001 - a window without editor state
+            enabled, tip = False, ""
+        btn.setEnabled(enabled)
+        btn.setToolTip(tip)
+
+    def _on_solve_requested(self) -> None:
+        """The Solve button, File > Solve and F5."""
+        # The Topology part sidebar shows the result being replaced.
+        if (self.tabs.currentIndex() == getattr(self, "_topology_tab_index", -1)
+                and hasattr(self, "_topology_close_sidebar")):
+            self._topology_close_sidebar()
+        self._on_resolve_clicked()
 
     def _mark_project_dirty(self) -> None:
         """Record that an editor edit happened: the project file is now
         out of date and a re-solve is needed."""
         self._project_dirty = True
         self._refresh_solve_stale_overlay()
+        self._invalidate_topology()
+        # Keep the setup saved beside the design (fypa.setup_sidecar).
+        from fypa.viewer.setup_restore import schedule_setup_save
+        schedule_setup_save(self)
+
+    def _mark_project_names_dirty(self) -> None:
+        """Record a project change that needs saving but leaves the solve
+        valid - e.g. auto-minted names for no-net copper, which no
+        directive uses yet. Unlike :meth:`_mark_project_dirty` it doesn't
+        enable Solve; a later edit that puts a directive on that copper
+        marks the project dirty itself."""
+        self._display_dirty = True
+        self._invalidate_topology()
+        from fypa.viewer.setup_restore import schedule_setup_save
+        schedule_setup_save(self)
+
+    def _invalidate_topology(self) -> None:
+        """Refresh the Topology tab now if it's showing, else on next visit."""
         if getattr(self, "_topology_view", None) is not None:
             tab_idx = getattr(self, "_topology_tab_index", -1)
             if self.tabs.currentIndex() == tab_idx:

@@ -1,6 +1,6 @@
 """Multi-select support for editor-mode PDN markers.
 
-Pure logic, no Qt — the marquee hit-test and the "shared value vs ``*``"
+Pure logic, no Qt - the marquee hit-test and the "shared value vs ``*``"
 field merge are the two pieces worth testing on their own, so they live
 here rather than inside :class:`~fypa.altium_viewer.PdnViewer`.
 
@@ -21,6 +21,7 @@ __all__ = [
     "MIXED",
     "MarqueeCandidate",
     "MULTI_SINK_FIELDS",
+    "MULTI_SOURCE_FIELDS",
     "common_fields",
     "marquee_select",
     "merge_values",
@@ -52,12 +53,21 @@ MIXED = _Mixed()
 
 # The :class:`~fypa.project_file.EditorDirective` fields a multi-sink edit
 # is allowed to write. Deliberately excludes the per-part pad lists
-# (``p_pins`` / ``n_pins`` / ``p_des`` / ``n_des``) — pushing one pad list
-# across several different footprints is never what the user means — and
+# (``p_pins`` / ``n_pins`` / ``p_des`` / ``n_des``) - pushing one pad list
+# across several different footprints is never what the user means - and
 # ``anchor_xy`` / ``layer``, which are per-marker geometry.
 MULTI_SINK_FIELDS: tuple[str, ...] = (
     "current",
     "min_voltage",
+    "single_net",
+    "p_net",
+    "n_net",
+)
+
+# The same for a multi-source edit: Voltage in place of Current, and no
+# Min V (a SOURCE sets the rail; it has no minimum to check).
+MULTI_SOURCE_FIELDS: tuple[str, ...] = (
+    "voltage",
     "single_net",
     "p_net",
     "n_net",
@@ -68,7 +78,7 @@ MULTI_SINK_FIELDS: tuple[str, ...] = (
 class MarqueeCandidate:
     """One marquee-selectable marker, as the viewport actually draws it.
 
-    ``points`` holds every glyph position for the marker in world mm — a
+    ``points`` holds every glyph position for the marker in world mm - a
     free marker has one, a component-bound directive has one per pad on
     its net(s). ``key`` identifies the underlying object: ``("directive",
     id)`` for an editor directive, ``("schematic", designator)`` for a
@@ -100,7 +110,7 @@ def points_enclosed(points: Sequence[tuple[float, float]],
     Full enclosure, not touching: a component sink glyphs at each of its
     pads, and clipping one corner pad of a large connector should not drag
     the whole sink into the selection. An empty point list is never
-    enclosed — a marker with nothing drawn isn't on screen to select.
+    enclosed - a marker with nothing drawn isn't on screen to select.
     """
     if not points:
         return False
@@ -131,7 +141,7 @@ def merge_values(values: Iterable[Any]) -> Any:
     for v in it:
         # ``isinstance`` guard because ``1.0 == True`` in Python: a bool
         # field and a numeric field that happen to compare equal are still
-        # a disagreement. An int / float pair is *not* — a project file
+        # a disagreement. An int / float pair is *not* - a project file
         # round-trip can hand back ``1`` where another sink holds ``1.0``,
         # and flagging that as ``*`` would be a lie.
         if isinstance(v, bool) != isinstance(first, bool):

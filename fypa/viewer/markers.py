@@ -5,6 +5,7 @@ import math
 import numpy as np
 from PySide6.QtGui import QColor
 
+from fypa.viewer import copper_tris as _copper_tris
 from fypa.viewer.display import (
     _build_cmap_lut,
     _build_neutral_cmap_lut,
@@ -12,6 +13,7 @@ from fypa.viewer.display import (
     _VOLTAGE_DROP_MODE,
 )
 from fypa.viewer.mesh_geometry import _sample_cmap_lut
+from fypa.viewer.overlays import _clean_closed_ring
 from fypa.viewer.widgets import _transparency_alpha
 
 
@@ -20,29 +22,67 @@ class _MarkerOverlayMixin:
 
     # --- Directive-pin overlay -----------------------------------------------
 
-    # Marker style per role — colours stand out against the viridis heatmap
+    # Marker style per role - colours stand out against the viridis heatmap
     # AND on the dark viewbox background. ``symbol`` is a pyqtgraph marker
     # name (one of 'o', 's', 't', 'd', 'star', '+', 'x', 'p', 'h', 't1' …).
     # NOTE: keys match the role string produced by
-    # fypa.altium.loader.build_solve_metadata() — that strips the trailing "Spec"
+    # fypa.altium.loader.build_solve_metadata() - that strips the trailing "Spec"
     # off the dataclass name and uppercases it (so ResistorSpec → RESISTOR).
     # Keyed by the role string seen in the relevant context: solved
     # directives carry the Spec class name (``RESISTOR`` for a SERIES
-    # element — see fypa.altium.loader), while editor directives carry the
+    # element - see fypa.altium.loader), while editor directives carry the
     # ``EDITOR_ROLES`` name (``SERIES``). Both keys map to the same style.
     _ROLE_MARKER_STYLE: dict[str, dict] = {
         "SOURCE":    {"symbol": "tri_up",   "color": "#ff3030", "size": 18, "label": "SOURCE"},
         "SINK":      {"symbol": "tri_down", "color": "#3aa8ff", "size": 16, "label": "SINK"},
         "RESISTOR":  {"symbol": "s",        "color": "#3aff8a", "size": 12, "label": "SERIES"},
         "SERIES":    {"symbol": "s",        "color": "#3aff8a", "size": 12, "label": "SERIES"},
-        "REGULATOR": {"symbol": "d",        "color": "#ff66ff", "size": 14, "label": "REGULATOR"},
-        # A link FYPA shorted on its own (Net Tie, 0 Ω resistor, jumper).
-        # Same square as SERIES because that is what it is electrically, but
-        # a dimmer green and its own legend row so it reads as inferred
-        # rather than annotated, and can be toggled independently.
-        "AUTO_BRIDGE": {"symbol": "s",      "color": "#1f9c5a", "size": 12,
-                        "label": "SERIES (auto)"},
+        # A regulator as drawn on the Board: magenta says "regulator", the
+        # triangle says which way the current goes, as it does for SOURCE /
+        # SINK - up on the output pins (it supplies that rail), down on the
+        # input pins (it loads that one). The plain diamond is a return pin
+        # the output and the input share (the usual single ground), which
+        # belongs to neither end; it is also the fallback for a context
+        # with no terminal to go on. Each has its own legend row. See
+        # _marker_style_key.
+        "REGULATOR": {"symbol": "d",        "color": "#ff66ff", "size": 14, "label": "REG RETURN"},
+        "REGULATOR_OUT": {"symbol": "tri_up",   "color": "#ff66ff", "size": 14,
+                          "label": "REG OUT"},
+        "REGULATOR_IN":  {"symbol": "tri_down", "color": "#ff66ff", "size": 14,
+                          "label": "REG IN"},
+        # A link FYPA shorted on its own (Net Tie, 0 Ω resistor, jumper, or
+        # anything under the 0.9 mΩ merge threshold). The two nets are merged
+        # into one, so it is not a SERIES element: same name and grey as the
+        # Topology tab's BRIDGE chip, the square shape because it still sits
+        # between two pads, and its own legend row so it can be toggled.
+        "AUTO_BRIDGE": {"symbol": "s",      "color": "#7a8494", "size": 12,
+                        "label": "BRIDGE"},
     }
+
+    @staticmethod
+    def _marker_style_key(role: str, terminals=()) -> str:
+        """Key into :attr:`_ROLE_MARKER_STYLE` for a directive's marker on
+        the given terminal(s).
+
+        Only a REGULATOR depends on the terminal: ``OUT_*`` draws as
+        REGULATOR_OUT and ``IN_*`` as REGULATOR_IN, the return pins taking
+        their side's glyph. Given several terminals (the ones a regulator
+        has on one net), the P side decides; with only returns to go on -
+        typically OUT_N and IN_N sharing GND - or none, it stays the plain
+        REGULATOR."""
+        if role != "REGULATOR":
+            return role
+        if isinstance(terminals, str):
+            terminals = (terminals,)
+        names = set(terminals or ())
+        sides = {n.split("_", 1)[0] for n in names if n.endswith("_P")}
+        if not sides:
+            sides = {n.split("_", 1)[0] for n in names}
+        if sides == {"OUT"}:
+            return "REGULATOR_OUT"
+        if sides == {"IN"}:
+            return "REGULATOR_IN"
+        return "REGULATOR"
 
     # --- Directive-pin marker + legend overlay -----------------------------
 
@@ -68,7 +108,7 @@ class _MarkerOverlayMixin:
         Layer outlines (gated by ``_outlines_btn``) trace each visible
         (layer, net) shape in the physical layer's swatch colour. Stub
         outlines (same gate, same colour) trace the no-current copper
-        pieces that the FEM filter excluded — these aren't in
+        pieces that the FEM filter excluded - these aren't in
         ``layer_probes`` because there's no FEM solution for them, so we
         walk ``metadata['stubs']`` separately.
 
@@ -82,35 +122,54 @@ class _MarkerOverlayMixin:
         thickness = self._COPPER_THICKNESS_MM if in_3d else 0.0
         pos_chunks: list[np.ndarray] = []
         col_chunks: list[np.ndarray] = []
+        # Per-vertex (value, weight) for the relief-view lift, parallel to
+        # pos_chunks. Pushed only while relief is on; see set_outlines.
+        rel_chunks: list[np.ndarray] = []
+        relief_on = self._gl_viewer.relief_z_span() > 0.0
+        # Via Current relief lifts the via poles, not the copper (its values
+        # are zeroed): the outlines stay on the flat copper.
+        lift_outlines = relief_on and (
+            self.mode_combo.currentText() != _VIA_CURRENT_MODE)
 
         def _emit(segs_xy: np.ndarray, z_top: float,
-                  rgb: np.ndarray) -> None:
+                  rgb: np.ndarray,
+                  values: np.ndarray | None = None) -> None:
+            """``values`` (gl-scaled, one per vertex) lifts the outline
+            with the relief surface; ``None`` keeps it flat."""
             if segs_xy.size == 0:
                 return
-            segs_top = np.empty((segs_xy.shape[0], 3), dtype=np.float32)
-            segs_top[:, :2] = segs_xy
-            segs_top[:, 2] = z_top
-            pos_chunks.append(segs_top)
-            col_chunks.append(np.broadcast_to(rgb,
-                                              (segs_xy.shape[0], 3)).copy())
+            n = segs_xy.shape[0]
+            rel = np.zeros((n, 2), dtype=np.float32)
+            if values is not None:
+                rel[:, 0] = values
+                rel[:, 1] = 1.0
+            faces = [z_top]
             if thickness > 0.0:
-                segs_bot = np.empty((segs_xy.shape[0], 3), dtype=np.float32)
-                segs_bot[:, :2] = segs_xy
-                segs_bot[:, 2] = z_top - thickness
-                pos_chunks.append(segs_bot)
-                col_chunks.append(
-                    np.broadcast_to(rgb, (segs_xy.shape[0], 3)).copy()
-                )
+                faces.append(z_top - thickness)
+            for z in faces:
+                segs = np.empty((n, 3), dtype=np.float32)
+                segs[:, :2] = segs_xy
+                segs[:, 2] = z
+                pos_chunks.append(segs)
+                col_chunks.append(np.broadcast_to(rgb, (n, 3)).copy())
+                rel_chunks.append(rel)
 
         if self._outlines_btn.isOn():
             for lp in layer_probes:
-                segs = lp.get("outline_segments")
-                if segs is None or segs.size == 0:
-                    continue
                 phys = lp.get("physical", "")
                 qc = QColor(self._layer_color_for(phys))
                 rgb = np.array([qc.redF(), qc.greenF(), qc.blueF()],
                                dtype=np.float32)
+                if lift_outlines:
+                    # Relief view: trace the mesh's own boundary edges,
+                    # whose ends carry the exact values the surface is
+                    # lifted by, so the outline rides the copper edge.
+                    segs, vals = self._relief_outline_segments(lp)
+                    _emit(segs, self._layer_z_for(phys), rgb, vals)
+                    continue
+                segs = lp.get("outline_segments")
+                if segs is None or segs.size == 0:
+                    continue
                 _emit(segs, self._layer_z_for(phys), rgb)
 
             # Stub copper has no FEM solution and is absent from
@@ -143,15 +202,46 @@ class _MarkerOverlayMixin:
                         qc = QColor(self._layer_color_for(phys))
                         rgb = np.array([qc.redF(), qc.greenF(), qc.blueF()],
                                        dtype=np.float32)
-                        _emit(segs, self._layer_z_for(phys), rgb)
+                        # Stub copper has no value to lift it by: its own
+                        # plane, or the common base in the ignoring-layers
+                        # relief (matching _build_stub_geometry).
+                        _emit(segs, self._gl_viewer.relief_flat_z(
+                            self._layer_z_for(phys)), rgb)
 
         if pos_chunks:
             self._gl_viewer.set_outlines(
                 np.concatenate(pos_chunks, axis=0),
                 np.concatenate(col_chunks, axis=0),
+                np.concatenate(rel_chunks, axis=0) if relief_on else None,
             )
         else:
             self._gl_viewer.clear_outlines()
+
+    def _relief_outline_segments(
+        self, lp: dict,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Relief-view outline of one layer probe: ``(segs, values)`` with
+        ``segs`` the ``(2E, 2)`` GL_LINES endpoints of the mesh's boundary
+        edges and ``values`` their per-vertex values in the same shifted,
+        gl-scaled space as the mesh (:meth:`_render_impl`), so the line
+        shader lifts them exactly as it lifts the copper."""
+        empty = np.empty((0, 2), dtype=np.float32)
+        layer_index = lp.get("layer_index")
+        if layer_index is None:
+            return empty, None
+        edges = self._layer_boundary_edges(layer_index)
+        if edges.size == 0:
+            return empty, None
+        geom = self._layer_geometry(layer_index)
+        idx = edges.ravel()
+        segs = np.empty((idx.size, 2), dtype=np.float32)
+        segs[:, 0] = geom["xs"][idx]
+        segs[:, 1] = geom["ys"][idx]
+        vs = np.asarray(lp.get("values"), dtype=np.float64)
+        if vs.size != geom["xs"].size:
+            return segs, None          # misaligned: draw it flat
+        vals = vs[idx] - float(lp.get("value_offset", 0.0))
+        return segs, np.asarray(self._gl_scale(vals), dtype=np.float32)
 
     # Half-width of the board-outline ribbon in mm. 0.2 mm reads as a
     # bold accent at typical board zooms without obscuring fine copper
@@ -179,7 +269,13 @@ class _MarkerOverlayMixin:
             self._sync_navlib_frame_bounds()
             return
 
-        ring = np.asarray(points, dtype=np.float64)
+        # Duplicate vertices and back-tracking spurs would give a vertex a
+        # bisector along the edge, tapering that edge's ribbon to nothing.
+        ring = _clean_closed_ring(points)
+        if ring.shape[0] < 3:
+            self._gl_viewer.clear_board_outline()
+            self._sync_navlib_frame_bounds()
+            return
         n = ring.shape[0]
         # Per-vertex mitered offset normal: average of the incoming and
         # outgoing edge normals, scaled so the projected offset matches
@@ -196,7 +292,7 @@ class _MarkerOverlayMixin:
         prev_normal = np.roll(edge_normal, 1, axis=0)
         bisector = edge_normal + prev_normal
         bis_len = np.linalg.norm(bisector, axis=1)
-        # Degenerate (collinear reversal) — fall back to the outgoing normal.
+        # Degenerate (collinear reversal) - fall back to the outgoing normal.
         flat = bis_len < 1e-9
         bisector[flat] = edge_normal[flat]
         bis_len[flat] = 1.0
@@ -233,7 +329,7 @@ class _MarkerOverlayMixin:
             positions[:, 2] = 0.01
 
         # User-set colour for the board-outline row (defaults to a bold
-        # warm orange — reads on both viridis and the standard dark/light
+        # warm orange - reads on both viridis and the standard dark/light
         # themes without being mistaken for any of the layer swatches).
         # Alpha follows the row's TransparencyButton.
         colour = np.asarray(self._overlay_colors["board_outline"],
@@ -245,7 +341,7 @@ class _MarkerOverlayMixin:
         self._gl_viewer.set_board_outline(positions, colors)
         self._sync_navlib_frame_bounds()
 
-    # RGB of the stub-copper polygons — dim grey so they're visibly
+    # RGB of the stub-copper polygons - dim grey so they're visibly
     # present but obviously distinct from the heatmap LUT colours.
     # The viewer's clear-colour is black, so this sits clearly above the
     # background without competing with the viridis-coloured rails.
@@ -258,7 +354,7 @@ class _MarkerOverlayMixin:
         rather than flat grey.
 
         Stub voltage colouring is opt-in (the ``colour_stubs_box`` toggle)
-        and only meaningful for the Voltage / Voltage Drop modes — current
+        and only meaningful for the Voltage / Voltage Drop modes - current
         and power are zero inside a stub by definition. When this returns
         False a colour-scheme change can't affect the stubs, so the fast
         recolour path (:meth:`_recolor_overlays`) can skip re-pushing them.
@@ -272,7 +368,7 @@ class _MarkerOverlayMixin:
     def _push_stubs(self, phys_list: list[str],
                     rail_names: list[str] | str,
                     *, mode: str | None = None,
-                    drop_reference: float | None = None) -> None:
+                    drop_refs: dict[str, float] | None = None) -> None:
         """Build triangle geometry for every stub copper piece on the
         visible layers + selected rail groups, and push it as one batch
         to the GL viewer.
@@ -283,12 +379,12 @@ class _MarkerOverlayMixin:
         vanished. By default each stub is flat dim grey (obviously
         "no data"); when the user toggles ``colour_stubs_box`` AND the
         active mode is Voltage / Voltage Drop, each stub is instead
-        coloured by its approximate voltage — sampled from the same-net
+        coloured by its approximate voltage - sampled from the same-net
         solved layer at the stub's centroid. Voltage is constant across
         each stub (no current flows through it).
 
         The triangle *positions* depend only on the visible layer/rail
-        set and the 2D/3D z — never on the colour scheme or scale — so
+        set and the 2D/3D z - never on the colour scheme or scale - so
         they're cached (single entry, keyed on exactly those inputs).
         A colour-scheme / scale change reuses the cached positions and
         only re-bakes the per-vertex colour array, which is what makes
@@ -319,7 +415,11 @@ class _MarkerOverlayMixin:
         # Reuse cached positions when the visible stub set + z mode are
         # unchanged (e.g. this call arrived via a colour-scheme toggle).
         geom_key = (frozenset(visible_layer_ids), frozenset(rail_members),
-                    in_3d, focus_nets)
+                    in_3d, focus_nets,
+                    # Stub z moves to the common base in the ignoring-
+                    # layers relief (see _build_stub_geometry).
+                    self._gl_viewer.relief_ignores_layers()
+                    and self._gl_viewer.relief_flat_z(0.0))
         cache = self._stub_geom_cache
         if cache is not None and cache[0] == geom_key:
             positions, spans = cache[1], cache[2]
@@ -332,7 +432,7 @@ class _MarkerOverlayMixin:
         if positions is None:
             self._gl_viewer.clear_stub_triangles()
             return
-        colors = self._bake_stub_colors(spans, mode, drop_reference)
+        colors = self._bake_stub_colors(spans, mode, drop_refs)
         self._gl_viewer.set_stub_triangles(positions, colors)
 
     def _build_stub_geometry(
@@ -342,14 +442,14 @@ class _MarkerOverlayMixin:
     ) -> tuple[np.ndarray | None, list[tuple[dict, str | None, int]]]:
         """Aggregate the stub triangle positions for the visible stub set.
 
-        Returns ``(positions, spans)`` — ``positions`` is the concatenated
+        Returns ``(positions, spans)`` - ``positions`` is the concatenated
         ``(M, 3)`` float32 vertex array (or ``None`` when no stub is
         visible) and ``spans`` is a parallel list of
         ``(stub, net, vertex_count)`` so :meth:`_bake_stub_colors` can
         rebuild the colour array without re-triangulating. Triangulation
         itself is cached per stub by :meth:`_triangulate_stub`.
 
-        ``focus_nets``: the editor net focus, when one is held — stubs
+        ``focus_nets``: the editor net focus, when one is held - stubs
         outside it are dropped from the batch, matching the all-copper skip
         in :meth:`_refresh_overlay_geometry`.
         """
@@ -367,7 +467,10 @@ class _MarkerOverlayMixin:
             tris = self._triangulate_stub(stub)
             if tris.size == 0:
                 continue
-            z = (self._layer_z_for(visible_layer_ids[lid])
+            # Ignoring-layers relief: value-less stub copper sits on the
+            # common base level rather than its (hidden) layer position.
+            z = (self._gl_viewer.relief_flat_z(
+                     self._layer_z_for(visible_layer_ids[lid]))
                  if in_3d else 0.0)
             xyz = np.empty((tris.shape[0], 3), dtype=np.float32)
             xyz[:, :2] = tris
@@ -380,7 +483,7 @@ class _MarkerOverlayMixin:
 
     def _bake_stub_colors(
         self, spans: list[tuple[dict, str | None, int]],
-        mode: str | None, drop_reference: float | None,
+        mode: str | None, drop_refs: dict[str, float] | None,
     ) -> np.ndarray:
         """Build the per-vertex stub colour array for cached geometry.
 
@@ -388,6 +491,8 @@ class _MarkerOverlayMixin:
         (:meth:`_stubs_coloured_by_voltage`), in which case it takes the
         LUT colour of its sampled centroid voltage. ``spans`` is the list
         :meth:`_build_stub_geometry` returned alongside the positions.
+        ``drop_refs`` is the Voltage Drop reference per net
+        (:meth:`_drop_references`).
         """
         total = sum(n for _stub, _net, n in spans)
         colors = np.empty((total, 3), dtype=np.float32)
@@ -395,7 +500,7 @@ class _MarkerOverlayMixin:
 
         # Voltage-coloured mode only makes sense for Voltage / Voltage
         # Drop modes. Current density and power density are zero in a
-        # stub by definition — colouring stubs with the lowest LUT entry
+        # stub by definition - colouring stubs with the lowest LUT entry
         # would be visually misleading, so fall back to grey.
         colour_by_v = self._stubs_coloured_by_voltage(mode)
         lut: np.ndarray | None = None
@@ -407,8 +512,7 @@ class _MarkerOverlayMixin:
             if vmax <= vmin:
                 vmax = vmin + 1e-30
         use_drop = colour_by_v and mode == _VOLTAGE_DROP_MODE
-        drop_ref_f = (float(drop_reference)
-                      if (use_drop and drop_reference is not None) else 0.0)
+        refs = drop_refs or {}
 
         offset = 0
         for stub, net, n in spans:
@@ -416,7 +520,8 @@ class _MarkerOverlayMixin:
             if colour_by_v and lut is not None:
                 v_sample = self._sample_stub_voltage(stub, net)
                 if v_sample is not None:
-                    val = v_sample - drop_ref_f if use_drop else v_sample
+                    val = (v_sample - refs.get(net, 0.0) if use_drop
+                           else v_sample)
                     piece_color = self._lut_lookup(lut, val, vmin, vmax)
             colors[offset:offset + n] = piece_color
             offset += n
@@ -428,7 +533,7 @@ class _MarkerOverlayMixin:
         FEM solution at the stub's centroid.
 
         Tries every physical layer that has a solved (layer, net) pair.
-        Caches the answer on the stub dict — voltages are constant per
+        Caches the answer on the stub dict - voltages are constant per
         solve so the lookup only needs to happen once per stub.
         """
         if net_name is None:
@@ -506,14 +611,14 @@ class _MarkerOverlayMixin:
     # top and bottom copper layers, so it visually rests on the surface.
     _SERIES_BAR_Z_LIFT_MM: float = 0.001
     # Extrusion height (mm) of the bar above its mounting surface in 3D mode.
-    # Set to 0 to revert to a flat rectangle.  Tunable — increase for more
+    # Set to 0 to revert to a flat rectangle.  Tunable - increase for more
     # visual prominence, decrease if it obscures nearby copper detail.
     _SERIES_BAR_HEIGHT_MM: float = 0.005
 
     def _push_series_bars(self, phys_list: list[str],
                           rail_names: list[str] | str,
                           mode: str,
-                          drop_reference: float | None = None) -> None:
+                          drop_refs: dict[str, float] | None = None) -> None:
         """Build gradient-filled rectangle geometry for every RESISTOR
         (series) directive visible on the current layers + selected rails,
         and push it as one triangle batch to the GL viewer.
@@ -522,10 +627,11 @@ class _MarkerOverlayMixin:
         centroid of terminal "N" pins. The rectangle is ``_SERIES_BAR_HALF_WIDTH_MM``
         wide (world-space mm) and is coloured by the active heatmap mode:
 
-        * **Voltage / Voltage Drop** — smooth gradient from the P-side
+        * **Voltage / Voltage Drop** - smooth gradient from the P-side
           heatmap colour to the N-side colour.
-        * **Current Density** — uniform colour computed from I = ΔV / R.
-        * **Power Density** — uniform colour from P = I² · R.
+        * **Current Density** - neutral grey: a resistor has no copper
+          cross-section, so it has no A/mm² to put on the scale.
+        * **Power Density** - uniform colour from P = I² · R.
         """
         if self.metadata is None or not phys_list:
             self._gl_viewer.clear_series_bars()
@@ -546,7 +652,8 @@ class _MarkerOverlayMixin:
         vmax = float(self._vmax)
         if vmax <= vmin:
             vmax = vmin + 1e-30
-        drop_ref = float(drop_reference) if drop_reference is not None else 0.0
+        # Voltage Drop reference per net; empty in every other mode.
+        refs = drop_refs or {}
 
         # Two chunk lists. ``under_*`` rects are drawn BEFORE the heatmap
         # mesh so a bottom-side bar sits visually beneath the bottom
@@ -672,25 +779,32 @@ class _MarkerOverlayMixin:
 
             # Convert raw voltages to the display value for this mode.
             if mode in ("Voltage", _VOLTAGE_DROP_MODE):
-                val1 = v1 - drop_ref
-                val2 = v2 - drop_ref
+                # Both ends of a series part are on one rail, so they share
+                # a reference; an end whose net has none (its subnet is
+                # hidden) borrows the other end's.
+                ref1 = refs.get(p_pin.get("net", ""))
+                ref2 = refs.get(n_pin.get("net", ""))
+                if ref1 is None:
+                    ref1 = ref2 if ref2 is not None else 0.0
+                if ref2 is None:
+                    ref2 = ref1
+                val1 = v1 - ref1
+                val2 = v2 - ref2
                 c1 = self._shade(lut, val1, vmin, vmax)
                 c2 = self._shade(lut, val2, vmin, vmax)
-            elif mode == _VIA_CURRENT_MODE:
-                # Via Current mode doesn't define a value for series
-                # resistors — colour them with the same neutral shade
-                # the copper uses so they read as context, not data.
+            elif mode in (_VIA_CURRENT_MODE, "Current Density"):
+                # Neither mode defines a value for series resistors (a
+                # resistor has no copper cross-section, so no A/mm²) -
+                # colour them with the same neutral shade the copper uses
+                # in Via Current mode so they read as context, not data.
                 neutral_rgb = tuple(c / 255.0 for c in (160, 160, 160))
                 c1 = c2 = neutral_rgb
-            else:
+            else:  # Power Density
                 r_ohm = float(d.get("value") or 0.0)
                 if r_ohm <= 0.0:
                     r_ohm = 1e-3
                 i_abs = abs(v1 - v2) / r_ohm
-                if mode == "Current Density":
-                    val = i_abs
-                else:  # Power Density
-                    val = i_abs * i_abs * r_ohm
+                val = i_abs * i_abs * r_ohm
                 c = self._shade(lut, val, vmin, vmax)
                 c1 = c2 = c
 
@@ -769,7 +883,7 @@ class _MarkerOverlayMixin:
                 z_cap = z_top + extrude_sign * 5e-4  # outer cap, away from board
                 z_cap_inner = z - extrude_sign * 5e-4  # inner cap, board side
 
-                # Black box walls (4 sides). No top/base face needed —
+                # Black box walls (4 sides). No top/base face needed -
                 # the cap-coplanar frames close the silhouette.
                 p, c = _vquad(a_ox, a_oy, d_ox, d_oy, z, z_top, black, black)
                 pos_chunks.append(p); col_chunks.append(c)
@@ -831,14 +945,14 @@ class _MarkerOverlayMixin:
 
         Fast path: ``fypa.altium.loader._build_stub_record`` pre-triangulates
         every stub at solve time and ships the result in the pickle as
-        ``stub['triangles_xy']`` — already in the (N*3, 2) float32 layout
+        ``stub['triangles_xy']`` - already in the (N*3, 2) float32 layout
         the GL stub batch wants, so the viewer just uploads it. Old
         pickles (or stubs where the loader's triangle call failed) fall
         through to the lazy Triangle-library path below.
 
         Lazy path: Shewchuk's Triangle (via the ``triangle`` PyPI
         package) does a constrained Delaunay of the exterior + interior
-        rings with one hole marker per interior — fills non-convex shapes
+        rings with one hole marker per interior - fills non-convex shapes
         (including those with holes) exactly. The earlier
         ``shapely.ops.triangulate`` + ``poly.contains(centroid)``
         approach was a vertex-set Delaunay bounded by the convex hull:
@@ -853,80 +967,8 @@ class _MarkerOverlayMixin:
             arr = np.asarray(prebuilt, dtype=np.float32)
             stub["_tris_cache"] = arr
             return arr
-        from shapely.geometry import Polygon as _Polygon
-        ext = stub.get("exterior")
-        if ext is None or (hasattr(ext, "size") and ext.size == 0) or (
-                not hasattr(ext, "size") and not ext):
-            exterior = []
-        else:
-            # Accept either a numpy (N, 2) array (new format) or a nested
-            # list (legacy format) — shapely's Polygon takes both.
-            exterior = ext
-        holes = stub.get("holes") or []
-        try:
-            poly = _Polygon(exterior, holes=holes) if len(exterior) >= 3 else None
-        except Exception:
-            poly = None
-        if poly is None or poly.is_empty:
-            empty = np.empty((0, 2), dtype=np.float32)
-            stub["_tris_cache"] = empty
-            return empty
-
-        # Shewchuk's Triangle (the C core behind the ``triangle`` package)
-        # aborts the whole process — uncatchably, with no Python traceback
-        # — on a degenerate PSLG: self-touching rings, zero-length edges or
-        # duplicate vertices. ``all_copper`` rings are stored as float32,
-        # which on a dense real-board copper pour routinely rounds
-        # near-coincident vertices onto each other. Repair the polygon to
-        # strict OGC validity before meshing it. This is exactly why
-        # solid-fill "show all copper" crashed where wire-mesh — a
-        # pure-numpy path that never touches Triangle — did not.
-        if not poly.is_valid:
-            try:
-                repaired = poly.buffer(0)
-            except Exception:
-                repaired = None
-            if repaired is not None and not repaired.is_empty:
-                poly = repaired
-        # Even on technically-valid polygons, shapely's ``unary_union`` of
-        # many disk-capped Line buffers (one per Gerber track segment)
-        # can leave tiny near-collinear vertex clusters along the trace
-        # boundary: two segments running parallel at sub-precision float32
-        # noise. Triangle interprets those as self-touching PSLG segments
-        # and silently drops the triangles around them, producing small
-        # V-shaped cuts in the solid fill of long traces. Simplify with a
-        # tolerance just above the float32-coordinate noise floor (~1e-5
-        # mm at typical board coordinates) and well below any real copper
-        # feature size (typical PCB precision is 25 µm = 2.5e-2 mm).
-        # 1e-4 mm = 100 nm welds the noise out without visibly shifting
-        # any real curve or corner.
-        try:
-            simplified = poly.simplify(1e-4, preserve_topology=True)
-        except Exception:
-            simplified = None
-        if (simplified is not None
-                and not simplified.is_empty
-                and simplified.is_valid):
-            poly = simplified
-
-        # buffer(0) can split an invalid polygon into several pieces; mesh
-        # each component polygon on its own PSLG and concatenate (a single
-        # shared PSLG would let Triangle fill the gaps between them).
-        if poly.geom_type == "Polygon":
-            parts = [poly]
-        elif hasattr(poly, "geoms"):
-            parts = [g for g in poly.geoms if g.geom_type == "Polygon"]
-        else:
-            parts = []
-        chunks: list[np.ndarray] = []
-        for part in parts:
-            if part.is_empty:
-                continue
-            piece = self._triangulate_simple_polygon(part)
-            if piece.size:
-                chunks.append(piece)
-        arr = (np.concatenate(chunks, axis=0) if chunks
-               else np.empty((0, 2), dtype=np.float32))
+        arr = _copper_tris.triangulate_rings(
+            stub.get("exterior"), stub.get("holes"))
         stub["_tris_cache"] = arr
         return arr
 
@@ -940,12 +982,12 @@ class _MarkerOverlayMixin:
 
         The source data sometimes carries overlapping polygons for the
         same layer (a GND plane plus smaller copper objects nominally
-        sitting in its clearances, plus pad / via-clearance fills) — each
+        sitting in its clearances, plus pad / via-clearance fills) - each
         overlap adds another blend pass at the layer's transparency
         alpha, cumulatively pushing the area to opacity even when the per-
         vertex alpha is low. Merging into one non-overlapping triangulation
         bypasses that. Cached per ``(layer_name, frozenset(rail_members))``
-        — the metadata is fixed for the viewer's lifetime, so no other
+        - the metadata is fixed for the viewer's lifetime, so no other
         invalidation is needed.
 
         Returns ``None`` when the layer has no non-rail-member geometry.
@@ -958,149 +1000,34 @@ class _MarkerOverlayMixin:
         if cached is not None:
             return cached if cached.size > 0 else None
 
-        from shapely.geometry import Polygon as _Polygon
-        from shapely.ops import unary_union
-
-        polys = []
-        for rec in recs:
-            net = rec.get("net")
-            if net in rail_members:
-                continue
-            for poly_dict in rec.get("polygons", []):
-                ext = poly_dict.get("exterior")
-                if ext is None:
-                    continue
-                if hasattr(ext, "size"):
-                    if ext.size == 0:
-                        continue
-                elif not ext:
-                    continue
-                holes = poly_dict.get("holes") or []
-                try:
-                    p = _Polygon(ext, holes=holes)
-                except Exception:
-                    continue
-                if p.is_empty:
-                    continue
-                if not p.is_valid:
-                    try:
-                        from shapely.validation import make_valid
-                        p = make_valid(p)
-                    except Exception:
-                        continue
-                    if p.is_empty:
-                        continue
-                polys.append(p)
-
-        if not polys:
-            self._merged_all_copper_cache[key] = np.empty(
-                (0, 2), dtype=np.float32)
-            return None
-
-        try:
-            merged = unary_union(polys)
-        except Exception:
-            merged = None
-
-        if merged is None or merged.is_empty:
-            self._merged_all_copper_cache[key] = np.empty(
-                (0, 2), dtype=np.float32)
-            return None
-
-        # Strip the union down to its Polygon components — a
-        # GeometryCollection may carry lower-dim leftovers we don't want
-        # to triangulate.
-        if merged.geom_type == "Polygon":
-            components = [merged]
-        elif merged.geom_type == "MultiPolygon":
-            components = list(merged.geoms)
-        else:
-            components = [g for g in getattr(merged, "geoms", [])
-                          if g.geom_type == "Polygon"]
-
-        chunks: list[np.ndarray] = []
-        for poly in components:
-            if poly.is_empty:
-                continue
-            tris = self._triangulate_simple_polygon(poly)
-            if tris.size > 0:
-                chunks.append(tris)
-
-        arr = (np.concatenate(chunks, axis=0) if chunks
-               else np.empty((0, 2), dtype=np.float32))
+        arr = _copper_tris.merged_triangles(
+            self._merged_copper_rings(recs, rail_members))
         self._merged_all_copper_cache[key] = arr
         return arr if arr.size > 0 else None
 
+    @staticmethod
+    def _merged_copper_rings(recs: list[dict], rail_members) -> list:
+        """``(exterior, holes)`` of every polygon :meth:`
+        _merged_solid_all_copper_tris` unions: all of ``recs`` except the
+        nets on a visible rail."""
+        return [
+            (poly.get("exterior"), poly.get("holes") or [])
+            for rec in recs if rec.get("net") not in rail_members
+            for poly in rec.get("polygons", [])
+        ]
+
+    # The triangulation itself lives in :mod:`fypa.viewer.copper_tris` (no Qt,
+    # so the background worker processes can run it too); these stay as the
+    # names the rest of the viewer and the verify scripts call.
+
     def _triangulate_simple_polygon(self, poly) -> np.ndarray:
-        """Constrained-Delaunay triangulate one OGC-valid shapely Polygon
-        into a flat ``(N*3, 2)`` float32 GL_TRIANGLES vertex soup.
-
-        Returns an empty array only when both backends decline the
-        polygon. The caller must hand in geometry that is already valid —
-        see :meth:`_triangulate_stub` for the validity repair.
-
-        Primary backend is Shewchuk's Triangle (the ``triangle`` PyPI
-        package); on dense Gerber-derived pour rings it occasionally
-        declines the PSLG silently (returns no triangles) — the polygon
-        would then vanish from the all-copper overlay while remaining
-        pickable, since the picker tests Shapely containment. The GEOS
-        ``constrained_delaunay_triangles`` fallback is the same
-        backend the Gerber stub-solution pre-triangulation uses
-        successfully, so it picks up the cases Triangle drops.
-        """
-        verts, segs, hole_markers = self._poly_to_triangle_input(poly)
-        if not verts or not segs:
-            return self._triangulate_via_geos(poly)
-        try:
-            import triangle as _triangle
-            tri_input: dict = {"vertices": verts, "segments": segs}
-            if hole_markers:
-                tri_input["holes"] = hole_markers
-            # ``p`` = constrained planar straight-line graph triangulation;
-            # ``Q`` silences Triangle's stdout. No ``q`` / ``a`` quality
-            # switches — we just want a geometrically faithful fill, not
-            # a FEM-quality mesh.
-            out = _triangle.triangulate(tri_input, "pQ")
-        except Exception:
-            out = None
-
-        out_verts = out.get("vertices") if out else None
-        out_tris = out.get("triangles") if out else None
-        if out_verts is None or out_tris is None or len(out_tris) == 0:
-            return self._triangulate_via_geos(poly)
-        v_arr = np.asarray(out_verts, dtype=np.float32)
-        t_arr = np.asarray(out_tris, dtype=np.int32)
-        # Expand the index list into a flat (N*3, 2) GL_TRIANGLES vertex
-        # soup — matches the buffer layout the GL stub/overlay batch wants.
-        return v_arr[t_arr.ravel()].astype(np.float32, copy=False)
+        """See :func:`fypa.viewer.copper_tris.triangulate_simple_polygon`."""
+        return _copper_tris.triangulate_simple_polygon(poly)
 
     @staticmethod
     def _triangulate_via_geos(poly) -> np.ndarray:
-        """GEOS constrained-Delaunay fallback for the Triangle-library
-        path in :meth:`_triangulate_simple_polygon`. Returns the same
-        flat ``(N*3, 2)`` float32 GL_TRIANGLES soup, or an empty array
-        if GEOS also can't triangulate the polygon."""
-        try:
-            import shapely
-            tri_coll = shapely.constrained_delaunay_triangles(poly)
-        except Exception:
-            return np.empty((0, 2), dtype=np.float32)
-        if tri_coll is None or tri_coll.is_empty:
-            return np.empty((0, 2), dtype=np.float32)
-        tris = list(getattr(tri_coll, "geoms", [tri_coll]))
-        coords: list[tuple[float, float]] = []
-        for t in tris:
-            if t.is_empty:
-                continue
-            ring = list(t.exterior.coords)
-            if len(ring) < 4:
-                continue
-            coords.append(ring[0])
-            coords.append(ring[1])
-            coords.append(ring[2])
-        if not coords:
-            return np.empty((0, 2), dtype=np.float32)
-        return np.asarray(coords, dtype=np.float32)
+        """See :func:`fypa.viewer.copper_tris.triangulate_via_geos`."""
+        return _copper_tris.triangulate_via_geos(poly)
 
     @staticmethod
     def _poly_to_triangle_input(poly) -> tuple[
@@ -1108,98 +1035,8 @@ class _MarkerOverlayMixin:
         list[tuple[int, int]],
         list[tuple[float, float]],
     ]:
-        """Convert a shapely Polygon into Triangle-library input.
-
-        Returns ``(vertices, segments, hole_markers)``. Each ring (the
-        exterior + every interior) contributes its vertices once (the
-        duplicated closing vertex is dropped) and a closed loop of
-        segment indices. Hole markers are representative points inside
-        each interior ring, which tells Triangle to leave the hole
-        region un-meshed. Shared with the stub-outline builder so the
-        outline and the triangulation see exactly the same geometry.
-        """
-        from shapely.geometry import Polygon as _Polygon
-        verts: list[tuple[float, float]] = []
-        segs: list[tuple[int, int]] = []
-        hole_markers: list[tuple[float, float]] = []
-
-        # Float32-rounded pour rings can carry coincident vertices that
-        # survive as zero-length PSLG edges; Triangle's C core aborts on
-        # those, so merge anything closer than this (0.1 µm — far below
-        # the finest real copper feature).
-        eps = 1e-4
-
-        def _add_ring(ring) -> None:
-            if ring is None or ring.is_empty:
-                return
-            coords = list(ring.coords)
-            if len(coords) >= 2 and coords[0] == coords[-1]:
-                coords = coords[:-1]
-            # Drop consecutive coincident vertices (and the wrap-around
-            # duplicate) so every PSLG segment has non-zero length.
-            cleaned: list[tuple[float, float]] = []
-            for x, y in coords:
-                fx, fy = float(x), float(y)
-                if cleaned and abs(fx - cleaned[-1][0]) <= eps \
-                        and abs(fy - cleaned[-1][1]) <= eps:
-                    continue
-                cleaned.append((fx, fy))
-            while len(cleaned) >= 2 \
-                    and abs(cleaned[0][0] - cleaned[-1][0]) <= eps \
-                    and abs(cleaned[0][1] - cleaned[-1][1]) <= eps:
-                cleaned.pop()
-            if len(cleaned) < 3:
-                return
-            i_first = len(verts)
-            verts.extend(cleaned)
-            n = len(cleaned)
-            for i in range(n):
-                segs.append((i_first + i, i_first + (i + 1) % n))
-
-        _add_ring(poly.exterior)
-        for hole_ring in poly.interiors:
-            _add_ring(hole_ring)
-            try:
-                hp = _Polygon(hole_ring).representative_point()
-                hole_markers.append((float(hp.x), float(hp.y)))
-            except Exception:
-                continue
-
-        # Weld globally-coincident vertices. The per-ring pass above only
-        # drops *consecutive* duplicates; float32-stored pour rings also
-        # round genuinely-distinct, non-adjacent vertices onto the exact
-        # same coordinate (within and across rings). Shewchuk's Triangle
-        # segfaults — silently, no traceback, taking the GUI with it — the
-        # instant its vertex list holds a duplicate or any non-finite
-        # coordinate, so collapse exact duplicates and bail on NaN/Inf
-        # before the PSLG ever reaches the C core.
-        if verts:
-            welded: list[tuple[float, float]] = []
-            index_of: dict[tuple[float, float], int] = {}
-            remap: list[int] = []
-            for vx, vy in verts:
-                if not (math.isfinite(vx) and math.isfinite(vy)):
-                    return [], [], []   # Triangle would segfault on NaN/Inf
-                key = (vx, vy)
-                idx = index_of.get(key)
-                if idx is None:
-                    idx = len(welded)
-                    index_of[key] = idx
-                    welded.append(key)
-                remap.append(idx)
-            clean_segs: list[tuple[int, int]] = []
-            seen_segs: set[tuple[int, int]] = set()
-            for a, b in segs:
-                ra, rb = remap[a], remap[b]
-                if ra == rb:
-                    continue                       # collapsed to zero length
-                ordered = (ra, rb) if ra < rb else (rb, ra)
-                if ordered in seen_segs:
-                    continue                       # duplicate constraint edge
-                seen_segs.add(ordered)
-                clean_segs.append((ra, rb))
-            verts, segs = welded, clean_segs
-        return verts, segs, hole_markers
+        """See :func:`fypa.viewer.copper_tris.poly_to_triangle_input`."""
+        return _copper_tris.poly_to_triangle_input(poly)
 
     def _stub_outline_segments(self, stub: dict) -> np.ndarray:
         """Build (and cache) GL_LINES outline segments for a stub piece.
@@ -1233,7 +1070,7 @@ class _MarkerOverlayMixin:
         pairs_chunks: list[np.ndarray] = []
         for ring in rings:
             # Close the ring if the source data didn't (extraction stores
-            # exterior/holes as open rings — first vertex != last).
+            # exterior/holes as open rings - first vertex != last).
             if not np.allclose(ring[0], ring[-1]):
                 ring = np.vstack([ring, ring[:1]])
             if ring.shape[0] < 2:
@@ -1254,7 +1091,7 @@ class _MarkerOverlayMixin:
         cmap texture matches ``kind``.
 
         ``kind`` is ``"data"`` (the viridis ramp keyed on per-vertex
-        values — every mode except Via Current) or ``"neutral"`` (a
+        values - every mode except Via Current) or ``"neutral"`` (a
         flat-grey LUT used in Via Current mode so the copper renders
         as context behind the heatmapped vias). The viewer caches the
         active kind so this is a no-op when the LUT hasn't changed.
@@ -1275,7 +1112,7 @@ class _MarkerOverlayMixin:
 
         Pushing both the per-vertex values and the level clamps through
         this keeps the GL viewer's linear normalisation shader correct
-        for the log scale with no shader change — see :meth:`_render`."""
+        for the log scale with no shader change - see :meth:`_render`."""
         if not self._log_active:
             return v
         return np.log10(np.maximum(v, self._log_floor))
@@ -1291,7 +1128,7 @@ class _MarkerOverlayMixin:
             self._gl_scale(vmin), self._gl_scale(vmax))
 
     def _on_scale_type_changed(self, is_log: bool) -> None:
-        """The Linear / Logarithmic dropdown changed — re-render so the
+        """The Linear / Logarithmic dropdown changed - re-render so the
         copper mesh, the via overlays and the gradient strip all switch
         scale together. ``_render`` re-derives ``_log_active`` (the
         dropdown is disabled for ineligible modes, but guard anyway)."""
@@ -1308,8 +1145,8 @@ class _MarkerOverlayMixin:
         ``lookup`` maps ``(net, x_mm, y_mm)`` to the via's
         max-|segment-current| (matches the Vias-tab ``current`` column)
         for every via whose net is in the effective rail set. The
-        range is taken across that whole set — independent of which
-        physical layers are toggled visible — so flipping layers
+        range is taken across that whole set - independent of which
+        physical layers are toggled visible - so flipping layers
         doesn't move the colormap. Falls back to ``(0.0, 1.0)`` when
         no via matches the rail filter.
         """

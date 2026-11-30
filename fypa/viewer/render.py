@@ -6,13 +6,15 @@ import math
 import time
 import numpy as np
 import shapely.prepared as _sp
+from fypa.altium_geometry import solve_copper_conductivity
 from fypa.rail_groups import resolve_rail_member_nets
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEventLoop, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QProgressDialog
 from matplotlib.tri import Triangulation
 
 from fypa.viewer.diagnostics import _apply_mesh_failure_highlights
 from fypa.viewer.display import (
+    _build_cmap_lut,
     _COPPER_ROI_MODE,
     _copper_roi_per_vertex,
     _VALUE_MAP_MODE_ENTRY,
@@ -24,7 +26,7 @@ from fypa.viewer.display import (
     _VIA_CURRENT_MODE,
     _VOLTAGE_DROP_MODE,
 )
-from fypa.viewer.mesh_geometry import _extrude_to_prism, _shape_outline_segments
+from fypa.viewer.mesh_geometry import _prism_triangles, _shape_outline_segments
 from fypa.viewer.widgets import _qt_widget_alive
 
 
@@ -50,14 +52,12 @@ class _RenderMixin:
 
     def _effective_rail_members(self, rail_names) -> list[str]:
         """The list of net names whose copper should appear when the given
-        rails are selected, honouring the "Show only rail net" checkbox.
-
-        Off → union of full rail groups (e.g. ``[+3V3, 3V3_SW]`` for +3V3).
-        On  → just each selected rail's primary name (bridged nets hidden).
+        rails are selected: each rail's member nets (e.g. ``[+3V3, 3V3_SW]``
+        for +3V3), filtered by the per-subnet eye buttons.
 
         Accepts either a single rail name (legacy single-rail call sites)
         or a list of rail names (multi-rail control). An empty list / empty
-        string returns ``[]`` — caller code treats that as "no rail filter
+        string returns ``[]`` - caller code treats that as "no rail filter
         currently selected", which in practice means the heatmap mesh has
         no nets to draw.
         """
@@ -73,25 +73,94 @@ class _RenderMixin:
             }
             for rail, nets in self._subnet_eye_buttons.items()
         }
+        # A net with shorted sections draws while its own copper OR any
+        # section is on; _merged_hidden_sections masks the rest off.
+        for parent, kids in (getattr(self, "_merged_children", None)
+                             or {}).items():
+            for nets in subnet_visible.values():
+                if parent in nets and not nets[parent]:
+                    nets[parent] = any(nets.get(k, False) for k in kids)
         return resolve_rail_member_nets(
             list(rail_names),
             self._rail_to_members,
             subnet_visible,
-            rail_only=self.rail_only_box.isChecked(),
         )
+
+    def _merged_hidden_sections(self) -> dict[str, frozenset[str]]:
+        """``{net: hidden section names}`` for each net with shorted sections
+        switched off. The net's own name in the set means its own copper
+        (outside every section) is off."""
+        merged = getattr(self, "_merged_children", None) or {}
+        if not merged:
+            return {}
+        out: dict[str, frozenset[str]] = {}
+        for nets in self._subnet_eye_buttons.values():
+            for parent, kids in merged.items():
+                if parent not in nets:
+                    continue
+                hidden = {
+                    n for n in (parent, *kids)
+                    if (e := nets.get(n)) is not None
+                    and _qt_widget_alive(e) and not e.isVisibleState()
+                }
+                if hidden:
+                    out[parent] = frozenset(hidden)
+        return out
+
+    def _merged_triangle_labels(self, layer_index: int, phys: str, net: str,
+                                entry: dict):
+        """``(names, per-triangle labels)`` for a merged net's layer mesh, or
+        ``None`` when no shorted section lies on this layer. Cached per
+        layer - it depends only on the solve."""
+        cache = self.__dict__.setdefault("_merged_label_cache", {})
+        if layer_index in cache:
+            return cache[layer_index]
+        from fypa.viewer import merged_sections as _ms
+        names, polys, whole = _ms.section_records(
+            self.metadata, self._phys_name_to_layer_id.get(phys), net)
+        result = None
+        if names:
+            try:
+                labels = _ms.triangle_labels(
+                    entry["xs"], entry["ys"], entry["tris"],
+                    names, polys, whole)
+                result = (names, labels)
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Could not split %s on %s into its shorted sections",
+                    net, phys, exc_info=True)
+        cache[layer_index] = result
+        return result
+
+    def _section_keep(self, layer_index: int, phys: str, net: str,
+                      entry: dict, hidden: dict[str, frozenset[str]]):
+        """Per-triangle keep mask for ``net`` on this layer, or ``None`` when
+        every triangle draws."""
+        h = hidden.get(net)
+        if not h:
+            return None
+        lab = self._merged_triangle_labels(layer_index, phys, net, entry)
+        if lab is None:
+            # No section on this layer: it is all the net's own copper.
+            if net in h:
+                return np.zeros(entry["tris"].shape[0], dtype=bool)
+            return None
+        names, labels = lab
+        from fypa.viewer.merged_sections import keep_mask
+        return keep_mask(labels, names, h, net)
 
     # Power-density thresholds for classifying a solved mesh as "no current".
     # A dead-end island's current is ~0 (numerical noise), so its peak power
     # density sits orders of magnitude below the board's busiest copper. Flag
     # a mesh when its peak |power density| is at or below a small fraction of
-    # the global peak (with an absolute floor for the all-quiet case) — this
+    # the global peak (with an absolute floor for the all-quiet case) - this
     # cleanly catches the dead-end case without ever greying loaded copper.
     _NO_CURRENT_PD_REL: float = 1e-4
     _NO_CURRENT_PD_ABS: float = 1e-12
 
     def _no_current_mesh_set(self) -> set[tuple[int, int]]:
         """Return (and cache) the set of ``(layer_index, mesh_index)`` whose
-        solved mesh carries no current — a dead-end copper island tied to the
+        solved mesh carries no current - a dead-end copper island tied to the
         rest of its net by a single via, so KCL forces ~zero current through
         it and it sits at a uniform potential.
 
@@ -99,7 +168,7 @@ class _RenderMixin:
         board-wide peak (see ``_NO_CURRENT_PD_*``). Used by the "Grey no
         current copper" toggle to grey these the same way it greys
         FEM-excluded stub copper. A mesh with no power-density data is left
-        unflagged (conservative — never grey copper we can't measure)."""
+        unflagged (conservative - never grey copper we can't measure)."""
         if self._no_current_meshes is not None:
             return self._no_current_meshes
         result: set[tuple[int, int]] = set()
@@ -138,7 +207,7 @@ class _RenderMixin:
         potential that floats a fraction of a mV ABOVE the rail. The float
         is real: a directive ``VoltageSource`` pins only the *difference*
         across its two pins, and the single global 0 V datum lands at the
-        board's lowest GND node — so a source's own return pin sits slightly
+        board's lowest GND node - so a source's own return pin sits slightly
         above 0 and drags its + net's absolute reading above the rail.
         Referencing each net to its own source return removes that datum
         offset.
@@ -147,12 +216,11 @@ class _RenderMixin:
         is left at absolute potential. When a net has several sources the
         one whose + pin sits highest wins (the rail's defining source),
         mirroring the Voltage Drop anchor choice. Cached for the viewer's
-        lifetime — it depends only on the (immutable) solution.
+        lifetime - it depends only on the (immutable) solution.
         """
         cached = getattr(self, "_src_return_offset_cache", None)
         if cached is not None:
             return cached
-        from scipy.spatial import cKDTree
 
         offsets: dict[str, float] = {}
         meta = self.metadata or {}
@@ -161,49 +229,7 @@ class _RenderMixin:
             self._src_return_offset_cache = offsets
             return offsets
 
-        id_to_phys = {v: k for k, v in self._phys_name_to_layer_id.items()}
-        # Per-(phys, net) lazily-built (kdtree, potentials) over the slab's
-        # non-orphan vertices — orphans are pinned to V=0 and would shadow
-        # the real pin value. 0.01 mm match tol matches _compute_node_report.
-        tree_cache: dict[tuple[str, str], tuple] = {}
-        _TOL_MM = 0.01
-
-        def _sample(layer_id, net: str, x, y) -> float | None:
-            phys = id_to_phys.get(layer_id)
-            if phys is None or x is None or y is None or not net:
-                return None
-            key = (phys, net)
-            if key not in tree_cache:
-                li = self._index_by_pair.get(key)
-                tree = vs = None
-                if li is not None:
-                    ls = sol.layer_solutions[li]
-                    xs_p, ys_p, vs_p = [], [], []
-                    for xys, tris_local, pot in zip(
-                        ls.vertex_xys, ls.triangles, ls.potentials,
-                    ):
-                        xys = np.asarray(xys)
-                        tris_local = np.asarray(tris_local)
-                        if xys.shape[0] == 0 or tris_local.size == 0:
-                            continue
-                        used = np.unique(tris_local.ravel())
-                        xs_p.append(xys[used, 0])
-                        ys_p.append(xys[used, 1])
-                        vs_p.append(np.asarray(pot)[used])
-                    if xs_p:
-                        pts = np.column_stack(
-                            [np.concatenate(xs_p), np.concatenate(ys_p)])
-                        tree = cKDTree(pts)
-                        vs = np.concatenate(vs_p)
-                tree_cache[key] = (tree, vs)
-            tree, vs = tree_cache[key]
-            if tree is None:
-                return None
-            dist, idx = tree.query((float(x), float(y)))
-            if dist > _TOL_MM:
-                return None
-            v = float(vs[idx])
-            return v if np.isfinite(v) else None
+        _sample = self._solution_pin_potential
 
         # net -> (ranking + pin voltage, return-pin offset).
         best: dict[str, tuple[float, float]] = {}
@@ -239,6 +265,170 @@ class _RenderMixin:
         self._src_return_offset_cache = offsets
         return offsets
 
+    def _solution_pin_potential(self, layer_id, net: str,
+                                x, y) -> float | None:
+        """Absolute potential of the solution vertex at a pin on
+        ``(layer_id, net)``, or None if no vertex lies within 0.01 mm.
+
+        Reads the full solution, independent of which physical layers /
+        rails are visible - used for references (source-return offset,
+        Voltage Drop anchor) that must not move when a layer is hidden.
+        The per-(phys, net) KD-tree is built over the slab's non-orphan
+        vertices (orphans are pinned to V=0 and would shadow the real pin
+        value) and cached until the next solve.
+        """
+        sol = getattr(self, "solution", None)
+        if sol is None or x is None or y is None or not net:
+            return None
+        phys = next((k for k, v in self._phys_name_to_layer_id.items()
+                     if v == layer_id), None)
+        if phys is None:
+            return None
+        tree_cache = getattr(self, "_pin_potential_tree_cache", None)
+        if tree_cache is None:
+            tree_cache = self._pin_potential_tree_cache = {}
+        key = (phys, net)
+        if key not in tree_cache:
+            from scipy.spatial import cKDTree
+            li = self._index_by_pair.get(key)
+            tree = vs = None
+            if li is not None:
+                ls = sol.layer_solutions[li]
+                xs_p, ys_p, vs_p = [], [], []
+                for xys, tris_local, pot in zip(
+                    ls.vertex_xys, ls.triangles, ls.potentials,
+                ):
+                    xys = np.asarray(xys)
+                    tris_local = np.asarray(tris_local)
+                    if xys.shape[0] == 0 or tris_local.size == 0:
+                        continue
+                    used = np.unique(tris_local.ravel())
+                    xs_p.append(xys[used, 0])
+                    ys_p.append(xys[used, 1])
+                    vs_p.append(np.asarray(pot)[used])
+                if xs_p:
+                    pts = np.column_stack(
+                        [np.concatenate(xs_p), np.concatenate(ys_p)])
+                    tree = cKDTree(pts)
+                    vs = np.concatenate(vs_p)
+            tree_cache[key] = (tree, vs)
+        tree, vs = tree_cache[key]
+        if tree is None:
+            return None
+        dist, idx = tree.query((float(x), float(y)))
+        if dist > 0.01:  # mm; matches _compute_node_report
+            return None
+        v = float(vs[idx])
+        return v if np.isfinite(v) else None
+
+    def _drop_references(self, rails, phys_list=(), layer_probes=(),
+                         *, all_members: bool = False) -> dict[str, float]:
+        """Voltage Drop reference per net: ``{net: reference voltage}``.
+
+        Every rail is measured from its OWN source - the highest-voltage
+        SOURCE pin on the rail's nets, or, on a rail no SOURCE feeds (a
+        regulator output), the highest-voltage pin of any directive on it.
+        Each of the rail's nets gets that one reference, so the drop across
+        a series part inside the rail still counts and every rail reads 0 V
+        at its source whatever else is showing. (One reference shared by
+        all the visible rails made a 1 V rail read about -11 V of "drop"
+        beside a 12 V one.) A rail with no pin that samples gets no entry
+        and is left at absolute potential.
+
+        A pin on a visible layer is read from that layer's probe in
+        ``layer_probes``; any other pin from the full solution, so hiding
+        the source's layer does not move the reference. ``all_members``
+        takes every net of each rail rather than only the ones whose subnet
+        eye is on (the ParaView export, which writes the whole board).
+        """
+        net_rail: dict[str, str] = {}
+        for rail in rails:
+            members = (self._rail_to_members.get(rail, [rail]) if all_members
+                       else self._effective_rail_members([rail]))
+            for net in members:
+                net_rail.setdefault(net, rail)
+        if not net_rail:
+            return {}
+        target_layer_ids = {self._phys_name_to_layer_id.get(p)
+                            for p in phys_list}
+        target_layer_ids.discard(None)
+        # layer_id -> probes (more than one when several of the rails' nets
+        # share a physical layer).
+        probes_by_layer: dict[int, list[dict]] = {}
+        for lp in layer_probes:
+            probes_by_layer.setdefault(lp["layer_id"], []).append(lp)
+
+        def _probe_voltage(layer_id, x_mm, y_mm, net: str) -> float | None:
+            # Prefer the probe whose net matches the pin's net; fall back
+            # to whichever probe on the same layer reports a sample.
+            ordered = sorted(probes_by_layer.get(layer_id, []),
+                             key=lambda lp: 0 if lp["net"] == net else 1)
+            for lp in ordered:
+                interp = self._ensure_interpolator(lp)
+                if interp is None:
+                    continue
+                s = interp(x_mm, y_mm)
+                try:
+                    if hasattr(s, "mask") and \
+                            bool(np.ma.getmaskarray(s).item()):
+                        continue
+                    v = float(s)
+                except (TypeError, ValueError):
+                    continue
+                if np.isfinite(v):
+                    return v
+            return None
+
+        def _best_by_rail(sources: bool, wanted: set[str]) -> dict[str, float]:
+            best: dict[str, float] = {}
+            for d in (self.metadata or {}).get("directives", []):
+                if (d.get("role") == "SOURCE") != sources:
+                    continue
+                for term in (d.get("terminals") or {}).values():
+                    for pin in term.get("pins", []):
+                        pnet = pin.get("net", "")
+                        rail = net_rail.get(pnet)
+                        if rail is None or rail not in wanted:
+                            continue
+                        lid = pin.get("layer_id")
+                        v_at = None
+                        if lid in target_layer_ids:
+                            v_at = _probe_voltage(
+                                lid, pin.get("x_mm"), pin.get("y_mm"), pnet)
+                        if v_at is None:
+                            v_at = self._solution_pin_potential(
+                                lid, pnet, pin.get("x_mm"), pin.get("y_mm"))
+                        if v_at is not None and v_at > best.get(
+                                rail, float("-inf")):
+                            best[rail] = v_at
+            return best
+
+        wanted = set(net_rail.values())
+        by_rail = _best_by_rail(True, wanted)
+        unfed = wanted - set(by_rail)
+        if unfed:
+            by_rail.update(_best_by_rail(False, unfed))
+        return {net: by_rail[rail] for net, rail in net_rail.items()
+                if rail in by_rail}
+
+    def _per_vertex_net_offsets(self, offsets: dict[str, float],
+                                n: int) -> np.ndarray | None:
+        """Per-vertex copy of a per-net ``offsets`` map, aligned to the
+        concatenated value array of the current mesh batch (``n`` long), or
+        ``None`` when no vertex has an offset. ``_mesh_blocks`` is in
+        concatenation order and covers the hidden layers' vertices too."""
+        off_vec = np.zeros(n, dtype=np.float64)
+        pos = 0
+        any_off = False
+        for block in self._mesh_blocks:
+            count = int(block["n_vertices"])
+            off = offsets.get(block["net"], 0.0)
+            if off:
+                off_vec[pos:pos + count] = off
+                any_off = True
+            pos += count
+        return off_vec if (any_off and pos == n) else None
+
     def _build_rail_arrays(
         self, phys_list: list[str], rail_names: list[str], derive_fn,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray,
@@ -266,10 +456,21 @@ class _RenderMixin:
         # BOTTOM-first for GPU draw order (topmost rendered last → on top).
         # A "selected" physical layer is forced to the very end of the
         # batch so it paints above every other layer regardless of stackup
-        # rank — that's the whole point of the layer-row selection.
+        # rank - that's the whole point of the layer-row selection.
+        #
+        # The batch holds EVERY physical layer of the selected rails, not
+        # just the visible ones: a hidden layer's vertices stay uploaded and
+        # its triangles are simply left out of the draw (see
+        # ``_mesh_blocks`` / GLMeshViewer.set_mesh_draw_ranges). Toggling a
+        # layer's eye then changes neither the geometry nor this cache's
+        # signature, so nothing is rebuilt or re-uploaded.
         sel = self._selected_layer
+        visible = set(phys_list)
+        all_phys = [name for name, _eye in
+                    getattr(self, "_layer_eye_buttons", [])]
+        all_phys += [p for p in phys_list if p not in all_phys]
         phys_draw_order = sorted(
-            phys_list,
+            all_phys,
             key=lambda p: (
                 0 if p == sel else 1,
                 self._phys_stackup_rank.get(p, 1 << 30),
@@ -281,7 +482,7 @@ class _RenderMixin:
         zs_parts: list[np.ndarray] = []
         vs_parts: list[np.ndarray] = []
         tris_parts: list[np.ndarray] = []
-        # Per-vertex "no current" mask (0/1), parallel to xs — fed to the
+        # Per-vertex "no current" mask (0/1), parallel to xs - fed to the
         # mesh shader's neutral attribute so the "Grey no current copper"
         # toggle can grey dead-end islands. Each piece is mesh-uniform.
         nc_parts: list[np.ndarray] = []
@@ -293,11 +494,14 @@ class _RenderMixin:
         # keeps the flat mesh as-is (no perf hit on the common path).
         extrude_3d = (self.view_3d_box.isChecked()
                       and self._COPPER_THICKNESS_MM > 0.0)
+        # Shorted sections switched off in the Rails control (HS_SNS within
+        # +12V): their triangles are dropped from the merged net's mesh.
+        hidden_sections = self._merged_hidden_sections()
         # Geometry-batch cache signature. The concatenated coords / z /
         # triangles / no-current mask depend ONLY on the draw order, the rail
         # members, the extrude flag + copper thickness, and each layer's
         # render-z (which folds in the selected-layer 2D lift and the 2D/3D
-        # mode). Per-vertex VALUES are not part of this — they're rebuilt per
+        # mode). Per-vertex VALUES are not part of this - they're rebuilt per
         # mode below. ``id(self.solution)`` scopes the cache to the current
         # solve (also cleared on re-solve via _clear_solution_derived_caches).
         # On a hit we reuse the exact same array objects so _render_impl's
@@ -311,23 +515,38 @@ class _RenderMixin:
             extrude_3d,
             self._COPPER_THICKNESS_MM,
             tuple(self._layer_render_z(p) for p in phys_draw_order),
+            tuple(sorted((k, tuple(sorted(v)))
+                         for k, v in hidden_sections.items())),
         )
         cached_geom = self._rail_geom_cache
         reuse_geom = cached_geom is not None and cached_geom[0] == geom_sig
-        offset = 0
+        # One entry per (phys, net) block of the batch, in batch order,
+        # hidden layers included: where its vertices and triangles sit, and
+        # whether it is drawn. ``_render_impl`` derives the draw ranges, the
+        # colour-scale statistics and the per-vertex alpha from these.
+        blocks: list[dict] = []
+        v_off = 0
+        t_off = 0
         for phys in phys_draw_order:
             phys_z = self._layer_render_z(phys)
+            is_visible = phys in visible
             for net in members:
                 layer_index = self._index_by_pair.get((phys, net))
                 if layer_index is None:
                     continue
-                # Per-(phys, net) pump — this loop is the bulk of
+                # Per-(phys, net) pump - this loop is the bulk of
                 # _build_rail_arrays cost on multi-rail, multi-layer
                 # selections. The throttle keeps the overhead negligible.
                 self._pump_busy_ui()
                 entry = self._layer_arrays(layer_index, derive_fn)
                 n_in = entry["xs"].size
-                if n_in == 0 or entry["tris"].size == 0:
+                etris = entry["tris"]
+                tri_keep = (self._section_keep(layer_index, phys, net, entry,
+                                               hidden_sections)
+                            if hidden_sections else None)
+                if tri_keep is not None:
+                    etris = etris[tri_keep]
+                if n_in == 0 or etris.size == 0:
                     continue
                 # Per-mode values are always rebuilt (cheap). The prism
                 # extrusion duplicates each vertex top↔bottom, so both the
@@ -336,56 +555,84 @@ class _RenderMixin:
                 if extrude_3d:
                     lvs = np.concatenate([entry["vs"], entry["vs"]])
                     n = 2 * n_in
+                    # The prism's triangles depend only on the layer's mesh,
+                    # so they are cached per layer rather than re-derived
+                    # whenever the batch is rebuilt.
+                    ltris = self._prism_tris(
+                        layer_index, hidden_sections.get(net), etris, n_in)
                 else:
                     lvs = entry["vs"]
                     n = n_in
+                    ltris = etris
                 vs_parts.append(lvs)
                 # Geometry (coords / z / triangles / no-current mask) is mode-
-                # independent — rebuild it only on a cache miss. On a hit the
-                # concatenated batch is reused wholesale below, so the loop
-                # skips the per-layer prism extrusion and index re-basing too.
+                # independent - rebuild it only on a cache miss. On a hit the
+                # concatenated batch is reused wholesale below.
                 if not reuse_geom:
                     if extrude_3d:
-                        lxs, lys, lzs, _lvs, ltris = _extrude_to_prism(
-                            entry["xs"], entry["ys"], entry["vs"],
-                            entry["tris"],
-                            z_center=phys_z,
-                            thickness=self._COPPER_THICKNESS_MM,
-                        )
+                        # Extrude DOWNWARD only: the top face sits on the
+                        # layer plane (see _extrude_to_prism).
+                        lxs = np.concatenate([entry["xs"], entry["xs"]])
+                        lys = np.concatenate([entry["ys"], entry["ys"]])
+                        lzs = np.empty(n, dtype=np.float64)
+                        lzs[:n_in] = phys_z
+                        lzs[n_in:] = phys_z - self._COPPER_THICKNESS_MM
                     else:
                         lxs = entry["xs"]
                         lys = entry["ys"]
                         lzs = np.full(n_in, phys_z, dtype=np.float64)
-                        ltris = entry["tris"]
                     xs_parts.append(lxs)
                     ys_parts.append(lys)
                     zs_parts.append(lzs)
                     # No-current mask for this block, aligned to lxs. The prism
                     # extrusion duplicates the vertex set top↔bottom (and adds
-                    # no new vertices — side walls reuse those indices), so the
+                    # no new vertices - side walls reuse those indices), so the
                     # mask is duplicated the same way to stay length-matched.
                     nc_block = entry["no_current_mask"]
                     if extrude_3d:
                         nc_block = np.concatenate([nc_block, nc_block])
                     nc_parts.append(nc_block)
-                    # Vectorised offset add — re-base local indices into the
+                    # Vectorised offset add - re-base local indices into the
                     # combined GPU batch.
-                    tris_parts.append(ltris + offset)
-                    offset += n
+                    tris_parts.append(ltris + v_off)
+                block = {
+                    "physical": phys,
+                    "net": net,
+                    # Vertex count this (phys, net) contributed to the
+                    # combined mesh - used to build the per-vertex alpha
+                    # array (see :meth:`_combined_mesh_alpha_array`),
+                    # which folds in both the per-layer Transparency
+                    # setting and the editor-mode connectivity dim.
+                    "n_vertices": n,
+                    "visible": is_visible,
+                    "v0": v_off,
+                    "t0": t_off,
+                    "n_tris": int(ltris.shape[0]),
+                    "z": phys_z,
+                    "bounds": entry.get("bounds"),
+                }
+                blocks.append(block)
+                v_off += n
+                t_off += int(ltris.shape[0])
+                if not is_visible:
+                    continue
+                # Vertices of this block that a drawn triangle references
+                # (see the orphan-vertex note in _render_impl). The prism's
+                # bottom face and walls reference the same set, shifted.
+                used = (entry["used_indices"] if tri_keep is None
+                        else np.unique(etris))
+                if extrude_3d:
+                    used = np.concatenate([used, used + n_in])
+                block["used"] = used
                 layer_probes.append({
                     "physical": phys,
                     "net": net,
                     "layer_id": self._phys_name_to_layer_id.get(phys),
                     "layer_index": layer_index,
-                    # Vertex count this (phys, net) contributed to the
-                    # combined mesh — used to build the per-vertex alpha
-                    # array (see :meth:`_combined_mesh_alpha_array`),
-                    # which folds in both the per-layer Transparency
-                    # setting and the editor-mode connectivity dim.
                     "n_vertices": n,
                     "triangulation": entry["triangulation"],
                     "interpolator": entry["interpolator"],
-                    # Cache key stored for lazy interpolator writeback — when
+                    # Cache key stored for lazy interpolator writeback - when
                     # the hover probe builds the interpolator on first cursor
                     # move, it writes back to the cache entry so subsequent
                     # renders of the same (layer, mode) reuse it.
@@ -395,7 +642,12 @@ class _RenderMixin:
                     "prepared_shape": entry["prepared_shape"],
                     "outline_segments": entry["outline_segments"],
                     "z": phys_z,
+                    # Per-triangle keep mask (aligned to the layer's full
+                    # triangle list) when shorted sections are hidden, so
+                    # the hover and the current arrows skip them too.
+                    "tri_keep": tri_keep,
                 })
+        self._mesh_blocks = blocks
         # Reverse to put topmost layer first in the probe walk order.
         layer_probes.reverse()
 
@@ -404,13 +656,13 @@ class _RenderMixin:
               else np.empty(0, dtype=np.float64))
 
         if reuse_geom:
-            # Same geometry as the last build — hand back the identical array
+            # Same geometry as the last build - hand back the identical array
             # objects so the set_mesh identity check in _render_impl skips the
             # GPU re-upload. vs (above) still aligns: the loop visited the
             # exact same (phys, net) blocks in the same order and extrude mode.
             xs, ys, zs, tris, no_current = cached_geom[1]
             if vs.size != xs.size:
-                # Values/geometry drift (e.g. stale cache) — rebuild geometry.
+                # Values/geometry drift (e.g. stale cache) - rebuild geometry.
                 reuse_geom = False
                 self._rail_geom_cache = None
                 return self._build_rail_arrays(
@@ -432,11 +684,45 @@ class _RenderMixin:
             self._rail_geom_cache = (geom_sig, (xs, ys, zs, tris, no_current))
         return xs, ys, zs, vs, tris, layer_probes, no_current
 
+    def _prism_tris(self, layer_index: int, hidden, etris: np.ndarray,
+                    n_in: int) -> np.ndarray:
+        """Triangle indices (local to the layer) of the layer's extruded 3D
+        prism, cached per layer and hidden-section set for the life of the
+        solve. Finding the mesh's boundary edges for the side walls is the
+        slow part of the 3D view; it does not depend on the layer's z."""
+        cache = self.__dict__.setdefault("_prism_tris_cache", {})
+        key = (layer_index, hidden)
+        tris = cache.get(key)
+        if tris is None:
+            tris = cache[key] = _prism_triangles(etris, n_in)
+        return tris
+
+    def _hide_gl_mesh(self) -> None:
+        """Stop drawing the heatmap mesh but keep it uploaded, so the next
+        layer shown costs no re-upload. Falls back to dropping it when
+        nothing is uploaded."""
+        if getattr(self, "_last_mesh_upload", None) is None:
+            self._clear_gl_mesh()
+            return
+        empty = np.empty(0, dtype=np.int64)
+        self._gl_viewer.set_mesh_draw_ranges(empty, empty)
+        self._gl_viewer.set_mesh_extent(None, 0.0)
+
+    def _mesh_alpha_blocks(self) -> list[dict]:
+        """The batch's blocks, top-first, in the shape the per-vertex alpha
+        builders walk (``physical`` / ``net`` / ``n_vertices``). Hidden
+        layers are included: their vertices are still in the buffer."""
+        return list(reversed(getattr(self, "_mesh_blocks", None) or []))
+
     def _layer_cache_key(self, layer_index: int, derive_fn) -> tuple:
         """Key of one layer's per-mode values in ``_layer_cache``. The Copper
         ROI mode's values also depend on the selected target load."""
         if derive_fn is _copper_roi_per_vertex:
             return (layer_index, id(derive_fn), getattr(self, "_roi_key", None))
+        # A What-If difference view caches its own (what-if - base) values.
+        diff = getattr(self, "_whatif_diff_live", None)
+        if diff is not None:
+            return (layer_index, id(derive_fn), "whatif-diff", diff["id"])
         return (layer_index, id(derive_fn))
 
     def _layer_arrays(self, layer_index: int, derive_fn) -> dict:
@@ -449,9 +735,9 @@ class _RenderMixin:
         immutable so the cache lives for the session.
 
         Keying on ``id(derive_fn)`` (rather than the mode label) means
-        modes that share a derive function — e.g. 'Voltage' and
+        modes that share a derive function - e.g. 'Voltage' and
         'Voltage Drop', which both use ``_voltage_per_vertex`` (Voltage
-        Drop's shift is applied later, downstream in ``_render``) —
+        Drop's shift is applied later, downstream in ``_render``) -
         share a single cache entry.
         """
         key = self._layer_cache_key(layer_index, derive_fn)
@@ -462,25 +748,31 @@ class _RenderMixin:
         # Mode-independent geometry (coords / triangulation / shape / masks),
         # built and cached once per layer. This holds the per-kept-mesh
         # ``(tris_local, pot, pd, n)`` tuples so the values below are computed
-        # over the EXACT same kept-mesh set and order — vs stays aligned to xs.
+        # over the EXACT same kept-mesh set and order - vs stays aligned to xs.
         geom = self._layer_geometry(layer_index)
         conductance = geom["_conductance"]
         if derive_fn is _copper_roi_per_vertex:
             vs_parts = self._roi_vertex_values(layer_index, geom)
         else:
+            sigma = solve_copper_conductivity(
+                self.metadata, self.solution.problem.layers[layer_index].name)
             vs_parts = [
-                np.asarray(derive_fn(tris_local, pot, pd, conductance, n),
+                np.asarray(derive_fn(tris_local, pot, pd, conductance, n,
+                                     sigma),
                            dtype=np.float64)
                 for (tris_local, pot, pd, n) in geom["_kept"]
             ]
         vs = (np.concatenate(vs_parts) if vs_parts
               else np.empty(0, dtype=np.float64))
+        if (getattr(self, "_whatif_diff_live", None) is not None
+                and derive_fn is not _copper_roi_per_vertex):
+            vs = self._whatif_diff_values(layer_index, derive_fn, vs)
 
         entry = {k: v for k, v in geom.items() if not k.startswith("_")}
         entry["vs"] = vs
         # The voltage sampler (_FastTriSampler) is built lazily on first cursor
         # hover via _ensure_interpolator() and written back to THIS (layer,
-        # mode) entry — it interpolates the mode's values, so it's per-mode.
+        # mode) entry - it interpolates the mode's values, so it's per-mode.
         entry["interpolator"] = None
         self._layer_cache[key] = entry
         return entry
@@ -497,7 +789,7 @@ class _RenderMixin:
 
         ls = self.solution.layer_solutions[layer_index]
         layer = self.solution.problem.layers[layer_index]
-        # Lean format: per-mesh-component numpy arrays — no half-edge
+        # Lean format: per-mesh-component numpy arrays - no half-edge
         # iteration, no per-vertex Python attribute access.
         xys_meshes = ls.vertex_xys
         tris_meshes = ls.triangles
@@ -510,7 +802,7 @@ class _RenderMixin:
         # Per-vertex no-current mask (0/1), parallel to xs.
         mnc_parts: list[np.ndarray] = []
         # Per-kept-mesh (tris_local, pot, pd, n) for the mode-specific value
-        # pass — keeps vs aligned to xs with the identical skip logic.
+        # pass - keeps vs aligned to xs with the identical skip logic.
         kept: list[tuple[np.ndarray, np.ndarray, np.ndarray, int]] = []
         kept_mesh_idx: list[int] = []
         nc_set = self._no_current_mesh_set()
@@ -574,6 +866,10 @@ class _RenderMixin:
             # toggling the outline overlay is just a buffer upload.
             "outline_segments": outline_segments,
             "used_indices": used_indices,
+            # (x_min, x_max, y_min, y_max) over every vertex of the layer.
+            "bounds": ((float(xs.min()), float(xs.max()),
+                        float(ys.min()), float(ys.max()))
+                       if xs.size else None),
             # Per-vertex 0/1 mask (parallel to xs) for "Grey no current copper".
             "no_current_mask": no_current_mask,
             "_kept": kept,
@@ -584,6 +880,37 @@ class _RenderMixin:
         }
         self._layer_geom_cache[layer_index] = geom
         return geom
+
+    def _layer_boundary_edges(self, layer_index: int) -> np.ndarray:
+        """``(E, 2)`` vertex-index pairs (into the layer's ``xs`` / ``ys`` /
+        ``vs``) of the FEM mesh's boundary edges - edges used by exactly
+        one triangle, i.e. the copper's outer edge and its holes as the
+        mesh actually draws them.
+
+        The relief view outlines the copper with these instead of the
+        shapely outline: each end is a mesh vertex with a known value, so
+        the outline can be lifted exactly like the surface (linear along
+        the edge, just as the triangle edge is) with no resampling.
+        Built lazily - only the relief view needs it - and cached on the
+        layer's geometry entry."""
+        geom = self._layer_geometry(layer_index)
+        cached = geom.get("_boundary_edges")
+        if cached is not None:
+            return cached
+        tris = np.asarray(geom["tris"], dtype=np.int64)
+        if tris.size == 0:
+            edges = np.empty((0, 2), dtype=np.int64)
+        else:
+            e = np.concatenate(
+                (tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]))
+            e.sort(axis=1)
+            n = int(tris.max()) + 1
+            _, first, counts = np.unique(e[:, 0] * n + e[:, 1],
+                                         return_index=True,
+                                         return_counts=True)
+            edges = e[first[counts == 1]]
+        geom["_boundary_edges"] = edges
+        return edges
 
     def _layer_vectors(self, layer_index: int) -> dict | None:
         """Build (and cache) the per-triangle current-density vector
@@ -596,16 +923,16 @@ class _RenderMixin:
 
         Returned dict has:
 
-        * ``xs, ys`` — ``(N,)`` float64 vertex coordinates (mm) packed
+        * ``xs, ys`` - ``(N,)`` float64 vertex coordinates (mm) packed
           across all mesh components of the layer (same packing scheme
           as :meth:`_layer_arrays`).
-        * ``tris`` — ``(M, 3)`` int32 triangle indices.
-        * ``cx, cy`` — ``(M,)`` triangle centroid coordinates (mm).
-        * ``Jx, Jy`` — ``(M,)`` per-triangle current-density components
+        * ``tris`` - ``(M, 3)`` int32 triangle indices.
+        * ``cx, cy`` - ``(M,)`` triangle centroid coordinates (mm).
+        * ``Jx, Jy`` - ``(M,)`` per-triangle current-density components
           (A/mm). Zero on degenerate (zero-area) triangles.
-        * ``trifinder`` — matplotlib ``TriFinder`` for point-in-triangle
+        * ``trifinder`` - matplotlib ``TriFinder`` for point-in-triangle
           lookups during arrow grid sampling.
-        * ``bounds`` — ``(x_min, x_max, y_min, y_max)`` of the layer.
+        * ``bounds`` - ``(x_min, x_max, y_min, y_max)`` of the layer.
         """
         cached = self._layer_vec_cache.get(layer_index)
         if cached is not None:
@@ -684,7 +1011,7 @@ class _RenderMixin:
     # Pre-exaggeration mm offset applied to arrow z in 3D mode so the
     # arrow sits above the copper top face instead of z-fighting with
     # it. Scaled by the GL viewer's vertical-exaggeration uniform, so a
-    # 0.0025 mm lift becomes 0.125 mm at the default 50× — enough to
+    # 0.0025 mm lift becomes 0.125 mm at the default 50× - enough to
     # clear z-fight without the arrow visibly floating above the copper.
     # Manual-adjust knob: bump this up if you still see z-fighting,
     # drop it if the arrows look detached from the layer.
@@ -711,7 +1038,7 @@ class _RenderMixin:
         ``density`` is the approximate number of arrows along the
         shorter side of the *combined* visible-layer bounds. Spacing is
         shared across every layer in this pass so a small island layer
-        and a full-board plane get the same arrow size — and is derived
+        and a full-board plane get the same arrow size - and is derived
         from world bounds (not the viewport), so zoom / pan / 3D dolly
         don't change the sample positions or trigger a rebuild.
         """
@@ -731,7 +1058,7 @@ class _RenderMixin:
         # Pre-pass: resolve per-layer vector caches once and take the
         # union of their bounds. The arrow spacing is derived from this
         # union (not each layer's own bounds), so every layer in the
-        # current selection gets the same arrow size — otherwise a tiny
+        # current selection gets the same arrow size - otherwise a tiny
         # island layer would render thousands of tiny arrows next to a
         # plane layer's coarse grid.
         resolved: list[tuple[dict, dict]] = []
@@ -785,6 +1112,12 @@ class _RenderMixin:
             gy_flat = gy_grid.ravel()
             tri_idx = vec["trifinder"](gx_flat, gy_flat)
             mask = tri_idx >= 0
+            keep = lp.get("tri_keep")
+            if keep is not None and keep.size == vec["tris"].shape[0]:
+                # Hidden shorted sections: no arrows over copper not drawn.
+                # (_layer_vectors packs triangles exactly as the heatmap
+                # geometry does, so the mask indexes both.)
+                mask &= keep[np.where(mask, tri_idx, 0)]
             if not mask.any():
                 continue
             px = gx_flat[mask]
@@ -845,14 +1178,17 @@ class _RenderMixin:
 
     def _refresh_arrows(self) -> None:
         """Push the current-arrow overlay (or clear it) based on the
-        side-panel state. Works in both 2D and 3D — in 3D each arrow is
+        side-panel state. Works in both 2D and 3D - in 3D each arrow is
         lifted to its layer's stackup z so it floats on the copper top
         face."""
         if (not hasattr(self, "show_arrows_box")
                 or self._gl_viewer is None):
             return
+        # Relief view: arrows sit on the flat layer plane and would be
+        # buried under (or float over) the lifted surface - hide them.
         if (not self.show_arrows_box.isChecked()
-                or not self._layer_probes):
+                or not self._layer_probes
+                or self._gl_viewer.relief_z_span() > 0.0):
             self._gl_viewer.clear_arrows()
             return
         density = float(self.arrow_spacing_slider.value())
@@ -866,7 +1202,7 @@ class _RenderMixin:
     # ``_BUSY_POPUP_DELAY_MS`` the modal "Updating display…" popup
     # appears mid-flight; if it finishes faster, no popup is ever shown.
     # The deferred-show pattern means we don't have to predict slowness
-    # up front — fast cached operations cost nothing, slow ones get the
+    # up front - fast cached operations cost nothing, slow ones get the
     # dialog without flashing it on quick toggles. Used by both the
     # render path and the overlay-refresh path (all-copper toggles on
     # big boards run through :meth:`_refresh_overlay_geometry`, not
@@ -877,7 +1213,7 @@ class _RenderMixin:
         # Re-entrancy: the inner work pumps QApplication.processEvents()
         # (via :meth:`_pump_busy_ui`) so the deferred-show timer can fire
         # and the marquee can repaint. If a queued signal re-enters this
-        # wrapper mid-flight, drop it — running the work twice would
+        # wrapper mid-flight, drop it - running the work twice would
         # corrupt GL state (half-pushed meshes, mis-ordered overlay
         # batches). The popup itself is ApplicationModal so it blocks
         # user input on other windows; in practice this guard only fires
@@ -888,7 +1224,7 @@ class _RenderMixin:
         # work leaves the control out of sync with the view (the second rail's
         # eye reads "open" but its copper is never pushed until an unrelated
         # re-render). Remember the most recent pending work and run one trailing
-        # pass once the current one returns — mirroring _render's coalescing.
+        # pass once the current one returns - mirroring _render's coalescing.
         # Latest-wins is safe: each work rebuilds fully from the current widget
         # state, so the final pass reflects every flipped toggle.
         if self._render_busy_active:
@@ -908,7 +1244,7 @@ class _RenderMixin:
                 return
             d = QProgressDialog("Updating display…", "", 0, 0, self)
             d.setWindowTitle("Working")
-            # The work isn't cancellable — it's one synchronous call.
+            # The work isn't cancellable - it's one synchronous call.
             # Strip the cancel button so the dialog is unambiguously a
             # busy indicator.
             d.setCancelButton(None)
@@ -928,9 +1264,21 @@ class _RenderMixin:
         timer.setSingleShot(True)
         timer.timeout.connect(_show_popup)
         timer.start(self._BUSY_POPUP_DELAY_MS)
+        # Hold the GL view's repaints until the work is done. The work pushes
+        # its batches one at a time and pumps the event loop between them;
+        # without this every pump repaints the whole scene with whatever has
+        # been pushed so far - a dozen full redraws per refresh, which on a
+        # large board costs more than the refresh itself. Re-enabling
+        # schedules the single repaint that shows the finished result.
+        gv = getattr(self, "_gl_viewer", None)
+        hold = gv is not None and hasattr(gv, "setUpdatesEnabled")
+        if hold:
+            gv.setUpdatesEnabled(False)
         try:
             work()
         finally:
+            if hold and _qt_widget_alive(gv):
+                gv.setUpdatesEnabled(True)
             timer.stop()
             timer.deleteLater()
             if dlg_box[0] is not None:
@@ -965,13 +1313,17 @@ class _RenderMixin:
         if now - self._last_pump_time < 0.03:
             return
         self._last_pump_time = now
-        QApplication.processEvents()
+        # Timers and paints only. Mouse / key events wait until the work is
+        # done: handling a hover or a click half-way through a refresh runs
+        # the probe (or a second refresh) against half-pushed state, and the
+        # busy popup has nothing to click anyway.
+        QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
 
     def _render(self) -> None:
         # Re-entrancy guard. _render_impl pumps QApplication.processEvents()
         # at every stage boundary (to keep the busy-popup marquee alive); a
-        # queued signal that connects directly to _render — the outline
-        # toggle, the value-scale range change — can fire inside one of
+        # queued signal that connects directly to _render - the outline
+        # toggle, the value-scale range change - can fire inside one of
         # those pumps and re-enter before the modal busy dialog is up.
         # Running the body twice interleaved corrupts GL state (the
         # half-pushed-meshes hazard _run_with_busy_popup's own guard warns
@@ -1022,8 +1374,17 @@ class _RenderMixin:
         phys_list, rails, mode = self._current_selection()
         label, unit, derive_fn = self._mode_derive_fn(mode)
         is_via_current = (mode == _VIA_CURRENT_MODE)
+        # What-If difference view: draw what-if minus base for this mode
+        # (None when no difference is shown or the mode can't be differenced).
+        begin = getattr(self, "_whatif_begin_render", None)
+        diff_live = begin(mode) if callable(begin) else None
+        if diff_live is not None:
+            label = f"Δ {label} (what-if − base)"
+        upd_banner = getattr(self, "_update_whatif_banner", None)
+        if callable(upd_banner):
+            upd_banner()
 
-        # The "Reference to source return" toggle only affects Voltage mode —
+        # The "Reference to source return" toggle only affects Voltage mode -
         # hide it elsewhere. Set here (before any early-return path) so its
         # visibility tracks the mode even when there's no mesh to draw.
         src_ref_box = getattr(self, "src_ref_box", None)
@@ -1032,24 +1393,27 @@ class _RenderMixin:
 
         # Overlays (silkscreen / pads / components / designators) are
         # independent of the FEM heatmap. Refresh them up-front so a
-        # rail or 2D/3D change keeps them in sync — and so they still draw
+        # rail or 2D/3D change keeps them in sync - and so they still draw
         # when the early-outs below fire (no layer / rail selected).
         self._refresh_overlay_geometry(rails)
         # Same up-front treatment for the editor-mode component selection
-        # box — it must survive the no-layer / no-rail early-outs below.
+        # box - it must survive the no-layer / no-rail early-outs below.
         self._refresh_editor_selection()
 
         # Copper-mesh cmap follows the active mode: every other mode
         # paints the copper from its per-vertex scalar field, so we
         # need the viridis ramp. Via Current paints the heatmap onto
-        # the vias instead — the copper drops out as context, so we
+        # the vias instead - the copper drops out as context, so we
         # push a flat-grey LUT and ignore the per-vertex values.
-        self._ensure_gl_cmap("neutral" if is_via_current else "data")
+        # A difference picks its palette once its range is known (below).
+        diff_cmap = None
+        if diff_live is None:
+            self._ensure_gl_cmap("neutral" if is_via_current else "data")
 
         # Drop cached probe state until we build new layer probes.
         # In Via Current mode the per-vertex copper values are blanked
         # (vs_arr is zeroed below), so reporting them as "Via Current"
-        # would mislead — fall back to the underlying voltage label /
+        # would mislead - fall back to the underlying voltage label /
         # unit so the hover bar still reads a meaningful number for
         # the copper underneath the cursor. The via overlay (the
         # ``_via_hover_info`` suffix) is what surfaces the actual
@@ -1066,15 +1430,28 @@ class _RenderMixin:
             getattr(self.solution, "solver_info", {}).get("stub", False)
         )
         if not phys_list or not rails:
-            self._clear_gl_mesh()
+            # No layer showing but rails still selected: keep the mesh on
+            # the GPU so switching a layer back on is free.
+            if rails:
+                self._hide_gl_mesh()
+            else:
+                self._clear_gl_mesh()
+            self._gl_viewer.set_relief_height(0.0)
             self._gl_viewer.clear_outlines()
-            self._gl_viewer.clear_cylinders()
+            # Via / PTH barrels can still be wanted here: a Vias or Plated
+            # TH row on its show-everywhere eye, or a layer's all-copper eye
+            # with no rail selected. No heatmap without rails, so mode=None
+            # draws them in their plain row colours (an empty result clears).
+            if self.view_3d_box.isChecked():
+                self._push_via_cylinders(phys_list, rails, mode=None)
+            else:
+                self._gl_viewer.clear_cylinders()
             self._gl_viewer.clear_arrows()
             self._gl_viewer.clear_series_bars()
             self._gl_viewer.clear_stub_triangles()
             self._gl_viewer.set_overlay_top_right("")
             # Re-push the editor-directive markers even though there's no
-            # mesh / rails — the user is allowed to drop free SOURCE / SINK
+            # mesh / rails - the user is allowed to drop free SOURCE / SINK
             # markers on a Gerber import BEFORE any rail exists, and the
             # whole point of the click is to see them appear. Clearing
             # markers here on the rail-less early-out would wipe the marker
@@ -1086,10 +1463,9 @@ class _RenderMixin:
             if not phys_list:
                 self.summary_label.setText("(no layers selected)")
             elif is_stub:
-                action = self._stub_action_word()
                 self.summary_label.setText(
-                    f"(import complete — add Source / Sink directives "
-                    f"and press {action} to compute voltage distribution)"
+                    "(import complete - add Source / Sink directives "
+                    "and press Solve to compute voltage distribution)"
                 )
             else:
                 self.summary_label.setText("(no rails selected)")
@@ -1105,20 +1481,27 @@ class _RenderMixin:
         )
         self._layer_probes = layer_probes
         _mark("build_rail_arrays")
-        if xs.size == 0 or tris.size == 0:
-            self._clear_gl_mesh()
+        # The blocks actually drawn: visible layers that have triangles.
+        vis_blocks = [b for b in self._mesh_blocks
+                      if b["visible"] and b["n_tris"] > 0]
+        if not vis_blocks:
+            if xs.size == 0 or tris.size == 0:
+                self._clear_gl_mesh()
+            else:
+                self._hide_gl_mesh()
+            self._gl_viewer.set_relief_height(0.0)
             self._gl_viewer.clear_outlines()
             self._gl_viewer.clear_arrows()
             self._gl_viewer.clear_series_bars()
             self._gl_viewer.clear_stub_triangles()
             self._gl_viewer.set_overlay_top_right("")
-            # No heatmap mesh on these rails — e.g. a rail carrying a SOURCE
+            # No heatmap mesh on these rails - e.g. a rail carrying a SOURCE
             # but no SINK (an unsolved / open current loop), which is exactly
             # what the user is mid-way through wiring up in editor mode. Don't
             # wipe the markers here: the editor-mode source / sink markers and
             # the via overlays still belong on screen (they gate on the
             # all-copper eye, on for the top layer by default, not on the
-            # absent heatmap), so re-push them instead of clearing — mirroring
+            # absent heatmap), so re-push them instead of clearing - mirroring
             # the no-rails early-out above. Clearing here is what made a just-
             # placed source / sink vanish until a second eye was toggled.
             self._update_markers_and_legend(phys_list, rails)
@@ -1128,22 +1511,26 @@ class _RenderMixin:
                 self._gl_viewer.clear_cylinders()
             self._refresh_board_outline()
             if is_stub:
-                action = self._stub_action_word()
                 self.summary_label.setText(
-                    f"(import complete — press {action} to compute "
+                    "(import complete - press Solve to compute "
                     "voltage distribution for the placed directives)"
                 )
             else:
-                self.summary_label.setText("(no mesh — selected layers have no copper on these rails)")
+                self.summary_label.setText("(no mesh - selected layers have no copper on these rails)")
             self._ensure_mesh_failure_highlights()
             return
 
         # Vertices referenced by at least one triangle. Orphan vertices
         # (pinned to V=0 by the FEM solver to keep the linear system
         # well-conditioned) are invisible in the heatmap but would
-        # otherwise dominate min/max stats — especially in Voltage Drop
+        # otherwise dominate min/max stats - especially in Voltage Drop
         # mode where they'd appear as a fake -V_source drop.
-        used_idx = np.unique(tris.ravel())
+        # Taken over the VISIBLE blocks only - the batch also holds the
+        # hidden layers, which must not move the colour scale or the stats.
+        # Each layer's used-vertex list is cached with its geometry, so this
+        # is a concatenation rather than a scan of every triangle.
+        used_idx = np.concatenate(
+            [b["used"] + b["v0"] for b in vis_blocks])
         vs_used = vs[used_idx] if used_idx.size > 0 else vs
 
         # _build_rail_arrays returns numpy arrays directly; alias them
@@ -1152,13 +1539,13 @@ class _RenderMixin:
         ys_arr = ys
         vs_arr = vs
         tris_arr = tris
-        drop_reference: float | None = None
-        drop_reference_at: str = ""
+        # Voltage Drop reference per net (empty outside that mode).
+        drop_refs: dict[str, float] = {}
 
         if is_via_current:
             # Range comes from the per-via |I| report, restricted to vias
             # on the selected rails (independent of which physical layers
-            # are toggled visible — flipping layers shouldn't rescale the
+            # are toggled visible - flipping layers shouldn't rescale the
             # colour bar). Per-vertex copper values aren't meaningful in
             # this mode, so we zero them out; the neutral LUT collapses
             # every entry to the same grey anyway.
@@ -1177,83 +1564,18 @@ class _RenderMixin:
             if vmax <= vmin:
                 vmax = vmin + 1e-12
 
-        # Voltage Drop mode: anchor the reference at the SOURCE (highest
-        # voltage on the rail across any visible layer) and subtract it
-        # so the heatmap reads 0 V at the source and goes NEGATIVE
-        # toward the sinks. Pin voltages are sampled from the
-        # *per-layer* interpolator matching each pin's layer_id, so the
-        # reference is correct even when multiple physical layers are on.
-        if mode == _VOLTAGE_DROP_MODE:
-            target_layer_ids = {self._phys_name_to_layer_id.get(p)
-                                for p in phys_list}
-            target_layer_ids.discard(None)
-            rail_members = set(self._effective_rail_members(rails))
-            # layer_id → list of layer_probes (could be >1 if multiple
-            # nets in the rail group are on the same physical layer).
-            probes_by_layer: dict[int, list[dict]] = {}
-            for lp in layer_probes:
-                probes_by_layer.setdefault(lp["layer_id"], []).append(lp)
-
-            def _sample_pin_voltage(layer_id: int, x_mm: float,
-                                     y_mm: float, net: str) -> float | None:
-                # Prefer the probe whose net matches the pin's net; fall
-                # back to whichever probe on the same layer reports a
-                # non-masked sample.
-                candidates = probes_by_layer.get(layer_id, [])
-                ordered = sorted(candidates,
-                                  key=lambda lp: 0 if lp["net"] == net else 1)
-                for lp in ordered:
-                    interp = self._ensure_interpolator(lp)
-                    if interp is None:
-                        continue
-                    s = interp(x_mm, y_mm)
-                    try:
-                        if hasattr(s, "mask") and \
-                                bool(np.ma.getmaskarray(s).item()):
-                            continue
-                        v = float(s)
-                    except (TypeError, ValueError):
-                        continue
-                    if np.isfinite(v):
-                        return v
-                return None
-
-            def _collect_candidates(role_filter: str | None
-                                    ) -> list[tuple[float, str]]:
-                out: list[tuple[float, str]] = []
-                for d in (self.metadata or {}).get("directives", []):
-                    if role_filter is not None and d.get("role") != role_filter:
-                        continue
-                    for term in (d.get("terminals") or {}).values():
-                        for pin in term.get("pins", []):
-                            lid = pin.get("layer_id")
-                            if lid not in target_layer_ids:
-                                continue
-                            pnet = pin.get("net", "")
-                            if rail_members and pnet not in rail_members:
-                                continue
-                            v_at = _sample_pin_voltage(
-                                lid, pin.get("x_mm"), pin.get("y_mm"), pnet,
-                            )
-                            if v_at is None:
-                                continue
-                            out.append(
-                                (v_at, f"{d.get('label') or d.get('designator', '?')}"
-                                       f".{self._pin_display_pad(pin) or '?'}")
-                            )
-                return out
-
-            candidates = _collect_candidates("SOURCE")
-            if not candidates:
-                candidates = _collect_candidates(None)
-
-            if candidates:
-                drop_reference, drop_reference_at = max(candidates,
-                                                         key=lambda t: t[0])
-                vs_arr = vs_arr - drop_reference
+        # Voltage Drop mode: subtract each rail's own source voltage (see
+        # _drop_references) so the heatmap reads 0 V at every rail's source
+        # and goes NEGATIVE toward its sinks. The reference is per rail, so
+        # several rails share one scale: each hangs below its own zero.
+        if mode == _VOLTAGE_DROP_MODE and diff_live is None:
+            drop_refs = self._drop_references(rails, phys_list, layer_probes)
+            ref_vec = self._per_vertex_net_offsets(drop_refs, vs_arr.size)
+            if ref_vec is not None:
+                vs_arr = vs_arr - ref_vec
                 # Recompute range against the used (non-orphan) subset
-                # only, otherwise orphan pins shifted by -drop_reference
-                # would set a fake floor at -V_source.
+                # only, otherwise orphan pins shifted by their rail's
+                # reference would set a fake floor at -V_source.
                 vs_used = vs_arr[used_idx] if used_idx.size > 0 else vs_arr
                 vmin, vmax = float(vs_used.min()), float(vs_used.max())
                 vmax = _slider_data_max(vs_used, mode, vmax)
@@ -1264,39 +1586,37 @@ class _RenderMixin:
                 # its ~50-150 ms _FastTriSampler every render (per visible
                 # layer), store the constant drop shift on the probe and apply
                 # it at sample time in _probe_at_point. The lazily-built sampler
-                # then stays keyed to the BASE values — shared uncorrupted with
-                # plain Voltage mode (which uses the same _layer_cache entry) —
+                # then stays keyed to the BASE values - shared uncorrupted with
+                # plain Voltage mode (which uses the same _layer_cache entry) -
                 # and the costly per-render rebuild disappears. (Finding 3.7.)
                 for lp in layer_probes:
-                    lp["value_offset"] = drop_reference
+                    ref = drop_refs.get(lp["net"])
+                    if ref:
+                        lp["value_offset"] = ref
+            else:
+                drop_refs = {}
 
         # Voltage mode: reference each net to its own SOURCE return pin, so
         # the heatmap reads each net's true differential (<= rail voltage)
         # rather than an absolute potential that floats a fraction of a mV
         # above the rail (the global 0 V datum sits at a different GND node
-        # than the source return — see _source_return_offsets). Each net is
+        # than the source return - see _source_return_offsets). Each net is
         # shifted by its own offset; nets with no source (GND) are left as-is.
         # Opt-out via the "Reference to source return" toggle (default on;
         # visibility is managed at the top of _render).
         src_ref_on = src_ref_box is None or src_ref_box.isChecked()
-        if mode == "Voltage" and not is_via_current and src_ref_on:
-            offsets = self._source_return_offsets()
-            # Build a per-vertex offset aligned to vs_arr. vs_arr is
-            # concatenated in the original (bottom-first) loop order, while
-            # layer_probes was reversed to top-first — so walk the probes in
-            # reverse to recover the concatenation order and slice by the
-            # vertex count each slab contributed.
-            off_vec = np.zeros(vs_arr.size, dtype=np.float64)
-            pos = 0
-            any_off = False
-            for lp in reversed(layer_probes):
-                n = int(lp["n_vertices"])
-                off = offsets.get(lp["net"], 0.0)
-                if off:
-                    off_vec[pos:pos + n] = off
-                    any_off = True
-                pos += n
-            if any_off and pos == vs_arr.size:
+        # In a What-If difference, Voltage Drop shows the change in each
+        # net's source-referenced voltage (the source itself is fixed, so
+        # that IS the change in drop): both modes subtract the change in the
+        # source-return offset instead of the offset itself.
+        if ((mode == "Voltage" and not is_via_current and src_ref_on)
+                or (diff_live is not None and mode == _VOLTAGE_DROP_MODE)):
+            offsets = (diff_live["offsets"] if diff_live is not None
+                       else self._source_return_offsets())
+            # Per-vertex offset aligned to vs_arr (the batch's concatenation
+            # order, hidden layers included).
+            off_vec = self._per_vertex_net_offsets(offsets, vs_arr.size)
+            if off_vec is not None:
                 vs_arr = vs_arr - off_vec
                 vs_used = vs_arr[used_idx] if used_idx.size > 0 else vs_arr
                 vmin, vmax = float(vs_used.min()), float(vs_used.max())
@@ -1313,14 +1633,18 @@ class _RenderMixin:
                     if off:
                         lp["value_offset"] = off
 
-        x_min, x_max = float(xs_arr.min()), float(xs_arr.max())
-        y_min, y_max = float(ys_arr.min()), float(ys_arr.max())
+        # Bounds of what is drawn (per-layer bounds are cached).
+        vis_bounds = [b["bounds"] for b in vis_blocks if b["bounds"]]
+        x_min = min(b[0] for b in vis_bounds)
+        x_max = max(b[1] for b in vis_bounds)
+        y_min = min(b[2] for b in vis_bounds)
+        y_max = max(b[3] for b in vis_bounds)
         self._data_bounds = (x_min, x_max, y_min, y_max)
 
         # Default colour-scale window (percentile-clipped for spike-prone
         # modes so FEM singularities don't crush the visible range).
         # Use the used (non-orphan) subset for the percentile calc too.
-        # Via Current applies a similar clip — real boards have a
+        # Via Current applies a similar clip - real boards have a
         # long-tail distribution (lots of low-current stitching vias,
         # a handful of high-current vias near regulators), so a raw
         # min..max map crushes 99% of the vias into the bottom of the
@@ -1338,16 +1662,52 @@ class _RenderMixin:
 
         # Resolve the linear vs log colour scale for this render. Log is
         # only meaningful for the wide-dynamic-range modes and needs a
-        # strictly positive window, so it's decided here — once — and the
+        # strictly positive window, so it's decided here - once - and the
         # GL push, the scale bar and the baked via overlays all key off
         # ``self._log_active`` / ``self._log_floor`` for a consistent map.
-        log_eligible = mode in _LOG_ELIGIBLE_MODES
+        if diff_live is not None:
+            # Signed change, white = no change. When the change goes both
+            # ways the window is symmetric around 0; when it goes one way
+            # only (e.g. a hotter board can only lower voltages) it runs from
+            # the worst change to 0 on that half of the palette, so no part
+            # of the key is spent on values that don't occur. Spike-prone
+            # modes clip at the 99th percentile of |d|.
+            used_vals = vs_arr[used_idx] if used_idx.size > 0 else vs_arr
+            abs_used = np.abs(used_vals)
+            full = float(abs_used.max()) if abs_used.size else 0.0
+            clip = full
+            if mode in _SPIKE_PRONE_MODES and abs_used.size >= 100:
+                clip = float(np.percentile(abs_used, 99.0))
+            full = max(full, 1e-15)
+            clip = max(min(clip, full), 1e-15)
+            lo = float(used_vals.min()) if used_vals.size else 0.0
+            hi = float(used_vals.max()) if used_vals.size else 0.0
+            # Opposite-sign values under 1 % of the largest change are
+            # solver noise, not a real improvement / worsening.
+            noise = 0.01 * full
+            base_cmap = self._whatif_diff_cmap(mode)
+            if hi <= noise and lo < 0.0:
+                vmin, vmax = -full, 0.0
+                display_min, display_max = -clip, 0.0
+                diff_cmap = self._whatif_half_cmap(base_cmap, "low")
+            elif lo >= -noise and hi > 0.0:
+                vmin, vmax = 0.0, full
+                display_min, display_max = 0.0, clip
+                diff_cmap = self._whatif_half_cmap(base_cmap, "high")
+            else:
+                vmin, vmax = -full, full
+                display_min, display_max = -clip, clip
+                diff_cmap = base_cmap
+            if self._gl_cmap_kind != "diff:" + diff_cmap:
+                self._gl_viewer.set_colormap(_build_cmap_lut(diff_cmap))
+                self._gl_cmap_kind = "diff:" + diff_cmap
+        log_eligible = mode in _LOG_ELIGIBLE_MODES and diff_live is None
         self._log_active = (self._log_scale and log_eligible
                             and math.isfinite(vmax) and vmax > 0.0)
         if self._log_active:
             self._log_floor = max(vmax * 10.0 ** (-_LOG_SCALE_DECADES),
                                    1e-300)
-            # A log axis can't show zero / negatives — floor the window.
+            # A log axis can't show zero / negatives - floor the window.
             # It also keeps the bulk readable AND the spikes on-scale by
             # itself, so the default window spans the full (floored) data
             # range rather than the linear-scale percentile clip.
@@ -1356,14 +1716,14 @@ class _RenderMixin:
         else:
             self._log_floor = 1e-12
 
-        # If the heatmap selection (layers/rails/mode/rail-only-filter/scale)
-        # hasn't changed since the last render — e.g. a 2D ↔ 3D toggle, which
-        # only rebuilds the mesh geometry — keep the user's current clamp
+        # If the heatmap selection (layers/rails/mode/scale)
+        # hasn't changed since the last render - e.g. a 2D ↔ 3D toggle, which
+        # only rebuilds the mesh geometry - keep the user's current clamp
         # instead of snapping back to the auto-detected default. A linear↔log
         # switch counts as a change so the window resets to the new default.
         selection_sig = (tuple(phys_list), tuple(rails), mode,
-                         self.rail_only_box.isChecked(), self._log_active,
-                         src_ref_on)
+                         self._log_active, src_ref_on,
+                         None if diff_live is None else diff_live["id"])
         preserve_scale = (self._last_scale_selection == selection_sig)
         self._last_scale_selection = selection_sig
         if preserve_scale:
@@ -1373,12 +1733,12 @@ class _RenderMixin:
             levels_min, levels_max = display_min, display_max
 
         # Push everything to the GPU. set_mesh is the heavy upload. Skip it when
-        # the geometry arrays are the exact same objects as the last push — a
+        # the geometry arrays are the exact same objects as the last push - a
         # re-render that reuses the cached geometry without rebuilding the rail
         # arrays. set_mesh resets the per-vertex alpha / neutral / values, but
         # the host re-pushes those unconditionally below, so a skip is safe.
         # ``zs`` is per-vertex z (mm, pre-exaggeration); only used by the
-        # 3D mode's perspective MVP — ignored by the 2D ortho path.
+        # 3D mode's perspective MVP - ignored by the 2D ortho path.
         _mark("prep")
         # Compare by object identity against the *retained* last-pushed arrays
         # (holding the references so a garbage-collected array's id can't be
@@ -1393,6 +1753,21 @@ class _RenderMixin:
                                       data_bounds=self._data_bounds,
                                       zs=zs.astype(np.float32))
             self._last_mesh_upload = (xs_arr, ys_arr, tris_arr, zs)
+        # Which layers of the uploaded batch to draw: one index run per
+        # visible block, neighbours merged. This - not a re-upload - is all
+        # a layer eye changes.
+        firsts: list[int] = []
+        counts: list[int] = []
+        for b in vis_blocks:
+            first, count = 3 * b["t0"], 3 * b["n_tris"]
+            if firsts and firsts[-1] + counts[-1] == first:
+                counts[-1] += count
+            else:
+                firsts.append(first)
+                counts.append(count)
+        self._gl_viewer.set_mesh_draw_ranges(firsts, counts)
+        self._gl_viewer.set_mesh_extent(
+            self._data_bounds, max(b["z"] for b in vis_blocks))
         # Values + levels are pushed through _gl_scale: identity on a
         # linear scale, log10 (floored) on a log scale. Pushing both in
         # the same space means the GL viewer's linear normalisation
@@ -1400,14 +1775,18 @@ class _RenderMixin:
         self._gl_viewer.set_values(self._gl_scale(vs_arr).astype(np.float32))
         self._gl_viewer.set_levels(float(self._gl_scale(levels_min)),
                                     float(self._gl_scale(levels_max)))
+        # Relief view height (3D): needs the levels + data bounds above and
+        # must land before the markers, which are seated on the surface.
+        self._apply_relief()
         # Per-vertex mesh alpha: combines the per-layer Transparency
         # control with editor-mode connectivity dimming. Pushed after
         # set_mesh (which invalidates any previous alpha array).
         self._gl_viewer.set_vertex_alpha(
-            self._combined_mesh_alpha_array(layer_probes, xs_arr.size)
+            self._combined_mesh_alpha_array(self._mesh_alpha_blocks(),
+                                            xs_arr.size)
         )
         # Grey solved dead-end (no-current) copper when the "Grey no current
-        # copper" toggle is on — the same toggle that greys FEM-excluded
+        # copper" toggle is on - the same toggle that greys FEM-excluded
         # stubs. Pushed as the per-vertex neutral mask; cleared otherwise so
         # the copper paints from the colormap as usual. Skipped in Via
         # Current mode, where the whole copper is already a neutral backdrop.
@@ -1426,10 +1805,19 @@ class _RenderMixin:
         # Carry the user's chosen colour scheme through the re-render
         # (mode / layer / rail switches must not snap it back to default).
         self.scale_controller.setLogVisible(log_eligible)
+        user_cmap = self._cmap_name
         self._update_scale_controller(vmin, vmax, display_min, display_max,
-                                       self._cmap_name, label, unit,
+                                       (diff_cmap
+                                        if diff_cmap is not None
+                                        else self._cmap_name),
+                                       label, unit,
                                        reset_selection=not preserve_scale,
                                        log_active=self._log_active)
+        # The difference palette is temporary - keep the user's choice.
+        self._cmap_name = user_cmap
+        # Relief axis values: needs the window, unit and data range the
+        # scale controller was just given.
+        self._push_relief_axis()
         _mark("scale_controller")
 
         # Markers + legend (also overlaid via the GLMeshViewer's QPainter
@@ -1437,58 +1825,69 @@ class _RenderMixin:
         self._update_markers_and_legend(phys_list, rails)
         _mark("markers_legend")
 
-        # Layer + pad outlines (GL_LINES). Cheap toggle — segments are
+        # Layer + pad outlines (GL_LINES). Cheap toggle - segments are
         # cached at first use, so flipping either checkbox just uploads /
         # clears one VBO pair.
         self._refresh_outlines(layer_probes, phys_list, rails)
         _mark("outlines")
 
-        # Stub-copper overlay — polygons of copper the FEM excluded.
+        # Stub-copper overlay - polygons of copper the FEM excluded.
         # Always pushed so users see what's there even when arrows /
         # outlines / heatmap-vias are off. Default is flat grey; if the
         # user opts into colour-by-V we sample the same-net solved
-        # layer at each stub's centroid using ``mode`` + ``drop_reference``.
-        self._push_stubs(phys_list, rails, mode=mode,
-                          drop_reference=drop_reference)
+        # layer at each stub's centroid using ``mode`` + ``drop_refs``.
+        # In a What-If difference these overlays would show BASE values on
+        # a difference scale, so they are left off.
+        if diff_live is None:
+            self._push_stubs(phys_list, rails, mode=mode,
+                             drop_refs=drop_refs)
+        else:
+            self._gl_viewer.clear_stub_triangles()
         _mark("stubs")
 
-        # Series-component bars — gradient rectangles between the two
+        # Series-component bars - gradient rectangles between the two
         # terminal pin positions of each RESISTOR directive.
-        self._push_series_bars(phys_list, rails, mode,
-                               drop_reference=drop_reference)
+        if diff_live is None:
+            self._push_series_bars(phys_list, rails, mode,
+                                   drop_refs=drop_refs)
+        else:
+            self._gl_viewer.clear_series_bars()
         _mark("series_bars")
 
-        # Via cylinders — only meaningful in 3D mode (in 2D they'd
+        # Via cylinders - only meaningful in 3D mode (in 2D they'd
         # collapse to overlapping circles at z=0). The heatmap-vias path
         # needs the same Voltage-Drop reference the layer heatmap used.
         # Via Current mode always pushes cylinders in 3D; in 2D the
         # per-via colours are emitted via the marker overlay path inside
         # :meth:`_update_markers_and_legend`.
-        self._last_drop_reference = drop_reference
-        if self.view_3d_box.isChecked():
+        self._last_drop_refs = drop_refs
+        if self.view_3d_box.isChecked() and diff_live is None:
             self._push_via_cylinders(phys_list, rails, mode=mode)
         else:
             self._gl_viewer.clear_cylinders()
         _mark("via_cylinders")
 
         # Current-flow arrow overlay (2D only). Cheap if disabled.
-        self._refresh_arrows()
+        if diff_live is None:
+            self._refresh_arrows()
+        else:
+            self._gl_viewer.clear_arrows()
         _mark("arrows")
 
-        # Board outline overlay — independent of layer/rail selection.
+        # Board outline overlay - independent of layer/rail selection.
         self._refresh_board_outline()
         _mark("board_outline")
 
         # Fit to data ONLY on the very first render (or while we're
         # still waiting for the deferred initial fit after Qt sizes the
-        # widget). Subsequent renders — layer toggles, mode/rail
-        # changes — leave the user's pan/zoom alone.
+        # widget). Subsequent renders - layer toggles, mode/rail
+        # changes - leave the user's pan/zoom alone.
         if self._need_initial_fit:
             self._fit_board_to_canvas()
 
         self._ensure_mesh_failure_highlights()
 
-        # Summary stats over the mesh's actual values — orphan vertices
+        # Summary stats over the mesh's actual values - orphan vertices
         # excluded (same reason as the scale-range filtering above). In
         # Via Current mode the per-vertex copper values are blanked, so
         # we report stats over the per-via |I| set instead.
@@ -1510,6 +1909,18 @@ class _RenderMixin:
                 )
         else:
             vs_used = vs_arr[used_idx] if used_idx.size > 0 else vs_arr
+            if diff_live is not None:
+                self.summary_label.setText(
+                    f"<b>{label}</b><br>"
+                    f"min Δ = {vs_used.min():+.4g} {unit}<br>"
+                    f"max Δ = {vs_used.max():+.4g} {unit}<br>"
+                    f"mean Δ = {vs_used.mean():+.4g} {unit}<br>"
+                    "red = worse, blue = better"
+                )
+                _mark("summary")
+                if _prof is not None:
+                    _prof.append(("TOTAL", time.perf_counter() - _t0))
+                return
             self.summary_label.setText(
                 f"<b>{label}</b><br>"
                 f"min = {vs_used.min():.4g} {unit}<br>"
@@ -1532,18 +1943,19 @@ class _RenderMixin:
         """Push fresh data bounds + label/unit into the scale controller.
 
         With ``reset_selection=True`` (default) the user clamp snaps back
-        to (sel_min, sel_max) — that's the right behaviour across layer /
+        to (sel_min, sel_max) - that's the right behaviour across layer /
         rail / mode changes (e.g. a Voltage Drop clamp of -0.05..-0.01 is
         nonsense when you switch to Current Density). Callers re-rendering
         the same selection (e.g. a 2D/3D toggle) pass ``False`` so the
         user's existing clamp is preserved.
 
-        ``log_active`` is the effective scale type — the gradient strip
+        ``log_active`` is the effective scale type - the gradient strip
         needs it set before :meth:`ScaleController.setRange` so the
         handles land at the right (log-spaced) positions.
         """
         self._cmap_name = cmap_name
         self.scale_controller.setColormap(cmap_name)
+        self._sync_heatmap_tab_bar()
         self.scale_controller.setLogActive(log_active)
         self.scale_controller.setLabelUnit(label, unit)
         self.scale_controller.setRange(data_min, data_max,
@@ -1585,7 +1997,7 @@ class _RenderMixin:
             return data_min, data_max
         sel_max = float(np.percentile(arr, self._display_percentile_high))
         # Only clip when the percentile is meaningfully below the raw
-        # max — otherwise the slider's drag-to-real-max range
+        # max - otherwise the slider's drag-to-real-max range
         # collapses and the heatmap reads the same as the unclipped
         # case anyway.
         if sel_max >= data_max * 0.95:
@@ -1615,7 +2027,7 @@ class _RenderMixin:
             return data_min, data_max
         sel_max = float(np.percentile(vs_arr, self._display_percentile_high))
         # Only clip if the percentile is meaningfully below the actual
-        # max — otherwise the slider's drag-to-real-max range collapses.
+        # max - otherwise the slider's drag-to-real-max range collapses.
         if sel_max >= data_max * 0.95:
             return data_min, data_max
         if sel_max <= data_min:

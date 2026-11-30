@@ -6,9 +6,17 @@ import matplotlib
 import matplotlib.colors
 import numpy as np
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidgetItem, QWidget
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QListWidgetItem,
+    QToolButton,
+    QWidget,
+)
 
+from fypa.via_kinds import BOARD_VIA_KINDS, VIA_KIND_LABELS
+from fypa.viewer import copper_tris as _copper_tris
+from fypa.viewer import truetype_text as _truetype_text
 from fypa.viewer.diagnostics import (
     _MESH_FAILURE_MARKER_RADIUS_MM,
     _mesh_failure_marker_xy,
@@ -20,12 +28,14 @@ from fypa.viewer.overlays import (
     _OVERLAY_DEFAULT_BOTTOM_COLORS,
     _OVERLAY_DEFAULT_COLORS,
     _overlay_default_solid,
+    _OVERLAY_DEFAULT_VIS,
     _overlay_fan_tris,
     _overlay_hole_ring,
     _OVERLAY_LAYERS,
     _overlay_outline_tris,
     _overlay_ribbon_outline_tris,
     _OVERLAY_WIRE_HALF_MM,
+    _VIA_OVERLAY_KEYS,
 )
 from fypa.viewer.theme import _T
 from fypa.viewer.widgets import (
@@ -44,17 +54,17 @@ class _OverlayPanelMixin:
     # --- Overlays control ----------------------------------------------------
 
     def _init_overlay_state(self) -> None:
-        """Build the Overlays control's state dict — the source of truth
+        """Build the Overlays control's state dict - the source of truth
         that :meth:`_build_overlay_list` renders rows from.
 
         One entry per overlay layer. ``split`` says whether the layer is
         shown as one merged row or separate Top / Bottom rows; each row
-        variant (``both`` / ``top`` / ``bottom``) tracks ``vis`` — one of
+        variant (``both`` / ``top`` / ``bottom``) tracks ``vis`` - one of
         ``None`` (hidden), ``"rails"`` (visible on the selected rails only)
-        or ``"all"`` (visible everywhere) — and ``solid`` (the fill style).
+        or ``"all"`` (visible everywhere) - and ``solid`` (the fill style).
 
         Draw colour lives separately. ``self._overlay_colors`` holds the
-        primary colour per layer — used by a merged row and the Top side of
+        primary colour per layer - used by a merged row and the Top side of
         a split one. ``self._overlay_bottom_colors`` holds the distinct
         colour for the layer's Bottom side (``None`` == follow the primary);
         it applies whether the layer is split or merged. Both are seeded
@@ -65,16 +75,24 @@ class _OverlayPanelMixin:
         self._overlay_state: dict[str, dict] = {}
         for key, _label, has_sides in _OVERLAY_LAYERS:
             solid0 = _overlay_default_solid(key)
+            vis0 = _OVERLAY_DEFAULT_VIS.get(key)
             # ``alpha_step`` is the TransparencyButton's step count (0..4);
             # 0 == 0% transparent == fully opaque. New rows start opaque.
             st: dict = {
                 "split": False,
-                "both": {"vis": None, "solid": solid0, "alpha_step": 0},
+                "both": {"vis": vis0, "solid": solid0, "alpha_step": 0},
             }
             if has_sides:
                 st["top"] = {"vis": None, "solid": solid0, "alpha_step": 0}
                 st["bottom"] = {"vis": None, "solid": solid0, "alpha_step": 0}
             self._overlay_state[key] = st
+        # Via-kind sub-rows of the Vias row (see _VIA_OVERLAY_KEYS). ``kinds``
+        # holds ``{kind: {"vis": …}}`` only for a kind set apart from the
+        # row; ``kinds_open`` is whether the sub-rows are unfolded.
+        self._overlay_state["vias"]["kinds"] = {}
+        self._overlay_state["vias"]["kinds_open"] = True
+        # Own colour per via kind; a kind absent here follows the Vias row.
+        self._via_kind_colors: dict[str, tuple[float, float, float]] = {}
 
         self._overlay_colors: dict[str, tuple[float, float, float]] = dict(
             _OVERLAY_DEFAULT_COLORS)
@@ -105,6 +123,17 @@ class _OverlayPanelMixin:
                 continue
             if "split" in st:
                 self._overlay_state[key]["split"] = bool(st["split"])
+            if key == "vias":
+                if "kinds_open" in st:
+                    self._overlay_state[key]["kinds_open"] = bool(
+                        st["kinds_open"])
+                kinds = st.get("kinds")
+                for kind, src in (kinds.items()
+                                  if isinstance(kinds, dict) else ()):
+                    if (kind in BOARD_VIA_KINDS and isinstance(src, dict)
+                            and src.get("vis", "") in valid_vis):
+                        self._overlay_state[key]["kinds"][kind] = {
+                            "vis": src["vis"]}
             for variant in ("both", "top", "bottom"):
                 src = st.get(variant)
                 if variant not in self._overlay_state[key] or not isinstance(
@@ -126,7 +155,7 @@ class _OverlayPanelMixin:
         """Override the built-in overlay colours with any saved in the open
         .fypa project (``viewer_settings["overlay_colors"]``).
 
-        Each entry is ``{"primary": [r, g, b], "bottom": [r, g, b]}`` —
+        Each entry is ``{"primary": [r, g, b], "bottom": [r, g, b]}`` -
         ``"bottom"`` present only when the user pinned a distinct Bottom
         colour. A bare ``[r, g, b]`` list is also accepted (the colours
         were stored that way before split colours existed). Unknown keys
@@ -153,6 +182,12 @@ class _OverlayPanelMixin:
             if isinstance(val, dict):
                 primary, bottom = _rgb(val.get("primary")), _rgb(
                     val.get("bottom"))
+                kinds = val.get("kinds") if key == "vias" else None
+                for kind, v in (kinds.items()
+                                if isinstance(kinds, dict) else ()):
+                    rgb = _rgb(v)
+                    if kind in BOARD_VIA_KINDS and rgb is not None:
+                        self._via_kind_colors[kind] = rgb
             else:
                 primary, bottom = _rgb(val), None   # legacy flat form
             if primary is not None:
@@ -175,15 +210,17 @@ class _OverlayPanelMixin:
         flips, so the list re-sizes to whatever the current state needs.
 
         Gerber-sourced designs have no component/pad/overlay/designator
-        geometry, so only the "Board outline" row is shown for them."""
+        geometry, so only the rows derivable from copper + drill data are
+        shown for them (vias, NPTH, board outline)."""
         self.overlay_list.clear()
         n_rows = 0
         gerber_only = self._is_gerber_source()
         for key, label, has_sides in _OVERLAY_LAYERS:
             # Gerber imports carry no component/pad/overlay/designator data,
-            # so only rows derivable from copper + drill data are shown: the
-            # board outline and non-plated through holes.
-            if gerber_only and key not in ("board_outline", "npth"):
+            # so only rows derivable from copper + drill data are shown: vias,
+            # non-plated through holes and the board outline. Plated drill
+            # hits become vias there (no pads), so there is no PTH row.
+            if gerber_only and key not in ("vias", "board_outline", "npth"):
                 continue
             if has_sides and self._overlay_state[key]["split"]:
                 self._add_overlay_row(key, "top", f"Top {label}",
@@ -195,6 +232,16 @@ class _OverlayPanelMixin:
                 self._add_overlay_row(key, "both", label,
                                       splittable=has_sides)
                 n_rows += 1
+            if key == "vias" and self._overlay_state[key].get("kinds_open"):
+                # One sub-row per via kind on the board.
+                for kind, count in self._via_sub_row_counts().items():
+                    row = self._build_via_kind_row_widget(kind, count)
+                    item = QListWidgetItem()
+                    item.setFlags(Qt.ItemIsEnabled)
+                    self.overlay_list.addItem(item)
+                    item.setSizeHint(row.sizeHint())
+                    self.overlay_list.setItemWidget(item, row)
+                    n_rows += 1
         row_h = self.overlay_list.sizeHintForRow(0) or 24
         self.overlay_list.setFixedHeight(n_rows * row_h + 6)
 
@@ -224,7 +271,7 @@ class _OverlayPanelMixin:
         sub = self._overlay_state[key][variant]
         is_board = key == "board_outline"
         # Overlays with no per-net association get only the "show
-        # everywhere" eye — a "show on the selected rails only" eye is
+        # everywhere" eye - a "show on the selected rails only" eye is
         # meaningless when nothing ties the overlay to a rail. That covers
         # the mechanical board outline and the silkscreen "Overlay" layer
         # (graphics-only). Every other overlay keeps the rails-only eye.
@@ -235,7 +282,7 @@ class _OverlayPanelMixin:
         layout.setSpacing(4)
 
         # The "show everywhere" eye is on every row. Its companion
-        # "show on the selected rails only" eye sits to its left — except
+        # "show on the selected rails only" eye sits to its left - except
         # on rows with no per-net association (see ``has_rails_eye``), which
         # get an equal-width spacer instead, keeping the "show everywhere"
         # eye in the same column as every other row. The two eyes (when both
@@ -267,11 +314,24 @@ class _OverlayPanelMixin:
         )
         layout.addWidget(rails_slot)
         layout.addWidget(all_eye)
+        # Vias row with kind sub-rows: when the kinds differ, each eye shows
+        # muted for "some kinds are on this" and a click puts them all on it.
+        via_kinds = self._via_sub_row_counts() if key == "vias" else {}
+        kind_vis = {self._via_row_state("vias", k)[0] for k in via_kinds}
+        if len(kind_vis) > 1:
+            for eye, scope in ((rails_eye, "rails"), (all_eye, "all")):
+                eye._tip_partial = (
+                    "Some via types are shown "
+                    + ("on the selected rails only" if scope == "rails"
+                       else "everywhere")
+                    + " - click to show them all that way")
+                eye.setVisibleState(scope in kind_vis,
+                                    partial=scope in kind_vis, emit=False)
 
-        # Colour swatch — opens a picker for this overlay's draw colour.
+        # Colour swatch - opens a picker for this overlay's draw colour.
         # A merged row and the Top row share the layer's primary colour;
         # the Bottom row of a split layer carries its own swatch (its own
-        # colour, or the primary while it is still following — see
+        # colour, or the primary while it is still following - see
         # _overlay_swatch_rgb / _on_overlay_color).
         colour_btn = OverlayColorButton(
             rgb=self._overlay_swatch_rgb(key, variant))
@@ -283,9 +343,25 @@ class _OverlayPanelMixin:
         name = QLabel(label_text)
         name.setStyleSheet(f"QLabel {{ color: {_T()['fg']}; }}")
         layout.addWidget(name)
+        if via_kinds:
+            # Fold / unfold the via-kind sub-rows.
+            is_open = bool(self._overlay_state[key].get("kinds_open"))
+            fold_btn = QToolButton()
+            fold_btn.setAutoRaise(True)
+            fold_btn.setCursor(Qt.PointingHandCursor)
+            fold_btn.setFocusPolicy(Qt.NoFocus)
+            fold_btn.setText("▾" if is_open else "▸")
+            fold_btn.setToolTip("Hide the via types" if is_open
+                                else "List the via types (through, blind, "
+                                     "buried, micro)")
+            fold_btn.setStyleSheet(
+                f"QToolButton {{ color: {_T()['fg']}; border: none; "
+                f"padding: 0 2px; }}")
+            fold_btn.clicked.connect(self._on_via_kinds_fold)
+            layout.addWidget(fold_btn)
         layout.addStretch(1)
 
-        # Split / merge toggle — only on rows that own a Top + Bottom pair.
+        # Split / merge toggle - only on rows that own a Top + Bottom pair.
         # Sits just left of the fill toggle at the right of the row. Other
         # rows (vias, and the Bottom side of a split layer) get a spacer the
         # same width so the fill toggle still lines up across every row.
@@ -296,13 +372,13 @@ class _OverlayPanelMixin:
             )
             layout.addWidget(split_btn)
         else:
-            # Size off all_eye, not rails_eye — the board-outline row has
+            # Size off all_eye, not rails_eye - the board-outline row has
             # no rails_eye (it is None there).
             spacer = QLabel()
             spacer.setFixedSize(all_eye.width(), all_eye.height())
             layout.addWidget(spacer)
 
-        # Transparency control — sits immediately left of the wire-mesh /
+        # Transparency control - sits immediately left of the wire-mesh /
         # solid fill toggle on every row (including the board outline, which
         # still benefits from being able to fade its outline ribbon).
         transp_btn = TransparencyButton(step=int(sub.get("alpha_step", 0) or 0))
@@ -312,10 +388,11 @@ class _OverlayPanelMixin:
         layout.addWidget(transp_btn)
 
         # Wire-mesh / solid fill toggle, pinned to the far right of the row.
-        # The board outline is always a fixed-width ribbon — solid vs
-        # wire-mesh is meaningless — so that row gets an aligning spacer in
-        # the fill toggle's place instead.
-        if is_board:
+        # The board outline is always a fixed-width ribbon, and via / PTH
+        # markers and barrels are always solid - solid vs wire-mesh is
+        # meaningless for them - so those rows get an aligning spacer in the
+        # fill toggle's place instead.
+        if is_board or key in _VIA_OVERLAY_KEYS:
             fill_slot: QWidget = QLabel()
             fill_slot.setFixedSize(all_eye.width(), all_eye.height())
             layout.addWidget(fill_slot)
@@ -327,12 +404,103 @@ class _OverlayPanelMixin:
             layout.addWidget(fill_btn)
         return w
 
+    # --- Via-kind sub-rows of the Vias row ---------------------------------
+
+    def _via_sub_row_counts(self) -> dict[str, int]:
+        """``{kind: count}`` for the Vias row's sub-rows - one per via kind
+        on the board, or empty when it has a single kind (the Vias row
+        alone then says everything)."""
+        counts = self._via_kind_counts()
+        return counts if len(counts) > 1 else {}
+
+    def _build_via_kind_row_widget(self, kind: str, count: int) -> QWidget:
+        """One via-kind sub-row: ``<indent>[rails eye][all eye][colour]
+        <kind> (<count>)``. The eyes work like the Vias row's, for this kind
+        only; the swatch gives it its own colour (it shows the Vias row's
+        until then). Transparency stays with the Vias row."""
+        vis, _alpha, rgb = self._via_row_state("vias", kind)
+        w = QWidget()
+        layout = QHBoxLayout(w)
+        layout.setContentsMargins(2, 1, 6, 1)
+        layout.setSpacing(4)
+        label = VIA_KIND_LABELS[kind]
+        rails_eye = EyeButton(
+            visible=(vis == "rails"),
+            tip_show=f"Show {label.lower()} vias on the selected rails only",
+            tip_hide=f"Hide {label.lower()} vias (shown on the selected "
+                     "rails only)",
+        )
+        all_eye = EyeButton(
+            visible=(vis == "all"),
+            tip_show=f"Show {label.lower()} vias everywhere",
+            tip_hide=f"Hide {label.lower()} vias (shown everywhere)",
+        )
+        rails_eye.toggled_visible.connect(
+            lambda on: self._on_via_kind_eye(kind, "rails", on, all_eye))
+        all_eye.toggled_visible.connect(
+            lambda on: self._on_via_kind_eye(kind, "all", on, rails_eye))
+        indent = QLabel()
+        indent.setFixedWidth(14)
+        layout.addWidget(indent)
+        layout.addWidget(rails_eye)
+        layout.addWidget(all_eye)
+        colour_btn = OverlayColorButton(rgb=rgb)
+        colour_btn.colorChanged.connect(
+            lambda new_rgb: self._on_via_kind_color(kind, new_rgb))
+        layout.addWidget(colour_btn)
+        name = QLabel(f"{label} ({count})")
+        name.setStyleSheet(f"QLabel {{ color: {_T()['fg']}; }}")
+        layout.addWidget(name)
+        layout.addStretch(1)
+        return w
+
+    def _on_via_kind_eye(self, kind: str, scope: str, on: bool,
+                         other_eye: EyeButton) -> None:
+        """One of a via-kind sub-row's eyes toggled - the same hidden /
+        rails / everywhere pair as a full row, for this kind only. Once
+        every kind on the board agrees again, the Vias row takes that state
+        back and the kinds return to following it."""
+        st = self._overlay_state["vias"]
+        current = self._via_row_state("vias", kind)[0]
+        if on:
+            new_vis = scope
+            other_eye.setVisibleState(False, emit=False)
+        elif current == scope:
+            new_vis = None
+        else:
+            return
+        st["kinds"][kind] = {"vis": new_vis}
+        states = {self._via_row_state("vias", k)[0]
+                  for k in self._via_sub_row_counts()}
+        if len(states) == 1:
+            st["both"]["vis"] = states.pop()
+            st["kinds"] = {}
+        # The Vias row's eyes show the mix; rebuilt a tick later because the
+        # eye that was clicked is mid-emit.
+        QTimer.singleShot(0, self._build_overlay_list)
+        self._on_overlay_changed("vias")
+
+    def _on_via_kind_color(self, kind: str,
+                           rgb: tuple[float, float, float]) -> None:
+        """A via-kind sub-row's swatch picked a colour: that kind stops
+        following the Vias row's colour. Saved with the project; a display
+        change only, so it does not make the solve stale."""
+        self._via_kind_colors[kind] = tuple(float(c) for c in rgb)
+        self._display_dirty = True
+        self._on_overlay_changed("vias")
+
+    def _on_via_kinds_fold(self) -> None:
+        """Fold / unfold the via-kind sub-rows under the Vias row."""
+        st = self._overlay_state["vias"]
+        st["kinds_open"] = not st.get("kinds_open")
+        QTimer.singleShot(0, self._build_overlay_list)
+
     def _on_overlay_eye(self, key: str, variant: str, scope: str, on: bool,
                         rails_eye: EyeButton | None,
                         all_eye: EyeButton) -> None:
         """One of an overlay row's eyes toggled. When the row has both
         eyes they are a mutually-exclusive pair, so turning one on turns
-        the other off — the row ends up hidden / shown-on-rails /
+        the other off - the row ends up hidden / shown-on-rails /
         shown-everywhere. The board-outline row has only the "everywhere"
         eye (``rails_eye`` is None), so there is no companion to clear."""
         sub = self._overlay_state[key][variant]
@@ -343,18 +511,25 @@ class _OverlayPanelMixin:
                 other.setVisibleState(False, emit=False)
         elif sub["vis"] == scope:
             sub["vis"] = None
-        self._on_overlay_changed()
+        if key == "vias" and self._via_sub_row_counts():
+            # The Vias row's eyes drive every kind: the kinds drop whatever
+            # set them apart and follow the row again. A muted (mixed) eye
+            # that was on reports "on" for this click, so the scope is the
+            # one clicked either way.
+            self._overlay_state[key]["kinds"] = {}
+            QTimer.singleShot(0, self._build_overlay_list)
+        self._on_overlay_changed(key)
 
     def _on_overlay_fill(self, key: str, variant: str, solid: bool) -> None:
         """An overlay row's wire-mesh / solid fill toggle flipped."""
         self._overlay_state[key][variant]["solid"] = bool(solid)
-        self._on_overlay_changed()
+        self._on_overlay_changed(key)
 
     def _on_overlay_transparency(self, key: str, variant: str,
                                   step: int) -> None:
         """An overlay row's transparency control cycled."""
         self._overlay_state[key][variant]["alpha_step"] = int(step)
-        self._on_overlay_changed()
+        self._on_overlay_changed(key)
 
     def _overlay_swatch_rgb(self, key: str,
                             variant: str) -> tuple[float, float, float]:
@@ -373,7 +548,7 @@ class _OverlayPanelMixin:
                            side: str) -> tuple[float, float, float]:
         """RGB an overlay's geometry on ``side`` ("top" / "bottom") is drawn
         in. The Bottom side uses its own distinct colour whenever one is set
-        — whether the layer is split or merged — so a merged row still draws
+        - whether the layer is split or merged - so a merged row still draws
         its bottom-side geometry in the Bottom colour. The Top side, and the
         Bottom side when it has no distinct colour, use the primary."""
         if side == "bottom":
@@ -399,17 +574,17 @@ class _OverlayPanelMixin:
         else:
             self._overlay_colors[key] = rgb
         # Display-only change: it needs saving to the .fypa but does NOT make
-        # the solve stale, so use _display_dirty rather than _project_dirty —
-        # otherwise a cosmetic colour pick would light the ↻ Resolve button.
+        # the solve stale, so use _display_dirty rather than _project_dirty -
+        # otherwise a cosmetic colour pick would light the Solve button.
         self._display_dirty = True
         QTimer.singleShot(0, self._build_overlay_list)
-        self._on_overlay_changed()
+        self._on_overlay_changed(key)
 
     def _on_overlay_split(self, key: str, split: bool) -> None:
         """An overlay row's split toggle flipped. Splitting seeds the fresh
         Top / Bottom rows from the merged row; merging keeps the Top row's
         state on the recombined row. The list is rebuilt so rows appear /
-        disappear — deferred to the next event-loop tick because the rebuild
+        disappear - deferred to the next event-loop tick because the rebuild
         deletes the SplitButton that is mid-emit right now."""
         st = self._overlay_state[key]
         if split == st["split"]:
@@ -425,10 +600,10 @@ class _OverlayPanelMixin:
             st["both"]["solid"] = st["top"]["solid"]
             st["both"]["alpha_step"] = st["top"].get("alpha_step", 0)
         QTimer.singleShot(0, self._build_overlay_list)
-        self._on_overlay_changed()
+        self._on_overlay_changed(key)
 
     def _overlay_visibility(self) -> dict[str, dict]:
-        """Current Overlays selection, keyed by layer then row variant —
+        """Current Overlays selection, keyed by layer then row variant -
         e.g. ``{"pads": {"top": {"vis": "rails", "solid": True}, …}}``.
 
         ``vis`` is ``None`` / ``"rails"`` / ``"all"``. For a merged layer
@@ -442,15 +617,39 @@ class _OverlayPanelMixin:
             out[key] = {v: dict(st[v]) for v in variants}
         return out
 
-    def _on_overlay_changed(self) -> None:
+    def _on_overlay_changed(self, key: str | None = None) -> None:
         """An overlay row's visibility, fill style or split state changed.
 
         Overlays are independent of the FEM heatmap, so this rebuilds just
         the overlay geometry rather than triggering a full :meth:`_render`.
         The board outline lives in its own GL batch, so it is refreshed
-        alongside (its row is part of the same Overlays control)."""
-        self._refresh_overlay_geometry(self._visible_rails())
+        alongside (its row is part of the same Overlays control).
+
+        The Vias / Plated TH rows (``key`` in :data:`_VIA_OVERLAY_KEYS`)
+        are drawn by the via marker / cylinder path instead, so a change to
+        one of them refreshes those and leaves the overlay batch alone."""
+        rails = self._visible_rails()
+        if key in _VIA_OVERLAY_KEYS:
+            self._refresh_via_overlays(rails)
+            return
+        self._refresh_overlay_geometry(rails)
         self._refresh_board_outline()
+
+    def _refresh_via_overlays(self, rails) -> None:
+        """Rebuild the via / PTH markers (2D) and cylinders (3D) after a
+        Vias or Plated TH row changed. Same pair of calls the all-copper
+        eye makes (see ``_refresh_after_copper_eye``), minus the overlay
+        batch, which these rows don't touch."""
+        phys_list = self._visible_layers()
+        self._update_markers_and_legend(phys_list, rails)
+        if self.view_3d_box.isChecked():
+            self._push_via_cylinders(phys_list, rails,
+                                     mode=self.mode_combo.currentText())
+        # The via-span labels sit in the overlay batch and skip hidden via
+        # kinds, so they follow a Vias row change too.
+        span_box = getattr(self, "via_span_box", None)
+        if span_box is not None and span_box.isChecked():
+            self._refresh_overlay_geometry(rails)
 
     def _overlay_side_states(self, key: str) -> dict:
         """Return ``{"top": (vis, solid), "bottom": (vis, solid)}`` for an
@@ -561,9 +760,13 @@ class _OverlayPanelMixin:
 
         Stackup / layer-z / metadata-derived inputs (``self._physicals``, the
         ``md.get(...)`` records, ``_layer_z_for``) are NOT captured field by
-        field — they only change on a solution swap, which resets
+        field - they only change on a solution swap, which resets
         ``_overlay_geom_sig`` via :meth:`_clear_solution_derived_caches`. This
-        captures only the inputs that change *within* one solution."""
+        captures only the inputs that change *within* one solution.
+
+        The per-layer all-copper view is deliberately absent: it lives in its
+        own per-layer GPU buffers (:meth:`_refresh_copper_layers`), so a
+        copper eye / fill / transparency change never rebuilds this batch."""
         def _freeze(o):
             if isinstance(o, dict):
                 return tuple(sorted(((str(k), _freeze(v)) for k, v in o.items()),
@@ -577,6 +780,10 @@ class _OverlayPanelMixin:
                         if rails else ())
         via_span = bool(getattr(self, "via_span_box", None) is not None
                         and self.via_span_box.isChecked())
+        # The via-span labels pick their vias from the first-eye (heatmap)
+        # layer visibility, which nothing else here reads. Capture it only
+        # while the labels are on, so other first-eye toggles keep the skip.
+        span_layers = tuple(self._visible_layers()) if via_span else ()
         # Board-feature rows (silkscreen / components / pads / designators /
         # npth / board outline): all per-row vis / solid / alpha_step / split
         # state plus the overlay colours. Frozen generically so any field the
@@ -584,22 +791,6 @@ class _OverlayPanelMixin:
         rows = (_freeze(self._overlay_state),
                 _freeze(self._overlay_colors),
                 _freeze(self._overlay_bottom_colors))
-        # Per-layer all-copper (second eye): visibility, fill style, alpha,
-        # swatch colour. _layer_render_z's only dynamic inputs are the
-        # selected layer + 2D/3D, both captured below.
-        fill_by_name = dict(getattr(self, "_layer_fill_buttons", []))
-        transp_by_name = dict(getattr(self, "_layer_transparency_buttons", []))
-        ac = []
-        for name, eye2 in getattr(self, "_layer_eye2_buttons", []):
-            fb = fill_by_name.get(name)
-            tb = transp_by_name.get(name)
-            ac.append((
-                name,
-                bool(eye2.isVisibleState()),
-                bool(fb.isSolid()) if fb is not None else False,
-                float(tb.alpha()) if tb is not None else 1.0,
-                str(self._layer_color_for(name)),
-            ))
         return (
             in_2d,
             rail_members,
@@ -607,21 +798,21 @@ class _OverlayPanelMixin:
             frozenset(self._editor_highlight_nets),
             frozenset(self._editor_highlight_polys),
             # Net focus removes copper from the batch outright, so a focus
-            # change is a geometry change — not just a colour one.
+            # change is a geometry change - not just a colour one.
             frozenset(self._editor_focus_nets),
             frozenset(self._editor_focus_polys),
             self._selected_layer,
             via_span,
+            span_layers,
             tuple(rows),
-            tuple(ac),
             self._caps_overlay_signature(),
         )
 
     def _refresh_overlay_geometry(self, rails) -> None:
         """Rebuild and push the Overlays control's GL geometry.
 
-        Every visible overlay row contributes flat-shaded triangles — a
-        solid fill, or a thin ribbon for wire-mesh outlines — to the GL
+        Every visible overlay row contributes flat-shaded triangles - a
+        solid fill, or a thin ribbon for wire-mesh outlines - to the GL
         viewer's overlay-fill batch; visible designator rows contribute
         text labels. Independent of the FEM heatmap, so it is safe to call
         regardless of the rail / layer selection.
@@ -632,6 +823,10 @@ class _OverlayPanelMixin:
         gv = getattr(self, "_gl_viewer", None)
         if gv is None:
             return
+        # Per-layer all-copper (the second eye) is drawn from its own GPU
+        # buffers; refreshing it is cheap and independent of the batch built
+        # below, so it runs first and on every call.
+        self._refresh_copper_layers(rails)
         md = self.metadata
         if md is None:
             gv.clear_overlay_fills()
@@ -658,7 +853,7 @@ class _OverlayPanelMixin:
         rail_members = (set(self._effective_rail_members(rails))
                         if rails else set())
         # Per-side z for 3D placement. ``side_z`` is the outer copper plane
-        # on each side — used by vias, which span the whole board. z=0 is
+        # on each side - used by vias, which span the whole board. z=0 is
         # the top of the stackup; lower layers are negative.
         side_z = {"top": 0.0, "bottom": 0.0}
         if self._physicals:
@@ -679,15 +874,15 @@ class _OverlayPanelMixin:
         # Clamp the lift to a small offset. On a 2-layer board the "mean
         # layer pitch" is the *entire* board thickness, which would float
         # features (e.g. NPTH mounting-hole discs) a whole board-thickness
-        # off each face — they should hug the surface instead.
+        # off each face - they should hug the surface instead.
         lift = min(pitch, self._FEATURE_LIFT_MM)
         feature_z = {"top": side_z["top"] + lift,
                      "bottom": side_z["bottom"] - lift}
 
         # Triangles split into three batches: ``under_*`` draw BEFORE the
-        # heatmap mesh (2D only — bottom-side board features sit behind the
+        # heatmap mesh (2D only - bottom-side board features sit behind the
         # bottom copper), ``over_*`` draw after the mesh (vias, the per-
-        # layer all-copper overlay), and ``top_*`` draw last (2D only —
+        # layer all-copper overlay), and ``top_*`` draw last (2D only -
         # top-side board features sit in front of all top copper / rails,
         # the all-copper overlay, and every other overlay batch). In 3D the
         # per-side feature z + depth test handle ordering, so everything
@@ -749,7 +944,7 @@ class _OverlayPanelMixin:
             return bool(rail_members) and bool(set(nets) & rail_members)
 
         self._pump_busy_ui()
-        # Overlay graphics — silkscreen tracks / arcs. Each is drawn at its
+        # Overlay graphics - silkscreen tracks / arcs. Each is drawn at its
         # real track width with round end caps, so it matches Altium's
         # round-capped tracks and consecutive segments join smoothly. No
         # per-net data, so either eye ("selected rails" / "all") shows it.
@@ -757,8 +952,11 @@ class _OverlayPanelMixin:
         alphas = self._overlay_side_alpha("silkscreen")
         for rec in md.get("silkscreen", []):
             self._pump_busy_ui()
-            if rec.get("kind") == "text":
-                continue  # legacy pickles only — text isn't an Overlay item
+            is_text = rec.get("kind") == "text"
+            # Legacy pickles carried text records without the "polylines"
+            # key (component comments included) - keep skipping those.
+            if is_text and "polylines" not in rec:
+                continue
             side = rec.get("side", "top")
             vis, solid = sides.get(side, (None, False))
             if vis is None:
@@ -767,6 +965,25 @@ class _OverlayPanelMixin:
             if a <= 0.0:
                 continue
             rgb = self._overlay_color_for("silkscreen", side)
+            if rec.get("kind") == "region":
+                # Filled overlay shape (Place > Region / Fill). Triangles
+                # are cached on the record per fill style.
+                style = _copper_tris.SOLID if solid else _copper_tris.WIRE
+                key = _copper_tris.CACHE_KEY[style]
+                tris = rec.get(key)
+                if tris is None:
+                    tris = _copper_tris.build_polygon(
+                        style, rec.get("exterior"), rec.get("holes"))
+                    rec[key] = tris
+                _emit(tris, feature_z.get(side, 0.0), rgb, alpha=a,
+                      **_side_buckets(side))
+                continue
+            if is_text:
+                # Free overlay text: Altium stroke-font geometry, or the
+                # outlined TrueType face (same scheme as designators).
+                _emit(self._text_tris(rec, solid), feature_z.get(side, 0.0),
+                      rgb, alpha=a, **_side_buckets(side))
+                continue
             poly = rec.get("polyline") or []
             if len(poly) < 2:
                 continue
@@ -778,20 +995,20 @@ class _OverlayPanelMixin:
             if solid:
                 _emit(_overlay_outline_tris(poly, half, closed=False), z,
                       rgb, alpha=a, **bucket)
-                # Round end caps — interior joins are already mitered.
+                # Round end caps - interior joins are already mitered.
                 for end in (poly[0], poly[-1]):
                     _emit(_overlay_fan_tris(_overlay_circle_ring(
                         float(end[0]), float(end[1]), half, 12)), z, rgb,
                         alpha=a, **bucket)
             else:
                 # Wire-mesh: the track's hollow perimeter. The round caps
-                # are part of the traced outline — no separate cap fills.
+                # are part of the traced outline - no separate cap fills.
                 _emit(_overlay_ribbon_outline_tris(
                     poly, half, _OVERLAY_WIRE_HALF_MM, closed=False),
                     z, rgb, alpha=a, **bucket)
 
         self._pump_busy_ui()
-        # Components — axis-aligned bounding box per component.
+        # Components - axis-aligned bounding box per component.
         sides = self._overlay_side_states("components")
         alphas = self._overlay_side_alpha("components")
         for rec in md.get("components", []):
@@ -813,10 +1030,10 @@ class _OverlayPanelMixin:
                   feature_z[side], rgb, alpha=a, **_side_buckets(side))
 
         self._pump_busy_ui()
-        # Pads — outline ring per pad, drawn on whichever board side(s)
+        # Pads - outline ring per pad, drawn on whichever board side(s)
         # the pad's copper layers include (through-hole pads → both).
         # Emitted AFTER components: the 2D overlay batch has no depth test,
-        # so the last-emitted geometry wins — this puts pads visually on
+        # so the last-emitted geometry wins - this puts pads visually on
         # top of the component bodies they sit on.
         enabled = md.get("enabled_copper_layer_ids") or []
         top_lid = enabled[0] if enabled else None
@@ -849,10 +1066,10 @@ class _OverlayPanelMixin:
                       alpha=a, **_side_buckets(side))
 
         self._pump_busy_ui()
-        # Designators — drawn in Altium's actual single-stroke font: the
+        # Designators - drawn in Altium's actual single-stroke font: the
         # loader lays each one out into stroke polylines, which render as
         # thin round-capped ribbons (same path as silkscreen). TrueType-
-        # font designators carry no polylines and fall back to a label.
+        # font designators are outlined in their real face (truetype_text).
         sides = self._overlay_side_states("designators")
         alphas = self._overlay_side_alpha("designators")
         for rec in md.get("designators", []):
@@ -867,25 +1084,11 @@ class _OverlayPanelMixin:
             if a <= 0.0:
                 continue
             rgb = self._overlay_color_for("designators", side)
-            if rec.get("polylines"):
-                _emit(self._designator_stroke_tris(rec, solid=solid),
-                      feature_z[side], rgb, alpha=a, **_side_buckets(side))
-            else:
-                # Text labels honour the row's transparency by riding the
-                # colour's alpha channel through #rrggbbaa.
-                qc = QColor.fromRgbF(rgb[0], rgb[1], rgb[2], a)
-                labels.append({
-                    "x": float(rec.get("x_mm", 0.0)),
-                    "y": float(rec.get("y_mm", 0.0)),
-                    "z": feature_z[side],
-                    "text": rec.get("text", ""),
-                    "color": qc.name(QColor.HexArgb),
-                    "height_mm": float(rec.get("height_mm", 1.0) or 1.0),
-                    "rotation_deg": float(rec.get("rotation_deg", 0.0) or 0.0),
-                })
+            _emit(self._text_tris(rec, solid), feature_z[side], rgb,
+                  alpha=a, **_side_buckets(side))
 
         self._pump_busy_ui()
-        # Non-plated through holes — a drilled hole through the whole board
+        # Non-plated through holes - a drilled hole through the whole board
         # (mounting / mechanical hole) with no net. Drawn on both faces as a
         # filled disc or a ring outline per the row's fill toggle, so it
         # reads regardless of which side is in view. No per-net association,
@@ -913,173 +1116,7 @@ class _OverlayPanelMixin:
                         continue
                     _emit(_shape_tris(ring, solid), z, rgb, alpha=a, **bucket)
 
-        self._pump_busy_ui()
-        # Physical-layer "all copper" — the per-layer second eye. For every
-        # layer whose all-copper eye is on, draw all of that layer's copper
-        # that ISN'T part of a selected rail (the rails are already the
-        # heatmap; this is the rest), in the layer's swatch colour, as a
-        # wire-mesh outline or a solid fill per that row's fill toggle.
-        # The row's TransparencyButton fades that geometry without affecting
-        # the heatmap itself.
-        eye2_buttons = getattr(self, "_layer_eye2_buttons", [])
-        if eye2_buttons and md.get("all_copper"):
-            ac_by_layer: dict[int, list] = {}
-            for rec in md["all_copper"]:
-                ac_by_layer.setdefault(rec.get("layer_id"), []).append(rec)
-            fill_by_name = dict(getattr(self, "_layer_fill_buttons", []))
-            transp_by_name = dict(
-                getattr(self, "_layer_transparency_buttons", []))
-            # Which nets the all-copper view skips because the heatmap mesh
-            # already draws them. Outside editor mode the selected rail IS
-            # the heatmap, so its copper is excluded to avoid double-drawing.
-            # In editor mode the user wants the second eye to show ALL of a
-            # layer's physical copper — including nets belonging to a
-            # previously-solved rail — so we drop the filter entirely. The
-            # solved-rail heatmap / geometry still paints on top: opaque
-            # all-copper rides in the ``under_*`` bucket (drawn before the
-            # mesh) in 2D, and depth ordering handles it in 3D.
-            ac_rail_members: set[str] = (
-                set() if self._editor_mode else rail_members)
-            # Emit bottom-up: ``_layer_eye2_buttons`` is in panel order
-            # (topmost first); sort by stackup rank descending so the
-            # topmost layer is emitted last, mirroring the heatmap mesh's
-            # phys_draw_order — that matches the GL_LEQUAL depth test the
-            # under-mesh batch uses in 2D (same z → later draw wins, so
-            # topmost-emitted-last still wins).
-            # In 2D opaque all-copper rides in ``under_*`` so it paints
-            # BEFORE the heatmap mesh with depth on — the rail mesh
-            # (drawn next, same per-layer z) paints over its own layer's
-            # all-copper, and bottom rail triangles are depth-rejected
-            # where a higher layer's all-copper has already written a
-            # closer z. That cross-layer z stacking only works because
-            # the under-mesh pass also WRITES depth, which would equally
-            # depth-reject the rail mesh underneath a partially-
-            # transparent layer — turning the transparent layer into a
-            # tinted hole instead of letting the heatmap show through.
-            # So a layer at alpha < 1.0 is routed to ``over_*`` instead:
-            # drawn AFTER the mesh, no depth interference, free to blend
-            # with the mesh (or other opaque all-copper) below. 3D
-            # always uses ``over_*`` — global per-vertex z + depth
-            # handles ordering there.
-            sel_layer = self._selected_layer
-            # In 2D the selected layer is forced to emit LAST so it paints
-            # on top of the dimmed others (painter's order). In 3D the
-            # per-vertex z + depth test already place each layer correctly,
-            # and depth-write-on transparency needs a strict back-to-front
-            # (stackup) draw order: forcing the selected layer last there
-            # would depth-reject the layers sitting behind it, making an
-            # unselected transparent layer read as opaque. So apply the
-            # selection priority only in 2D.
-            for name, eye2 in sorted(
-                eye2_buttons,
-                key=lambda ne: (
-                    (0 if ne[0] == sel_layer else 1) if in_2d else 0,
-                    self._phys_stackup_rank.get(ne[0], 1 << 30),
-                ),
-                reverse=True,
-            ):
-                if not eye2.isVisibleState():
-                    continue
-                recs = ac_by_layer.get(self._phys_name_to_layer_id.get(name))
-                if not recs:
-                    continue
-                # Per-layer pump — for a 16-layer board with all-copper on,
-                # this gives ~16 marquee-bar ticks during the heaviest
-                # section of the overlay refresh.
-                self._pump_busy_ui()
-                fb = fill_by_name.get(name)
-                solid = bool(fb.isSolid()) if fb is not None else False
-                tb = transp_by_name.get(name)
-                layer_alpha = tb.alpha() if tb is not None else 1.0
-                if layer_alpha <= 0.0:
-                    continue
-                # Opaque layers stay in the under-mesh batch to keep the
-                # cross-layer z stacking; transparent layers fall to
-                # ``over_*`` so the mesh underneath isn't depth-rejected.
-                ac_bucket = ({"under": True}
-                             if (in_2d and layer_alpha >= 1.0)
-                             else {})
-                qc = QColor(self._layer_color_for(name))
-                lrgb = (qc.redF(), qc.greenF(), qc.blueF())
-                # When a layer is selected, every OTHER layer's all-copper
-                # is blended toward the dim target and (optionally) faded
-                # so the selected layer reads clearly above the rest.
-                if sel_layer is not None and name != sel_layer:
-                    lrgb = self._selected_layer_dim_rgb(lrgb)
-                    layer_alpha *= max(
-                        0.0, min(1.0, self._SELECTED_LAYER_UNSEL_ALPHA))
-                    if layer_alpha <= 0.0:
-                        continue
-                    # Partial alpha after the multiplier needs the over-
-                    # mesh bucket so the rail mesh underneath blends
-                    # through instead of being depth-rejected (mirrors the
-                    # existing transparency routing logic above).
-                    if in_2d and layer_alpha < 1.0:
-                        ac_bucket = {}
-                z = self._layer_render_z(name)
-                # Solid + partial transparency: route through a per-layer
-                # merged triangulation so overlapping source polygons
-                # blend the layer's alpha exactly once per pixel (rather
-                # than once per overlapping polygon, which cumulatively
-                # pushes the area to opacity). The merge collapses
-                # per-net distinction, so editor-mode connectivity dim
-                # falls back to a per-rec emit on this path — the wire-
-                # mesh fill keeps the precise per-net dim anyway.
-                editor_dim_active = (self._editor_mode and (
-                    self._editor_highlight_nets
-                    or self._editor_highlight_polys))
-                # Net focus drops polygons, so it needs the same per-rec
-                # path for the same reason: the merge collapses the per-net
-                # distinction the skip test depends on.
-                if (solid and layer_alpha < 1.0
-                        and not editor_dim_active
-                        and not self._editor_focus_active()):
-                    merged = self._merged_solid_all_copper_tris(
-                        name, recs, ac_rail_members)
-                    if merged is not None:
-                        _emit(merged, z, lrgb, alpha=layer_alpha,
-                              **ac_bucket)
-                    continue
-                focus_on = self._editor_focus_active()
-                for rec in recs:
-                    net = rec.get("net")
-                    if net in ac_rail_members:
-                        continue
-                    rec_layer_id = rec.get("layer_id")
-                    # Net focus: a record whose net is focused is wholly in,
-                    # and one whose net is a *different* real net is wholly
-                    # out — only the "(none)" sentinel needs the per-polygon
-                    # test below, so skip the whole record when we can.
-                    if (focus_on and net and net != "(none)"
-                            and net not in self._editor_focus_nets):
-                        continue
-                    # Per-rec pump — a single layer on Corvette can have
-                    # hundreds of all-copper records; without a pump in
-                    # this loop the marquee freezes for the duration of
-                    # one layer's emit. Throttled, so overhead stays
-                    # near-zero.
-                    self._pump_busy_ui()
-                    # Editor-mode connectivity focus: copper not connected
-                    # to the current selection recedes toward the
-                    # background (mirrors the heatmap mesh dimming). The
-                    # dim choice is per-polygon — a record can hold both
-                    # highlighted and dimmed pieces when the user picked
-                    # one piece of unnamed copper but other disjoint
-                    # ``"(none)"`` pieces share the same record.
-                    for poly in rec.get("polygons", []):
-                        if focus_on and self._editor_focus_hides(
-                                net, rec_layer_id, poly):
-                            continue
-                        rgb = self._editor_dim_rgb(
-                            lrgb, net, rec_layer_id, poly)
-                        if solid:
-                            _emit(self._triangulate_stub(poly), z, rgb,
-                                  alpha=layer_alpha, **ac_bucket)
-                        else:
-                            _emit(self._copper_poly_wire(poly), z, rgb,
-                                  alpha=layer_alpha, **ac_bucket)
-
-        # FEM mesh failures — bright marker at the reported problem site.
+        # FEM mesh failures - bright marker at the reported problem site.
         # Drawn on top of everything so it stays visible even when the
         # solve aborted and there is no heatmap mesh (stub viewer).
         for rec in md.get("mesh_failures") or []:
@@ -1123,7 +1160,7 @@ class _OverlayPanelMixin:
                 )
 
         # Capacitor loop-inductance overlay (Capacitors tab → "Show on
-        # heatmap"). A feature overlay like the via cylinders — it colours
+        # heatmap"). A feature overlay like the via cylinders - it colours
         # cap footprints by their loop L and does NOT touch the heatmap's
         # own scalar field or its ScaleController.
         self._emit_cap_inductance_overlay(_emit, labels, in_2d, feature_z)
@@ -1131,10 +1168,7 @@ class _OverlayPanelMixin:
         # Concatenate under-mesh chunks first so the GL viewer can draw
         # that leading slice before the heatmap mesh.
         # ``under_*`` (drawn before the mesh, 2D only): bottom-side board
-        # features + every layer's all-copper geometry — having all-copper
-        # paint before the mesh lets the rail mesh sit visually on top of
-        # both its own layer's other-net copper and any lower-layer
-        # all-copper. ``over_*`` (drawn after the mesh): vias and, in 3D,
+        # features. ``over_*`` (drawn after the mesh): vias and, in 3D,
         # every feature (depth test handles ordering there). ``top_*`` (2D
         # only): top-side board features so they sit on top of all copper.
         all_tri = under_tri + over_tri + top_tri
@@ -1153,7 +1187,7 @@ class _OverlayPanelMixin:
             gv.set_overlay_labels(labels)
         else:
             gv.clear_overlay_labels()
-        # Build succeeded and the batch is uploaded — record its signature so
+        # Build succeeded and the batch is uploaded - record its signature so
         # the next identical refresh is an identity-skip (finding 3.8).
         self._overlay_geom_sig = sig
 
@@ -1164,23 +1198,23 @@ class _OverlayPanelMixin:
         cached = poly.get("_wire_cache")
         if cached is not None:
             return cached
-        chunks: list[np.ndarray] = []
-        ext = poly.get("exterior")
-        if ext is not None and len(ext) >= 2:
-            chunks.append(_overlay_outline_tris(
-                ext, _OVERLAY_WIRE_HALF_MM, closed=True))
-        for hole in poly.get("holes", []) or []:
-            if hole is not None and len(hole) >= 2:
-                chunks.append(_overlay_outline_tris(
-                    hole, _OVERLAY_WIRE_HALF_MM, closed=True))
-        arr = (np.concatenate(chunks, axis=0) if chunks
-               else np.empty((0, 2), dtype=np.float32))
+        arr = _copper_tris.wire_rings(poly.get("exterior"), poly.get("holes"))
         poly["_wire_cache"] = arr
         return arr
 
+    def _text_tris(self, rec: dict, solid: bool) -> np.ndarray:
+        """Board-space triangles for one overlay text record: Altium's
+        stroke-font polylines when present, else the TrueType outline in
+        the record's real face (old caches without font fields fall back
+        to Arial). Never a screen-space label - the text must scale, sit
+        and mirror like the manufactured silkscreen."""
+        if rec.get("polylines"):
+            return self._designator_stroke_tris(rec, solid=solid)
+        return _truetype_text.truetype_text_tris(rec, solid=solid)
+
     def _designator_stroke_tris(self, rec: dict, *,
                                 solid: bool = True) -> np.ndarray:
-        """Triangles for one designator's stroke-font geometry — each glyph
+        """Triangles for one designator's stroke-font geometry - each glyph
         stroke as a thin round-capped ribbon at the text's stroke width.
 
         ``solid`` draws each stroke as a filled ribbon; otherwise each

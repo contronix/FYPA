@@ -5,13 +5,11 @@ import math
 import numpy as np
 
 
-# Overlay layers shown in the Heatmap tab's "Board Features" control, in
+# Overlay layers shown in the Board tab's "Board Features" control, in
 # top-to-bottom row order. Each is (key, label, has_sides). A ``has_sides``
 # row carries a split button that breaks the row into separate Top / Bottom
-# rows. This list drives only the UI row order — the draw order is fixed
-# independently in _refresh_overlay_geometry. Vias are handled by the
-# layer-based via cylinder / marker path (see :meth:`_push_via_cylinders`)
-# rather than as a Board Features overlay row.
+# rows. This list drives only the UI row order - the draw order is fixed
+# independently in _refresh_overlay_geometry.
 _OVERLAY_LAYERS: list[tuple[str, str, bool]] = [
     ("components", "Components", True),
     ("pads", "Pads", True),
@@ -19,6 +17,14 @@ _OVERLAY_LAYERS: list[tuple[str, str, bool]] = [
     # Altium's layer name (splits into Top Overlay / Bottom Overlay).
     ("silkscreen", "Overlay", True),
     ("designators", "Designators", True),
+    # Vias and plated through holes. Both are through features (no Top /
+    # Bottom split) drawn by the via marker / cylinder path, not the
+    # overlay-fill batch (see _VIA_OVERLAY_KEYS). Their rails eye keeps the
+    # layer-driven behaviour: shown where a layer they cross is visible and
+    # their net is on a visible rail, or where a layer they cross has its
+    # all-copper eye on. The all eye shows every one on the board.
+    ("vias", "Vias", False),
+    ("pths", "Plated TH", False),
     # Non-plated through holes (mounting / mechanical holes). A through
     # feature with no side and no per-net association, so its row carries
     # only the "show everywhere" eye (no rails-only eye), like the board
@@ -26,16 +32,34 @@ _OVERLAY_LAYERS: list[tuple[str, str, bool]] = [
     ("npth", "Non Plated TH", False),
     # The mechanical board outline. It has no per-net association, so its
     # row carries only the "show everywhere" eye (no rails-only eye) and
-    # no fill toggle — see _build_overlay_row_widget.
+    # no fill toggle - see _build_overlay_row_widget.
     ("board_outline", "Board outline", False),
 ]
+
+
+# Board Features rows drawn by the via marker (2D) / cylinder (3D) path in
+# fypa/viewer/vias.py rather than the overlay-fill batch. A change to one of
+# these rows refreshes the via markers + cylinders, not the overlay batch.
+# They carry no fill toggle (markers and barrels are always solid).
+_VIA_OVERLAY_KEYS: frozenset[str] = frozenset({"vias", "pths"})
+# The Vias row lists the board's via kinds (through / blind / buried /
+# micro, see fypa.via_kinds) as sub-rows when it has more than one. A kind's
+# sub-row holds its own visibility in ``_overlay_state["vias"]["kinds"]``
+# and its own colour in ``self._via_kind_colors`` - each only once it has
+# been set apart from the Vias row, which it otherwise follows.
+
+
+# Visibility a fresh row starts in when the project saved none. Rows absent
+# here start hidden. Vias and PTHs start on the rails eye, which is how they
+# showed before they had a row.
+_OVERLAY_DEFAULT_VIS: dict[str, str] = {"vias": "rails", "pths": "rails"}
 
 
 
 # Fill style a freshly-built overlay row starts in (True == solid square,
 # False == wire-mesh outline square). _OVERLAY_DEFAULT_SOLID is the
 # fallback; keys in _OVERLAY_WIREMESH_BY_DEFAULT start as wire-mesh
-# instead — Components defaults to wire-mesh so it reads as outlines and
+# instead - Components defaults to wire-mesh so it reads as outlines and
 # doesn't paint over the heatmap underneath.
 _OVERLAY_DEFAULT_SOLID = True
 
@@ -46,19 +70,19 @@ _OVERLAY_WIREMESH_BY_DEFAULT: frozenset[str] = frozenset({"components"})
 
 
 def _overlay_default_solid(key: str) -> bool:
-    """Initial fill style for the Board Features row ``key`` — solid
+    """Initial fill style for the Board Features row ``key`` - solid
     unless the key opts into wire-mesh via _OVERLAY_WIREMESH_BY_DEFAULT."""
     return key not in _OVERLAY_WIREMESH_BY_DEFAULT
 
 
 
 # ── Board Features default colours ──────────────────────────────────────────
-# Default RGB (each channel 0.0–1.0) every Board Features row is drawn in,
+# Default RGB (each channel 0.0-1.0) every Board Features row is drawn in,
 # picked to stand out against the viridis heatmap and from each other.
 #
-# This table is the single place to change a *default* — edit a tuple here
+# This table is the single place to change a *default* - edit a tuple here
 # and rebuild. At runtime each viewer copies it into ``self._overlay_colors``
-# (the primary colour — used by a merged row and the Top side of a split
+# (the primary colour - used by a merged row and the Top side of a split
 # one); the per-row colour-swatch button edits that copy. A split layer's
 # Bottom row may be given its own colour, kept in ``self._overlay_bottom_
 # colors`` (``None`` = follow the primary). Both are persisted to the .fypa
@@ -68,16 +92,18 @@ _OVERLAY_DEFAULT_COLORS: dict[str, tuple[float, float, float]] = {
     "silkscreen":    (1.00, 1.00, 0.00),   # yellow (#ffff00)
     "pads":          (1.00, 0.82, 0.29),   # amber
     "components":    (0.00, 0.50, 0.00),   # green (#008000)
-    "designators":   (1.00, 1.00, 0.00),   # yellow (#ffff00)
-    "npth":          (0.00, 0x91 / 255, 0x90 / 255),  # teal (#009190)
+    "designators":   (1.00, 1.00, 1.00),   # white (#ffffff)
+    "vias":          (1.00, 0x8c / 255, 0.00),        # orange (#ff8c00)
+    "pths":          (0xb8 / 255, 0xb8 / 255, 0xb8 / 255),  # light grey (#b8b8b8)
+    "npth":         (0.00, 0x91 / 255, 0x90 / 255),  # teal (#009190)
     "board_outline": (0.50, 0.00, 0.00),   # dark red / maroon (#800000)
 }
 
 
 
 # Default Bottom-side colour for a Board Features layer. Applied to the
-# layer's bottom side — both the Bottom row of a split layer and the
-# bottom-side geometry of a merged row — so the two board faces stay
+# layer's bottom side - both the Bottom row of a split layer and the
+# bottom-side geometry of a merged row - so the two board faces stay
 # visually distinct. A layer absent here defaults to None: its Bottom
 # side simply follows the primary colour above. The colour-swatch button
 # overrides this per project.
@@ -85,6 +111,7 @@ _OVERLAY_DEFAULT_BOTTOM_COLORS: dict[str, tuple[float, float, float]] = {
     "silkscreen": (0.50, 0.50, 0.00),               # olive (#808000)
     "components": (0.0, 0x57 / 255, 0.0),           # dark green (#005700)
     "pads":       (0xb0 / 255, 0x89 / 255, 0x16 / 255),  # brass (#b08916)
+    "designators": (0xc0 / 255, 0xc0 / 255, 0xc0 / 255),  # light grey (#c0c0c0)
 }
 
 
@@ -92,7 +119,7 @@ _OVERLAY_DEFAULT_BOTTOM_COLORS: dict[str, tuple[float, float, float]] = {
 # World-space half-width (mm) of an overlay wire-mesh outline ribbon. The
 # Overlays control renders every outline as a thin filled ribbon (rather
 # than GL_LINES) so wire-mesh and solid fill share one GL triangle batch.
-# Coder-tunable — raise for a heavier wire-mesh, lower for a finer one.
+# Coder-tunable - raise for a heavier wire-mesh, lower for a finer one.
 _OVERLAY_WIRE_HALF_MM = 0.025
 
 
@@ -105,7 +132,7 @@ _OVERLAY_CIRCLE_SEGMENTS = 20
 # Editor-mode connectivity dimming for the all-copper overlay. When a
 # selection highlight is active, copper whose net is NOT connected to the
 # selection recedes. The overlay-fill batch has no per-vertex alpha (only
-# the heatmap mesh does — see _editor_alpha_array), so we fake the same
+# the heatmap mesh does - see _editor_alpha_array), so we fake the same
 # "0.1 alpha over background" look by pre-blending the colour toward the
 # editor-mode clear colour. Keep _EDITOR_OVERLAY_DIM_BG in sync with
 # gl_mesh_viewer._EDITOR_BG_HEX.
@@ -124,7 +151,7 @@ _EDITOR_MARKER_HIT_PX = 14.0
 
 
 # Glyph size + outline-width multiplier for the editor marker matching
-# the current selection — it draws this much larger / thicker than the
+# the current selection - it draws this much larger / thicker than the
 # unselected source / sink markers.
 _EDITOR_MARKER_SELECT_SCALE = 1.3
 
@@ -152,13 +179,13 @@ _EDITOR_SCHDOC = "(editor)"
 
 # Directive terminals carrying the return ("N-side") net. Their pin
 # markers are drawn with a green outline (vs black for the P side) and
-# skip the rail-visibility filter, so an N net — typically ground, and
-# rarely the rail being viewed — always shows its source / sink marker.
+# skip the rail-visibility filter, so an N net - typically ground, and
+# rarely the rail being viewed - always shows its source / sink marker.
 _N_SIDE_TERMINALS = frozenset({"N", "OUT_N", "IN_N"})
 
 
 
-# Outline colour for an N-side directive marker — green, to set the
+# Outline colour for an N-side directive marker - green, to set the
 # return-net markers apart from the black-outlined P-side ones.
 _N_NET_MARKER_EDGE = "#008000"
 
@@ -179,8 +206,8 @@ def _overlay_ribbon_offsets(polyline, half_w: float, *,
     """Mitered outer / inner edge points of a constant-width ribbon
     centred on ``polyline``.
 
-    Returns ``(pts, outer, inner)`` — the cleaned centre-line vertices
-    and the two offset edges, each a float64 ``(n, 2)`` array — or
+    Returns ``(pts, outer, inner)`` - the cleaned centre-line vertices
+    and the two offset edges, each a float64 ``(n, 2)`` array - or
     ``None`` when the polyline is too short to form a ribbon. The
     offset at each vertex bisects its two adjacent edge normals, so the
     band keeps a clean constant width even when the polyline has many
@@ -221,7 +248,7 @@ def _overlay_ribbon_offsets(polyline, half_w: float, *,
     bis = enorm + prev_norm
     blen = np.linalg.norm(bis, axis=1)
     # Near-hairpin (incoming ≈ -outgoing): bisector sum is near zero,
-    # normalised direction is numerically arbitrary. Treat as flat — the
+    # normalised direction is numerically arbitrary. Treat as flat - the
     # offset on either side of pts[i] is just ±enorm × half_w.
     flat = blen < 1e-3
     bis[flat] = enorm[flat]
@@ -229,12 +256,12 @@ def _overlay_ribbon_offsets(polyline, half_w: float, *,
     bis /= blen[:, None]
     # Miter length = half_w / cos(theta/2). Earlier iterations tried a
     # generous cap (4 × half_w) followed by a proper bevel-join split;
-    # both produced visible artifacts on dense PCB pour outlines — the
+    # both produced visible artifacts on dense PCB pour outlines - the
     # generous cap as long spikes, the bevel as small wedges at concave
     # corners where the inserted bevel quad oriented incorrectly
     # against the polygon interior. A tight clamp at |dot| ≥ 0.8 gives
     # a max miter offset of 1.25 × half_w (so any spike is ≤ 0.25 ×
-    # half_w ≈ 6 µm at default half_w — sub-pixel at every zoom we
+    # half_w ≈ 6 µm at default half_w - sub-pixel at every zoom we
     # render at) without touching the segment-quad structure of the
     # downstream tessellator. Note: |dot| is used so sign noise from
     # the near-hairpin branch above cannot invert the offset direction.
@@ -244,6 +271,41 @@ def _overlay_ribbon_offsets(polyline, half_w: float, *,
     return pts, pts + off, pts - off
 
 
+
+
+def _clean_closed_ring(points, *, tol: float = 1e-4,
+                       hairpin_cos: float = -0.999) -> np.ndarray:
+    """Drop degenerate vertices from a closed ring before ribbon offsetting.
+
+    Removes (repeatedly, until stable) the explicit closing duplicate,
+    vertices within ``tol`` of their successor (zero-length edges have no
+    defined normal), and hairpin vertices where the path doubles back on
+    itself (turn within ~2.6° of 180°, ``cos < hairpin_cos``). A hairpin's
+    miter bisector points along the edge rather than across it, so the
+    adjoining quad collapses to zero width at that end -- Altium board
+    outlines carry exactly this: sub-micron duplicate vertices and a short
+    back-tracking spur where an arc meets a straight edge. A zero-area
+    spur contributes nothing to a closed outline, so dropping it is
+    lossless."""
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[0] < 3:
+        return pts
+    if np.linalg.norm(pts[0] - pts[-1]) < tol:
+        pts = pts[:-1]
+    while pts.shape[0] >= 3:
+        edges = np.roll(pts, -1, axis=0) - pts
+        elen = np.linalg.norm(edges, axis=1)
+        short = elen < tol
+        if short.any():
+            pts = pts[~short]
+            continue
+        edir = edges / elen[:, None]
+        cos_turn = np.einsum("ij,ij->i", np.roll(edir, 1, axis=0), edir)
+        hairpin = cos_turn < hairpin_cos
+        if not hairpin.any():
+            break
+        pts = pts[~hairpin]
+    return pts
 
 
 def _overlay_outline_tris(polyline, half_w: float, *,
@@ -282,7 +344,7 @@ def _overlay_cap_arc(center, p_from, outward,
     Sweeps a half-circle of radius ``|p_from - center|`` starting at
     ``p_from`` and bulging toward ``outward`` (the ribbon's travel
     direction at that end), ending at the antipode of ``p_from``. Returns
-    ``segments - 1`` interior points as a float64 ``(k, 2)`` array — the
+    ``segments - 1`` interior points as a float64 ``(k, 2)`` array - the
     two diametric endpoints are supplied by the caller from the outer /
     inner offset edges, so they are omitted to avoid duplicate vertices."""
     center = np.asarray(center, dtype=np.float64)
@@ -306,7 +368,7 @@ def _overlay_cap_arc(center, p_from, outward,
 
 def _overlay_ribbon_outline_tris(polyline, half_w: float, wire_w: float, *,
                                  closed: bool) -> np.ndarray:
-    """Wire-mesh of a constant-width ribbon — its hollow perimeter.
+    """Wire-mesh of a constant-width ribbon - its hollow perimeter.
 
     Traces the boundary of the band :func:`_overlay_outline_tris` would
     fill and renders that boundary as its own thin ribbon of half-width
@@ -331,7 +393,7 @@ def _overlay_ribbon_outline_tris(polyline, half_w: float, wire_w: float, *,
     # into a single closed perimeter (matching the round caps the solid
     # fill style draws as separate circles). At an open end the offset is
     # exactly ±half_w along the edge normal, so outer[-1] / inner[-1] are
-    # antipodal on the cap circle — the arc joins them cleanly.
+    # antipodal on the cap circle - the arc joins them cleanly.
     end_cap = _overlay_cap_arc(pts[-1], outer[-1], pts[-1] - pts[-2])
     start_cap = _overlay_cap_arc(pts[0], inner[0], pts[0] - pts[1])
     ring = np.concatenate([outer, end_cap, inner[::-1], start_cap], axis=0)
@@ -437,7 +499,7 @@ def _rec_slot_tuple(rec: dict
     :func:`fypa.altium.loader._slot_record_fields`): ``slot_length_mm`` is
     the long axis, ``slot_width_mm`` the drilled bore (short axis),
     ``slot_rotation_deg`` the absolute rotation and ``slot_kind`` selects the
-    end style — ``rounded`` is ``True`` for an obround slot, ``False`` for a
+    end style - ``rounded`` is ``True`` for an obround slot, ``False`` for a
     square-cornered rectangle."""
     if not rec.get("is_slot"):
         return None

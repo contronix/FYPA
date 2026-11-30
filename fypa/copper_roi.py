@@ -7,20 +7,21 @@ report and a future CLI check can share it.
 Three kinds of fix are ranked, matching how PDN problems are fixed in
 practice (widen first, add layers and vias, thicken last):
 
-* **widen** — push a copper edge outward. The value density at the edge
+* **widen** - push a copper edge outward. The value density at the edge
   times the edge length is the gain per mm of widening; runs of high-value
   edge are reported per :data:`WIDEN_STEP_MM` of widening, small enough for
   the first-order estimate to hold.
-* **parallel** — a stitched copy of the copper, same weight, on another
+* **parallel** - a stitched copy of the copper, same weight, on another
   layer over a region. The first-order value of doubling a region's
   conductance overstates the gain by 2x on a series path (halving a
-  resistance saves half its drop, not all of it), so it is halved — exact
+  resistance saves half its drop, not all of it), so it is halved - exact
   for a series path, conservative-to-fair for spreading.
-* **via** — one more via beside an existing one, halved the same way.
+* **via** - one more via beside an existing one, halved the same way.
 
 The target load is ranked by how much of its drop budget it uses: the drop
-from the rail's setpoint over ``nominal - PDN_MIN_V`` when PDN_MIN_V is set,
-else over :data:`DEFAULT_BUDGET_PCT` of nominal. Drops and margins come from
+from the rail's setpoint over ``nominal - PDN_MIN_V`` when PDN_MIN_V is set
+(counted from the supply's minimum instead of nominal when the supply gave a
+range), else over :data:`DEFAULT_BUDGET_PCT` of nominal. Drops and margins come from
 :func:`fypa.report.collect.build_report`, so the ranking always agrees with
 the design report.
 """
@@ -29,6 +30,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
@@ -98,8 +100,13 @@ def rank_loads(solution, metadata: dict,
         for ld in rail.loads:
             if ld.kind != "sink" or ld.drop_v is None:
                 continue
-            if ld.min_v is not None and nominal - ld.min_v > 0:
-                budget, basis = nominal - ld.min_v, "PDN_MIN_V"
+            # The drop a load can afford is counted from the supply's
+            # minimum when it gave a range: that is the voltage the copper
+            # has to deliver from in the worst case.
+            floor = getattr(rail, "source_min_v", None)
+            floor = nominal if floor is None else float(floor)
+            if ld.min_v is not None and floor - ld.min_v > 0:
+                budget, basis = floor - ld.min_v, "PDN_MIN_V"
             else:
                 budget, basis = nominal * default_budget_pct / 100.0, "default"
             used = ld.drop_v / budget if budget > 0 else math.inf
@@ -127,7 +134,7 @@ def _mesh_sigma(ls, layer, mesh_i: int) -> float | np.ndarray:
 
 def value_density(solution, key: str) -> dict[int, list[np.ndarray | None]]:
     """Per layer index, per mesh: each triangle's value density (V/mm²) for
-    ``key`` — the load-voltage gain per mm² of parallel copper. Layers with
+    ``key`` - the load-voltage gain per mm² of parallel copper. Layers with
     no field for ``key`` are absent."""
     out: dict[int, list[np.ndarray | None]] = {}
     for li, ls in enumerate(solution.layer_solutions):
@@ -223,37 +230,67 @@ def _solved_copper(solution) -> dict[str, list[tuple[str, object]]]:
 
 
 class _Copper:
-    """Per-layer copper lookups with the (costly) unions cached."""
+    """Per-layer copper lookups, limited to an area of interest.
 
-    def __init__(self, by_layer: dict[str, list[tuple[str, object]]]):
+    Every caller only looks at copper near one fix (a band along an edge,
+    a parallel region, a ray's reach), so each lookup takes the layer's
+    polygons that touch that area from an STRtree, clips them to it and
+    unions the pieces. Unioning a whole layer instead costs seconds per
+    (layer, net) on a large board - minutes in all with every net's copper.
+    """
+
+    def __init__(self, by_layer: dict[str, list[tuple[str, Any]]]):
         self.by_layer = by_layer
-        self._others: dict[tuple[str, str], object] = {}
-        self._own: dict[tuple[str, str], object] = {}
+        self._index: dict[str, tuple | None] = {}
 
     def layers(self) -> list[str]:
         return sorted(self.by_layer)
 
-    @staticmethod
-    def _union(geoms):
-        from shapely.ops import unary_union
+    def _layer_index(self, phys: str):
+        """``(STRtree, shapes, nets)`` for a layer, or None when empty."""
+        if phys not in self._index:
+            from shapely.strtree import STRtree
 
-        geoms = [g for g in geoms if g is not None]
-        return unary_union(geoms) if geoms else None
+            items = [(n, g) for n, g in self.by_layer.get(phys, [])
+                     if g is not None and not g.is_empty]
+            if items:
+                shapes = np.empty(len(items), dtype=object)
+                shapes[:] = [g for _n, g in items]
+                nets = np.array([n for n, _g in items], dtype=object)
+                self._index[phys] = (STRtree(shapes), shapes, nets)
+            else:
+                self._index[phys] = None
+        return self._index[phys]
 
-    def others(self, phys: str, net: str):
-        """Every other net's copper on a layer (None when there is none)."""
-        k = (phys, net)
-        if k not in self._others:
-            self._others[k] = self._union(
-                g for n, g in self.by_layer.get(phys, []) if n != net)
-        return self._others[k]
+    def _within(self, phys: str, net: str, area, *, own: bool):
+        import shapely
 
-    def own(self, phys: str, net: str):
-        k = (phys, net)
-        if k not in self._own:
-            self._own[k] = self._union(
-                g for n, g in self.by_layer.get(phys, []) if n == net)
-        return self._own[k]
+        idx = self._layer_index(phys)
+        if idx is None or area is None or area.is_empty:
+            return None
+        tree, shapes, nets = idx
+        hits = tree.query(area, predicate="intersects")
+        if not len(hits):
+            return None
+        same = nets[hits] == net
+        hits = hits[same if own else ~same]
+        if not len(hits):
+            return None
+        pieces = shapely.intersection(shapes[hits], area)
+        pieces = pieces[~shapely.is_empty(pieces)]
+        if not len(pieces):
+            return None
+        out = shapely.union_all(pieces)
+        return None if out.is_empty else out
+
+    def others_in(self, phys: str, net: str, area):
+        """Every other net's copper on a layer, clipped to ``area`` (None
+        when there is none there)."""
+        return self._within(phys, net, area, own=False)
+
+    def own_in(self, phys: str, net: str, area):
+        """This net's copper on a layer, clipped to ``area``."""
+        return self._within(phys, net, area, own=True)
 
 
 def _fmt_len(mm: float) -> str:
@@ -409,8 +446,8 @@ def _widen_runs(solution, density, copper) -> list[Opportunity]:
         # First order is linear in the step; the copper's own width w sets
         # how far that holds. Widening by δ scales a series path's
         # conductance by (1 + δ/w), which saves 1/(1 + δ/w) of the linear
-        # estimate — ~1 for a plane, ½ when the step doubles a trace.
-        width = _local_width(copper.own(phys, net), line)
+        # estimate - ~1 for a plane, ½ when the step doubles a trace.
+        width = _local_width(copper, phys, net, line)
         gain = value_per_mm * WIDEN_STEP_MM / (1.0 + WIDEN_STEP_MM / width)
         blocked = _widen_blocked(copper, phys, net, line)
         new = {"mesh": mesh_id, "line": line, "width": width, "gain": gain,
@@ -438,7 +475,7 @@ def _widen_runs(solution, density, copper) -> list[Opportunity]:
             title=f"Widen {e['net']} on {e['phys']} by {WIDEN_STEP_MM:g} mm",
             detail=(f"est. +{_fmt_mv(gain)} pushing out {line.length:.0f} mm "
                     f"of edge{where}"
-                    + (" — blocked by other copper" if e["blocked"] else "")),
+                    + (" - blocked by other copper" if e["blocked"] else "")),
             coords=[(float(x), float(y)) for x, y in e["pts"]],
             blocked=e["blocked"]))
     return out
@@ -474,7 +511,7 @@ def _weighted_percentile(values: np.ndarray, weights: np.ndarray,
 
 def _same_stretch(a, b, width: float, samples: int = 16) -> bool:
     """Run ``a`` faces the already-listed run ``b`` across one stretch of
-    copper ``width`` wide — the other side of the same trace: every point of
+    copper ``width`` wide - the other side of the same trace: every point of
     ``a`` is within about a width of ``b``. One-directional, so a piece of
     the far side still matches a whole near side."""
     if not math.isfinite(width):
@@ -500,12 +537,18 @@ def _chain_points(edges: np.ndarray, xys: np.ndarray) -> list[tuple]:
     return [tuple(xys[i]) for i in order]
 
 
-def _local_width(own, line, samples: int = 5, reach_mm: float = 50.0) -> float:
+def _local_width(copper, phys: str, net: str, line, samples: int = 5,
+                 reach_mm: float = 50.0) -> float:
     """Copper width across an edge run: from points along the run, the
     distance inward to the far side of the copper (median of a few rays)."""
     from shapely.geometry import LineString, Point
 
-    if own is None or line.length <= 0:
+    if line.length <= 0:
+        return math.inf
+    # Only copper a ray can reach matters; the clip's own edge lies past
+    # every ray's end, so it never reads as the far side.
+    own = copper.own_in(phys, net, line.buffer(reach_mm + 1.0))
+    if own is None:
         return math.inf
     boundary = own.boundary
     widths = []
@@ -534,11 +577,11 @@ def _local_width(own, line, samples: int = 5, reach_mm: float = 50.0) -> float:
 
 
 def _widen_blocked(copper, phys: str, net: str, line) -> bool:
-    other = copper.others(phys, net)
+    band = line.buffer(WIDEN_STEP_MM * 2, cap_style="flat")
+    other = copper.others_in(phys, net, band)
     if other is None:
         return False
-    band = line.buffer(WIDEN_STEP_MM * 2, cap_style="flat")
-    own = copper.own(phys, net)
+    own = copper.own_in(phys, net, band)
     if own is not None:
         band = band.difference(own)
     if band.is_empty or band.area <= 0:
@@ -632,8 +675,8 @@ def _free_layers(copper, phys_order, phys, net, region) -> list[str]:
     for other_phys in phys_order or copper.layers():
         if other_phys == phys:
             continue
-        own_there = copper.own(other_phys, net)
-        taken = copper.others(other_phys, net)
+        own_there = copper.own_in(other_phys, net, region)
+        taken = copper.others_in(other_phys, net, region)
         blocked_area = 0.0
         if taken is not None:
             blocked_area = region.intersection(taken).area

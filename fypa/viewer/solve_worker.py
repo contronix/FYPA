@@ -6,7 +6,7 @@ import logging
 import threading
 import time
 from pathlib import Path
-from PySide6.QtCore import QObject, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
@@ -31,8 +31,8 @@ class _SolveProgressUpdater(QObject):
       | Meshing + solving (21 (layer, net) slabs, 67 networks)…  (12s)
       | Currently: Constructing the Laplace operators
 
-    A second, independent counter — the total wall-clock time since the
-    load started — ticks in the dialog's bottom-left corner ("Elapsed:
+    A second, independent counter - the total wall-clock time since the
+    load started - ticks in the dialog's bottom-left corner ("Elapsed:
     Ns"). Unlike the per-stage counter it never resets between stages.
 
     Both counters tick once a second via a QTimer parented to ``self``
@@ -40,7 +40,7 @@ class _SolveProgressUpdater(QObject):
     worker's cleanup path to stop ticking before the dialog closes.
 
     The dialog starts as an indeterminate barber-pole (the caller builds
-    it with range 0–0) and is upgraded to a determinate bar as soon as
+    it with range 0-0) and is upgraded to a determinate bar as soon as
     the worker emits ``total_stages``. Each subsequent ``stage_changed``
     ticks the bar one step; if the worker overruns its forecast, the
     maximum is extended so progress is always monotonic.
@@ -56,8 +56,8 @@ class _SolveProgressUpdater(QObject):
         # Determinate-bar bookkeeping: a stage counter that ticks once per
         # stage_changed and a maximum that's set when the worker emits
         # total_stages. Until then the dialog stays in barber-pole mode
-        # (range 0–0); the swap to a determinate bar happens the moment
-        # we hear back from the worker — typically within milliseconds of
+        # (range 0-0); the swap to a determinate bar happens the moment
+        # we hear back from the worker - typically within milliseconds of
         # start().
         self._stage_count: int = 0
         self._stage_max: int = 0
@@ -65,11 +65,14 @@ class _SolveProgressUpdater(QObject):
         # counter. Set now (the dialog is already shown) so it counts
         # from the moment the dialog appears, not from the first stage.
         self._total_start: float = time.monotonic()
+        # The dialog's own message label (looked up before the elapsed
+        # label is added, which is also a QLabel child).
+        self._label: QLabel | None = dlg.findChild(QLabel)
         self._elapsed_label: QLabel = self._make_elapsed_label(dlg)
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._render)
-        # Tick immediately — the total counter must run even before the
+        # Tick immediately - the total counter must run even before the
         # first stage_changed arrives (e.g. during the solve-cache probe).
         self._timer.start()
         worker.stage_changed.connect(self._on_stage)
@@ -87,7 +90,7 @@ class _SolveProgressUpdater(QObject):
         self._stage_max = n
         # setRange(0, N) flips QProgressDialog out of barber-pole mode
         # into a determinate bar. Reflect whatever stages have already
-        # fired (rare in practice — total_stages is emitted at the top
+        # fired (rare in practice - total_stages is emitted at the top
         # of run(), before any stage_changed) so the bar starts at the
         # right position rather than snapping back to 0.
         self._dlg.setRange(0, n)
@@ -100,7 +103,7 @@ class _SolveProgressUpdater(QObject):
 
         The dialog is fixed-size by the time this runs, and the Cancel
         button's vertical position depends only on the dialog height
-        (unchanged by the width-only stretch in the caller) — so a
+        (unchanged by the width-only stretch in the caller) - so a
         one-shot move() holds for the dialog's whole lifetime.
         """
         label = QLabel(dlg)
@@ -144,7 +147,7 @@ class _SolveProgressUpdater(QObject):
     def _render(self) -> None:
         if self._dlg is None:
             return
-        # Total wall-clock counter (bottom-left) — updated every tick,
+        # Total wall-clock counter (bottom-left) - updated every tick,
         # independent of which stage is currently running.
         total = int(time.monotonic() - self._total_start)
         self._elapsed_label.setText(f"Elapsed: {total}s")
@@ -153,10 +156,29 @@ class _SolveProgressUpdater(QObject):
         elapsed = int(time.monotonic() - self._stage_start)
         first = f"{self._stage_text}  ({elapsed}s)" if elapsed > 0 \
             else self._stage_text
+        lines = [first]
         if self._substage_text:
-            self._dlg.setLabelText(f"{first}\nCurrently: {self._substage_text}")
+            lines.append(f"Currently: {self._substage_text}")
+        self._dlg.setLabelText(self._fit_lines(lines))
+
+    def _fit_lines(self, lines: list[str]) -> str:
+        """Elide each line (with "…") to the dialog label's width.
+
+        The dialog is fixed-size, so an over-long stage or substage message
+        would otherwise be clipped at both edges of the centred label.
+        """
+        label = self._label
+        if label is not None and label.width() > 0:
+            width = label.width()
+            fm = label.fontMetrics()
         else:
-            self._dlg.setLabelText(first)
+            width = self._dlg.width() - 24
+            fm = self._dlg.fontMetrics()
+        out: list[str] = []
+        for line in lines:
+            for part in line.split("\n"):
+                out.append(fm.elidedText(part, Qt.ElideRight, max(width, 50)))
+        return "\n".join(out)
 
     def stop(self) -> None:
         """Stop the elapsed-time timer. Safe to call multiple times."""
@@ -217,7 +239,7 @@ class _CapLoopWorker(QThread):
 
     Each cavity is a single-layer FEM domain and every solve after the first
     reuses the cached mesh + Laplacian, so this is far cheaper than a board
-    solve — but a rail with dozens of caps still runs for seconds, which is
+    solve - but a rail with dozens of caps still runs for seconds, which is
     long enough to freeze the GUI. Kept in-process (unlike
     :mod:`fypa.solve_subprocess`) because the cavity problems are small and
     the extracted design is already in this process's memory.
@@ -283,7 +305,7 @@ class _CapLoopWorker(QThread):
                     cap, mounted_inductance(cap, self._settings),
                     res.spread_h, ic, self._settings)
             self.finished_ok.emit(results, matrices, tier3)
-        except Exception as e:  # noqa: BLE001 — surfaced to the user
+        except Exception as e:  # noqa: BLE001 - surfaced to the user
             if self._cancel.is_set():
                 self.failed.emit("Cancelled.")
             else:
@@ -297,7 +319,7 @@ class _CapLoopWorker(QThread):
 class _SolveWorker(QThread):
     """Background worker that re-runs the FEM solve off the GUI thread.
 
-    The solve takes 10–60 s on typical boards; running it on the main
+    The solve takes 10-60 s on typical boards; running it on the main
     thread freezes the UI (Windows shows "Not Responding") and the
     Settings-tab status label can't update mid-solve. Punting it to a
     QThread lets the progress dialog spin and stage messages stream in
@@ -334,42 +356,99 @@ class _SolveWorker(QThread):
                   load_only: bool = False,
                   adaptive_regulator_gain: bool = False,
                   no_auto_bridge: set[str] | None = None,
+                  pdn_json: Path | None = None,
+                  pdn_corner: str = "typ",
+                  auto_series_max_ohm: float | None = None,
+                  write_solve_cache: bool = True,
+                  refresh_design_cache: bool = False,
+                  variant: str | None = None,
+                  restore_setup: bool = False,
+                  set_aside_setup: bool = False,
+                  added_vias: list | None = None,
+                  via_clearance_mm: float | None = None,
                   parent=None) -> None:
         super().__init__(parent)
+        # What-If punched vias (fypa.whatif_vias.AddedVia), appended to the
+        # extract for this solve only, with the clearance the pours they
+        # pass through are repoured with (None = board rule). Set only by
+        # the What-If runner, which also passes write_solve_cache=False.
+        self._added_vias = list(added_vias or [])
+        self._via_clearance_mm = via_clearance_mm
+        self._n_added_vias = 0
+        # Import Altium Design (Clean): the saved setup is renamed to .bak
+        # at the start of run() and not restored - the design opens as if
+        # FYPA had never seen it. The backups go to the viewer in the
+        # metadata ("setup_set_aside") so it can say where the setup went.
+        self._set_aside_setup = bool(set_aside_setup)
+        self._set_aside: list[str] = []
+        # Altium import with no project file: bring back the setup saved
+        # beside the design (fypa.setup_sidecar), matched against the design
+        # as loaded. Only when the caller passes no editor directives of its
+        # own - an opened .fypa or a Solve already has them.
+        self._restore_setup = bool(restore_setup) and not editor_directives
+        self._saved_setup = None       # SavedSetup read at the start of run()
+        self._restore_report = None    # RestoreReport once matched
+        # setup_sidecar.setup_hash of the saved setup: part of the solve-cache
+        # key, so a design reopened with the same setup reuses its solve.
+        self._setup_hash: str | None = None
+        # Assembly variant request (Properties tab, persisted in the .fypa):
+        # None follows Altium's CurrentVariant, "" is the base design. Acts
+        # while annotations are parsed, so it reaches load_project.
+        self._variant = variant
         self._prjpcb_path = prjpcb_path
+        # False for What-If solves: the solve cache holds ONE result per
+        # project, and it must stay the base design's.
+        self._write_solve_cache = bool(write_solve_cache)
+        # A Tomachie power-tree file supplying PDN_* directives (File > Load
+        # Custom… > Tomachie pdn.json…). Like the auto-bridge opt-out it acts while
+        # annotations are parsed, so it reaches load_project.
+        self._pdn_json = pdn_json
+        self._pdn_corner = pdn_corner
         self._settings = settings
         # Designators the user has told the tool not to short automatically
         # (Bridges tab). Has to reach load_project, not the editor-directive
         # path: the auto-bridge and the net merge it triggers both happen
         # while annotations are parsed, before editor directives exist.
         self._no_auto_bridge = set(no_auto_bridge or ())
-        # ``{(designator, schdoc, channel_index): current_amperes}`` —
+        # Low-value resistor auto-SERIES limit (Bridges tab). Same path and
+        # same reason as the opt-out above; None = FYPA's default.
+        if auto_series_max_ohm is None:
+            from fypa.altium.annotations import DEFAULT_AUTO_SERIES_MAX_OHM
+            auto_series_max_ohm = DEFAULT_AUTO_SERIES_MAX_OHM
+        self._auto_series_max_ohm = float(auto_series_max_ohm)
+        # ``{(designator, schdoc, channel_index): current_amperes}`` -
         # substituted into the parsed AnnotationResult before build_problem
         # so the FEM sees the new currents. ``channel_index`` is None for
         # the legacy unindexed SINK channel and an int for indexed channels
         # (PDN1_I / PDN2_I / …).
         self._sink_overrides = dict(sink_overrides or {})
-        # ``{layer_id: copper_thickness_mm}`` — substituted into the
+        # ``{layer_id: copper_thickness_mm}`` - substituted into the
         # ExtractedProject's stackup so both per-layer conductance and
         # via-barrel hop lengths reflect the new thicknesses.
         self._stackup_overrides = dict(stackup_overrides or {})
         # Selects one of several .PcbDoc files in a multi-PCB project.
         # None = altium_monkey default (first PcbDoc in project order).
         self._pcbdoc_selector = pcbdoc_selector
-        # False = "Import Altium Design (Clean)" / "Reload Design Info" path:
+        # False = "Import Altium Design (Clean)" / "Reload Design" path:
         # always run extract+geometry+annotations from disk. True = try the
         # FYPA design-info cache first and fall back to a fresh load on miss.
         self._use_design_cache = bool(use_design_cache)
+        # True = write the design-info cache even though this load doesn't
+        # read it (Reload Design). The cache on disk is then the design as
+        # reloaded, not the one from before: a later Solve from a window with
+        # no design in memory reads that cache without checking it against
+        # the Altium files, and would otherwise solve the older board.
+        self._refresh_design_cache = bool(refresh_design_cache)
         # True = try the FYPA SOLVE cache first; on hit, emit finished_ok
         # immediately with the cached (solution, metadata) and skip
-        # extract/mesh/solve entirely. The pickle.load can take 5–10 s for
+        # extract/mesh/solve entirely. The pickle.load can take 5-10 s for
         # large boards, so doing it on this worker thread (rather than the
         # main thread before starting the worker) keeps the progress
         # dialog responsive instead of freezing the UI.
         self._try_solve_cache_first = bool(try_solve_cache_first)
         # FYPA editor-mode directives (project-file sources / sinks). When
         # present they're converted to synthetic SourceSpec / SinkSpec and
-        # appended to the loaded AnnotationResult before build_problem —
+        # appended to the loaded AnnotationResult before build_problem -
         # and, like the override paths, they disable the solve cache (the
         # result diverges from the on-disk project).
         self._editor_directives = list(editor_directives or [])
@@ -379,9 +458,9 @@ class _SolveWorker(QThread):
         # time directives are matched, and so the FEM bucketer sees the
         # renamed copper as part of those new nets instead of dropping it.
         self._copper_names = list(copper_names or [])
-        # In-memory LoadedProject handed in by the editor 'Resolve' path:
+        # In-memory LoadedProject handed in by the editor 'Solve' path:
         # the pristine design info the viewer already holds. When set, the
-        # worker re-solves against it directly — no design-info cache read,
+        # worker re-solves against it directly - no design-info cache read,
         # no project-file stat, no re-extract. None for every other flow
         # (normal load / Re-run / clean), which load design info as before.
         self._loaded_project = loaded_project
@@ -390,11 +469,11 @@ class _SolveWorker(QThread):
         self._load_only = bool(load_only)
         self._adaptive_regulator_gain = bool(adaptive_regulator_gain)
         # Opt-in (FYPA_SOLVE_SUBPROCESS): run the heavy mesh+solve+package step
-        # in a child process so a cancel just kills the child — no QThread
+        # in a child process so a cancel just kills the child - no QThread
         # terminate() that could orphan the solver's module locks. Off by
         # default; the in-process path below is unchanged when disabled.
         from fypa.solve_subprocess import subprocess_solve_enabled
-        # Persisted in-app toggle OR the env-var override — either turns it on.
+        # Persisted in-app toggle OR the env-var override - either turns it on.
         self._use_subprocess = (
             load_solve_in_subprocess() or subprocess_solve_enabled()
         )
@@ -405,9 +484,166 @@ class _SolveWorker(QThread):
         # (build_solve_metadata / to_lean_solution / cache pickle). Those hold
         # the GIL continuously for 10+ s on large boards and only observe a
         # cancel at the NEXT stage boundary, so the GUI abort path must NOT
-        # terminate() while this is set — it would kill the thread mid-GIL and
+        # terminate() while this is set - it would kill the thread mid-GIL and
         # hang the whole app. It waits for the flag to clear instead.
         self._in_python_packaging = False
+
+    def _watchable_design(self) -> bool:
+        """True for an Altium or KiCad design - the kinds the viewer can
+        reload, so the only kinds whose files it watches
+        (fypa.viewer.design_watch)."""
+        from fypa.design_source import is_live_design_path
+        return is_live_design_path(self._prjpcb_path)
+
+    def _design_files_now(self) -> dict | None:
+        """``{path: (modified time, size)}`` of the design's Altium files as
+        they are on disk now, or ``None`` when they can't be listed or the
+        design isn't an Altium project. Recorded on the loaded design so the
+        viewer can tell when the files change afterwards."""
+        if not self._watchable_design():
+            return None
+        try:
+            from fypa.cli import _project_file_fingerprints
+            return dict(_project_file_fingerprints(self._prjpcb_path)) or None
+        except Exception as e:  # noqa: BLE001 - a hint, never a failed load
+            logging.getLogger(__name__).debug(
+                "Couldn't list the design files (%s: %s).",
+                type(e).__name__, e)
+            return None
+
+    def _per_net_geometry_key(self, loaded):
+        """``(cache_path, fingerprint)`` for the per-net geometry cache, or
+        ``None`` when this load can't use it (no resolved Altium PcbDoc)."""
+        if getattr(self, "_pcbdoc_resolved", None) is None:
+            return None
+        try:
+            from fypa.cli import (
+                _per_net_geometry_cache_path,
+                _per_net_geometry_fingerprint,
+            )
+            fp = _per_net_geometry_fingerprint(loaded.extracted)
+            if fp is None:
+                return None
+            return (_per_net_geometry_cache_path(
+                self._prjpcb_path, self._pcbdoc_resolved), fp)
+        except Exception as e:
+            logging.getLogger(__name__).warning(
+                "Per-net geometry cache key failed (%s); not caching.", e)
+            return None
+
+    def _cached_per_net_layers(self, loaded, _timer):
+        """Per-net geometry from the on-disk cache, or ``None`` on a miss.
+        Skipped on a clean load, which by definition rebuilds everything."""
+        if not self._use_design_cache:
+            return None
+        key = self._per_net_geometry_key(loaded)
+        if key is None:
+            return None
+        from fypa.cli import _try_load_per_net_geometry
+        self.stage_changed.emit("Checking copper geometry cache…")
+        with _timer.stage("Load per-net geometry cache"):
+            return _try_load_per_net_geometry(*key)
+
+    def _save_per_net_layers(self, loaded, per_net_layers, _timer, *,
+                             background: bool = False) -> None:
+        key = self._per_net_geometry_key(loaded)
+        if key is None:
+            return
+        from fypa.cli import _save_per_net_geometry
+        if background:
+            _save_in_background(_save_per_net_geometry, key[0], key[1],
+                                per_net_layers, loaded.extracted)
+            return
+        self.stage_changed.emit("Saving copper geometry cache…")
+        with _timer.stage("Save per-net geometry cache"):
+            _save_per_net_geometry(key[0], key[1], per_net_layers,
+                                   loaded.extracted)
+
+    def _incremental_per_net_layers(self, loaded, _timer):
+        """``(per_net_layers, changed_nets, old_fingerprint)`` rebuilt from
+        the per-net cache of this board under another net assignment, or
+        ``None`` (see :func:`fypa.cli.incremental_per_net_geometry`)."""
+        if not self._use_design_cache:
+            return None
+        key = self._per_net_geometry_key(loaded)
+        if key is None:
+            return None
+        from fypa.cli import incremental_per_net_geometry
+        self.stage_changed.emit("Rebuilding copper of the changed nets…")
+        with _timer.stage("Rebuild changed nets' geometry"):
+            try:
+                return incremental_per_net_geometry(
+                    loaded.extracted, key[0], key[1])
+            except Exception:  # noqa: BLE001 - fall back to a full build
+                logging.getLogger(__name__).warning(
+                    "Reusing cached copper failed; rebuilding all of it.",
+                    exc_info=True)
+                return None
+
+    def _stub_layer_geometry(self, loaded, per_net_layers, _timer, *,
+                             reuse_from=None):
+        """Per-layer all-nets shapes for the pre-solve stub.
+
+        Fused from the per-net shapes (the same copper as
+        ``loaded.geometry`` to within edge rounding under 2 um, at a fraction
+        of the cost) and cached beside the per-net geometry under the same key,
+        so a reload of an unchanged board reads them instead. ``None`` (the
+        caller falls back to ``loaded.geometry``) if that geometry was
+        already built this session, which is then free to reuse."""
+        if "geometry" in loaded.__dict__:
+            return None
+        from fypa.altium_geometry import build_layer_geometries_from_per_net
+        from fypa.cli import (
+            _layer_geometry_cache_path,
+            _save_per_net_geometry,
+            _try_load_per_net_geometry,
+        )
+        key = self._per_net_geometry_key(loaded)
+        path = (_layer_geometry_cache_path(self._prjpcb_path,
+                                           self._pcbdoc_resolved)
+                if key is not None else None)
+        if path is not None and self._use_design_cache:
+            with _timer.stage("Load layer geometry cache"):
+                cached = _try_load_per_net_geometry(path, key[1])
+            if cached is not None:
+                return cached
+            if reuse_from is not None:
+                # Same board, other net assignment (see
+                # _incremental_per_net_layers): reuse every layer whose
+                # all-nets copper the re-assignment cannot have changed.
+                from fypa.cli import incremental_layer_geometry
+                old_fp, changed = reuse_from
+                with _timer.stage("Reuse layer geometry"):
+                    try:
+                        layers = incremental_layer_geometry(
+                            loaded.extracted, path, old_fp, changed)
+                    except Exception:  # noqa: BLE001 - rebuild instead
+                        logging.getLogger(__name__).warning(
+                            "Reusing cached layer copper failed.",
+                            exc_info=True)
+                        layers = None
+                if layers is not None:
+                    _save_in_background(_save_per_net_geometry, path,
+                                        key[1], layers)
+                    return layers
+        self.stage_changed.emit("Merging copper per layer…")
+        with _timer.stage("Build layer geometry"):
+            layers = build_layer_geometries_from_per_net(
+                loaded.extracted, per_net_layers)
+        if path is not None:
+            _save_in_background(_save_per_net_geometry, path, key[1], layers)
+        return layers
+
+    def _save_layer_geometry(self, loaded, layers, _timer) -> None:
+        key = self._per_net_geometry_key(loaded)
+        if key is None:
+            return
+        from fypa.cli import _layer_geometry_cache_path, _save_per_net_geometry
+        _save_in_background(
+            _save_per_net_geometry,
+            _layer_geometry_cache_path(self._prjpcb_path,
+                                       self._pcbdoc_resolved),
+            key[1], layers)
 
     def _emit_stub_and_finish(
         self, loaded, pristine_loaded, _timer,
@@ -423,21 +659,51 @@ class _SolveWorker(QThread):
         which additionally records ``mesher_config`` and per-via segment
         resistances. That difference is deliberate, not drift: nothing was
         meshed on this path, so there is no mesher run or via segmentation to
-        record, and inventing values would misreport the Setup tab.
+        record, and inventing values would misreport the Properties tab.
         """
         from fypa.altium.loader import build_solve_metadata
-        from fypa.altium_geometry import build_per_net_geometry_layers
 
         if stage_message is not None:
             self.stage_changed.emit(stage_message)
-        stub_solution = _build_stub_lean_solution_from_loaded(loaded)
+        # Per-net geometry first: the stub's per-layer shapes are built from
+        # it (seconds), rather than by unioning every primitive again
+        # (minutes on a big board) through loaded.geometry.
+        layer_geometry = None
+        reuse_from = None
+        if per_net_layers is None:
+            per_net_layers = self._cached_per_net_layers(loaded, _timer)
+        if per_net_layers is None:
+            # Missed: most often only the net assignment changed (a
+            # Bridges-tab edit), so rebuild just the nets that moved.
+            inc = self._incremental_per_net_layers(loaded, _timer)
+            if inc is not None:
+                per_net_layers, changed, old_fp = inc
+                reuse_from = (old_fp, changed)
+                self._save_per_net_layers(loaded, per_net_layers, _timer,
+                                          background=True)
+        if per_net_layers is None:
+            # Both copper builds in one pass, their unions spread over
+            # worker processes (pyclipr holds the GIL, so threads can't).
+            from fypa.altium_geometry import build_per_net_and_layer_geometry
+            self.stage_changed.emit("Building copper geometry…")
+            with _timer.stage("Build copper geometry"):
+                per_net_layers, layer_geometry = (
+                    build_per_net_and_layer_geometry(loaded.extracted))
+            self._save_per_net_layers(loaded, per_net_layers, _timer,
+                                      background=True)
+            if "geometry" in loaded.__dict__:
+                layer_geometry = None     # already built: reuse it as before
+            else:
+                self._save_layer_geometry(loaded, layer_geometry, _timer)
+        else:
+            layer_geometry = self._stub_layer_geometry(
+                loaded, per_net_layers, _timer, reuse_from=reuse_from)
+        with _timer.stage("Build stub solution"):
+            stub_solution = _build_stub_lean_solution_from_loaded(
+                loaded, layer_geometry)
         if needs_directives:
             stub_solution.solver_info["needs_directives"] = True
         with _timer.stage("Build stub metadata"):
-            if per_net_layers is None:
-                per_net_layers = build_per_net_geometry_layers(
-                    loaded.extracted,
-                )
             metadata = build_solve_metadata(
                 loaded, None,
                 settings=self._settings,
@@ -445,16 +711,60 @@ class _SolveWorker(QThread):
                 stub_pieces_by_pair=stub_pieces_by_pair,
             )
         _timer.log_breakdown()
+        record_stackup_overrides(metadata, pristine_loaded,
+                                 self._stackup_overrides)
+        self._attach_restore_report(metadata)
         self.finished_ok.emit(stub_solution, metadata, pristine_loaded)
+
+    def _restore_saved_setup(self, loaded) -> None:
+        """Match the saved setup against ``loaded`` (the pristine design) and
+        take what still fits as this solve's editor directives / copper
+        names. Never fails the load: on any error the setup is skipped."""
+        from fypa.setup_sidecar import match_saved
+
+        saved = self._saved_setup
+        self.stage_changed.emit("Restoring the saved setup…")
+        try:
+            report = match_saved(saved, loaded.extracted,
+                                 loaded.annotations.directives)
+        except Exception as e:  # noqa: BLE001
+            logging.getLogger(__name__).warning(
+                "Couldn't match the saved setup to this design (%s: %s); "
+                "opening without it.", type(e).__name__, e)
+            return
+        # Restored sinks the solve will skip for want of a return path: the
+        # viewer lists them so the user can give them a ground net.
+        try:
+            from fypa.editor_directives import stranded_ideal_sinks
+            report.stranded = stranded_ideal_sinks(loaded, report.applied)
+        except Exception:  # noqa: BLE001 - a notice, never a failed load
+            logging.getLogger(__name__).debug(
+                "ideal-return check of the saved setup failed", exc_info=True)
+        self._restore_report = report
+        self._editor_directives = list(report.applied)
+        self._copper_names = list(report.copper_names)
+        logging.getLogger(__name__).info(
+            "Saved setup %s: %d restored, %d held, %d superseded by the "
+            "schematic.", saved.path, len(report.applied), len(report.held),
+            len(report.superseded))
+
+    def _attach_restore_report(self, metadata) -> None:
+        """Hand the restore outcome to the viewer, which adopts the restored
+        entries as its project's and tells the user about the rest."""
+        if self._restore_report is not None and isinstance(metadata, dict):
+            metadata["setup_restore"] = self._restore_report.to_metadata()
+        set_aside = getattr(self, "_set_aside", None)
+        if set_aside and isinstance(metadata, dict):
+            metadata["setup_set_aside"] = list(set_aside)
 
     def _expected_stage_count(self) -> int:
         """Best-effort count of stage_changed emissions ``run()`` will fire,
         used to scale the QProgressDialog bar. Branches that depend on
         cache hit/miss (only known at runtime) are estimated by assuming
-        the miss path — i.e. the bar will read slightly under 100% on a
+        the miss path - i.e. the bar will read slightly under 100% on a
         cache hit, which is acceptable since hits finish in <5 s anyway.
         """
-        # "Checking solve cache…" — only when the fast-path is eligible.
+        # "Checking solve cache…" - only when the fast-path is eligible.
         fast_path_eligible = (self._try_solve_cache_first
                               and not self._load_only
                               and not self._stackup_overrides
@@ -464,10 +774,8 @@ class _SolveWorker(QThread):
         # Design-info: exactly one stage emitted in every variant
         # (loaded reuse / cache hit message / "Checking…" / "Loading from disk…").
         n += 1
-        # Save-design-info-cache stage fires after a fresh disk load when
-        # the design cache is enabled.
-        if self._use_design_cache and self._loaded_project is None:
-            n += 1
+        # (The design-info cache is saved on a background thread and emits
+        # no stage.)
         # One stage per override / directive application.
         for opt in (self._stackup_overrides, self._sink_overrides,
                     self._copper_names, self._editor_directives):
@@ -495,7 +803,7 @@ class _SolveWorker(QThread):
         stages, 10+ s on large boards) unwinds the thread cooperatively. Those
         phases hold the GIL continuously; a ``terminate()`` fired there kills
         the thread while it owns the GIL, which never gets released and hangs
-        the whole app — the opposite of what the user asked for by cancelling.
+        the whole app - the opposite of what the user asked for by cancelling.
         Returning early from ``run`` avoids that: no ``finished_ok`` is emitted,
         so the GUI won't open a stale viewer either.
         """
@@ -531,12 +839,40 @@ class _SolveWorker(QThread):
                     type(e).__name__, e,
                 )
                 pcbdoc_resolved = None
+            # Read by the per-net geometry cache in _emit_stub_and_finish.
+            self._pcbdoc_resolved = pcbdoc_resolved
 
-            # Solve-cache fast path: pickle.load can take 5–10 s on large
+            # A saved setup means this solve won't match the on-disk
+            # project, so read it now: it rules out the solve-cache fast
+            # path below, like editor directives do.
+            if self._set_aside_setup:
+                try:
+                    from fypa.setup_sidecar import set_aside_setup
+                    self._set_aside = [str(p) for p in set_aside_setup(
+                        self._prjpcb_path, pcbdoc_resolved)]
+                except Exception as e:  # noqa: BLE001 - never block a load
+                    logging.getLogger(__name__).warning(
+                        "Couldn't set the saved setup aside (%s: %s).",
+                        type(e).__name__, e)
+            if self._restore_setup and not self._set_aside_setup:
+                try:
+                    from fypa.setup_sidecar import load_setup
+                    saved = load_setup(self._prjpcb_path, pcbdoc_resolved)
+                except Exception as e:  # noqa: BLE001 - never block a load
+                    logging.getLogger(__name__).warning(
+                        "Couldn't read the saved setup (%s: %s); ignoring.",
+                        type(e).__name__, e)
+                    saved = None
+                if saved is not None and not saved.is_empty():
+                    self._saved_setup = saved
+                    from fypa.setup_sidecar import setup_hash
+                    self._setup_hash = setup_hash(saved)
+
+            # Solve-cache fast path: pickle.load can take 5-10 s on large
             # boards and blocks until the file is fully read, so doing it
             # here (off the GUI thread) keeps the progress dialog responsive.
             # On hit, finish immediately and skip extract/mesh/solve.
-            # Skipped when overrides are active — the cached solve was
+            # Skipped when overrides are active - the cached solve was
             # computed against the on-disk project and would be wrong.
             if (self._try_solve_cache_first
                     and not self._load_only
@@ -548,7 +884,14 @@ class _SolveWorker(QThread):
                     f"Checking solve cache for {self._prjpcb_path.name}…"
                 )
                 try:
-                    cached = _try_solve_cache(self._prjpcb_path, pcbdoc_resolved)
+                    # With a saved setup the key includes it, so this only
+                    # hits a solve made with exactly this setup on exactly
+                    # these design files - the restore would match the same
+                    # way again, and its report is in the cached metadata.
+                    cached = _try_solve_cache(self._prjpcb_path, pcbdoc_resolved,
+                                              self._pdn_json, self._pdn_corner,
+                                              variant=self._variant,
+                                              setup_hash=self._setup_hash)
                 except Exception as e:
                     logging.getLogger(__name__).warning(
                         "Solve-cache check failed (%s: %s); will re-solve.",
@@ -559,42 +902,47 @@ class _SolveWorker(QThread):
                         cached[1], self._adaptive_regulator_gain):
                     logging.getLogger(__name__).info(
                         "Solve cache entry was not solved with adaptive SMPS "
-                        "gain and this design has eligible regulators — "
+                        "gain and this design has eligible regulators - "
                         "re-solving.",
                     )
                     cached = None
                 if cached is not None:
                     logging.getLogger(__name__).info(
-                        "Solve cache hit for %s — skipping extract + solve.",
+                        "Solve cache hit for %s - skipping extract + solve.",
                         self._prjpcb_path.name,
                     )
                     self.stage_changed.emit(
-                        "Solve cache hit — opening viewer…"
+                        "Solve cache hit - opening viewer…"
                     )
+                    # The hit was keyed on the design files as they are now.
+                    if isinstance(cached[1], dict):
+                        files_now = self._design_files_now()
+                        if files_now:
+                            cached[1]["design_files"] = files_now
                     # Solve-cache hit skips the extract entirely, so there's
-                    # no LoadedProject to hand on — a later resolve from this
+                    # no LoadedProject to hand on - a later resolve from this
                     # viewer falls back to the design-info cache.
                     self.finished_ok.emit(cached[0], cached[1], None)
                     return
 
-            # Whole-load stage timer — logs a breakdown just before the
+            # Whole-load stage timer - logs a breakdown just before the
             # viewer opens so a clean load self-reports where its time went.
             _timer = _StageTimer(logging.getLogger(__name__))
 
             # A resolve (editor directives present) always re-solves against
-            # the design info that's already loaded — it must never re-stat
+            # the design info that's already loaded - it must never re-stat
             # the Altium project files to revalidate it.
             _is_resolve = bool(self._editor_directives)
 
             loaded = None
             if self._loaded_project is not None:
-                # In-memory reuse — the editor 'Resolve' path hands us the
+                # In-memory reuse - the editor 'Solve' path hands us the
                 # LoadedProject the viewer already holds. No cache read, no
                 # project-file stat, no re-extract: take the object as-is.
                 self.stage_changed.emit("Reusing loaded design info…")
                 loaded = self._loaded_project
             elif self._use_design_cache and pcbdoc_resolved is not None:
-                # No in-memory LoadedProject — e.g. the load hit the solve
+                # No in-memory LoadedProject - e.g. the load hit the solve
                 # cache, so nothing was extracted. Fall back to the
                 # design-info cache. On a resolve, reuse it as-is:
                 # current_fp=None skips the fingerprint compare and the
@@ -610,7 +958,7 @@ class _SolveWorker(QThread):
                     )
                     # Unpickling the cached LoadedProject ("reusing the
                     # design extract") runs many seconds on a big board.
-                    # Time it so the load breakdown reports the cost — it
+                    # Time it so the load breakdown reports the cost - it
                     # parallels the "Save design-info cache" stage.
                     with _timer.stage("Load design-info cache"):
                         design_fp = (
@@ -623,6 +971,13 @@ class _SolveWorker(QThread):
                             self._prjpcb_path, design_fp,
                             pcbdoc_path=pcbdoc_resolved,
                         )
+                    # A hit checked against the files as they are now is a
+                    # design read from exactly these files. (A resolve skips
+                    # that check, and keeps the record the cached design
+                    # carries.)
+                    if (loaded is not None and design_fp is not None
+                            and self._watchable_design()):
+                        loaded.design_files = dict(design_fp["files"])
                 except Exception as e:
                     logging.getLogger(__name__).warning(
                         "Design-info cache check failed (%s); re-extracting.",
@@ -631,11 +986,11 @@ class _SolveWorker(QThread):
                     loaded = None
 
             # The auto-bridge opt-out takes effect while annotations are
-            # parsed — the merge it suppresses has already happened by the
-            # time anything here could veto it — so a LoadedProject built
+            # parsed - the merge it suppresses has already happened by the
+            # time anything here could veto it - so a LoadedProject built
             # with a different set cannot be patched up, only rebuilt. This
             # is what makes the Bridges tab's "Disable auto-bridge" button
-            # take effect on the very next Resolve, as its hint promises.
+            # take effect on the very next Solve, as its hint promises.
             if loaded is not None:
                 _want_open = frozenset(
                     d.strip().upper() for d in (self._no_auto_bridge or ()))
@@ -645,42 +1000,83 @@ class _SolveWorker(QThread):
                     self.stage_changed.emit(
                         "Auto-bridge opt-out changed; reloading design info…")
                     loaded = None
+            if loaded is not None:
+                from fypa.altium.variants import variant_reload_needed
+                if variant_reload_needed(loaded, self._variant):
+                    self.stage_changed.emit(
+                        "Assembly variant changed; reloading design info…")
+                    loaded = None
+            if loaded is not None:
+                _want_pdn = ((str(Path(self._pdn_json).resolve()), self._pdn_corner)
+                             if self._pdn_json else None)
+                if getattr(loaded, "pdn_json_applied", None) != _want_pdn:
+                    self.stage_changed.emit(
+                        "Tomachie pdn.json changed; reloading design info…")
+                    loaded = None
+            # Same for the low-value resistor auto-SERIES limit. ``None``
+            # means "not recorded" - a Gerber project (no Altium parameters to
+            # act on, and nothing load_project could reload it from) or a
+            # design-info cache written before the setting existed - and is
+            # left alone rather than forcing an Altium reload.
+            _have_limit = (getattr(loaded, "auto_series_max_ohm_applied", None)
+                           if loaded is not None else None)
+            if _have_limit is not None and _have_limit != self._auto_series_max_ohm:
+                self.stage_changed.emit(
+                    "Auto-SERIES limit changed; reloading design info…")
+                loaded = None
 
             if loaded is None:
                 self.stage_changed.emit("Loading project from disk…")
+                # Board- and schematic-side extract caches, each keyed on its
+                # own source files: a save that invalidated the design-info
+                # cache above re-extracts only the half that changed. A clean
+                # load re-extracts both but refreshes them.
+                _extract_cache_dir = None
+                from fypa.design_source import is_board_only_path
+                if (pcbdoc_resolved is not None
+                        and (self._prjpcb_path.suffix.lower() == ".prjpcb"
+                             or is_board_only_path(self._prjpcb_path))):
+                    from fypa.cli import _project_cache_dir
+                    _extract_cache_dir = _project_cache_dir(
+                        self._prjpcb_path, pcbdoc_resolved)
+                # Taken before the read, so a save in Altium while it runs
+                # still shows as a change afterwards (design_watch).
+                _files_before = self._design_files_now()
                 with _timer.stage("Extract + load project"):
                     loaded = load_project(
                         self._prjpcb_path,
                         pcbdoc_selector=self._pcbdoc_selector,
-                        no_auto_bridge=self._no_auto_bridge or None)
+                        no_auto_bridge=self._no_auto_bridge or None,
+                        pdn_json=self._pdn_json,
+                        pdn_corner=self._pdn_corner,
+                        auto_series_max_ohm=self._auto_series_max_ohm,
+                        cache_dir=_extract_cache_dir,
+                        read_cache=self._use_design_cache,
+                        variant=self._variant)
+                if _files_before:
+                    loaded.design_files = _files_before
                 # Persist the freshly-loaded design info so the next run
                 # (e.g. a Re-run that only changes physics) can skip the
                 # extract step. Failures are non-fatal.
                 #
                 # Skipped on a clean load (``use_design_cache`` False): a
                 # clean load won't read a design-info cache anyway, so
-                # writing one — ~5 s of pickling the ExtractedProject on a
-                # big board — is pure dead weight on the critical path. The
+                # writing one - ~5 s of pickling the ExtractedProject on a
+                # big board - is pure dead weight on the critical path. The
                 # first subsequent *non-clean* load repopulates it.
-                if self._use_design_cache and pcbdoc_resolved is not None:
+                if ((self._use_design_cache or self._refresh_design_cache)
+                        and pcbdoc_resolved is not None):
+                    # Pickling the whole LoadedProject runs 10+ s on a big
+                    # board and only speeds up the NEXT load, so it runs on
+                    # its own thread instead of holding the progress dialog.
                     try:
                         from fypa.cli import (
-                            _design_info_fingerprint,
-                            _save_cached_design_info,
+                            save_cached_design_info_in_background,
                         )
-                        # Pickling the whole LoadedProject runs several
-                        # seconds on a big board. Give it its own progress
-                        # label + timing-log stage so the wait isn't
-                        # mistaken for a hung "Loading project from disk".
-                        self.stage_changed.emit("Saving design-info cache…")
-                        with _timer.stage("Save design-info cache"):
-                            design_fp = _design_info_fingerprint(
-                                self._prjpcb_path, pcbdoc_resolved,
-                            )
-                            _save_cached_design_info(
-                                self._prjpcb_path, design_fp, loaded,
-                                pcbdoc_path=pcbdoc_resolved,
-                            )
+                        save_cached_design_info_in_background(
+                            self._prjpcb_path, loaded,
+                            pcbdoc_path=pcbdoc_resolved,
+                        )
                     except Exception as e:
                         logging.getLogger(__name__).warning(
                             "Couldn't write design-info cache (%s); ignoring.",
@@ -689,14 +1085,17 @@ class _SolveWorker(QThread):
             else:
                 self.stage_changed.emit(
                     "Reusing loaded design info…" if _is_resolve
-                    else "Design-info cache hit — reusing extract."
+                    else "Design-info cache hit - reusing extract."
                 )
 
-            # The design info exactly as loaded — before any stackup / sink
+            # The design info exactly as loaded - before any stackup / sink
             # override or editor directive is applied. Emitted to the new
             # viewer so it can hand this same object straight back as the
             # in-memory source for the next resolve (see _loaded_project).
             pristine_loaded = loaded
+
+            if self._saved_setup is not None:
+                self._restore_saved_setup(loaded)
 
             if self._stackup_overrides:
                 self.stage_changed.emit(
@@ -709,14 +1108,14 @@ class _SolveWorker(QThread):
             # place. Adaptive SMPS gain likewise rewrites regulator gains on
             # ``loaded.annotations`` during the solve. Clone first so the
             # pristine in-memory LoadedProject the viewer retains (reused by
-            # the next Resolve) is never touched.
+            # the next Solve) is never touched.
             #
-            # This clone must run WHENEVER a mutating step will — the previous
+            # This clone must run WHENEVER a mutating step will - the previous
             # ``loaded is pristine_loaded`` gate skipped it after a stackup
             # override, but ``_apply_stackup_overrides`` returns a fresh
             # LoadedProject that still SHARES ``annotations`` with the pristine
             # copy. Mutating that shared annotations in place appended a
-            # duplicate of every editor SOURCE/SINK on each Resolve (~2× sink
+            # duplicate of every editor SOURCE/SINK on each Solve (~2× sink
             # current, compounding). ``clone_loaded_for_edit`` copies only the
             # annotations (fresh directives list) and shares the override'd
             # extracted/geometry, so the override is preserved.
@@ -730,12 +1129,14 @@ class _SolveWorker(QThread):
                 if not has_adaptive_smps_regulators(loaded):
                     logging.getLogger(__name__).info(
                         "Adaptive SMPS gain requested but no regulator is "
-                        "eligible — treating as off (keeps the solve cache).",
+                        "eligible - treating as off (keeps the solve cache).",
                     )
                     self._adaptive_regulator_gain = False
 
+            from fypa.altium.diode_curve import is_diode
             if (self._sink_overrides or self._editor_directives
-                    or self._copper_names or self._adaptive_regulator_gain):
+                    or self._copper_names or self._adaptive_regulator_gain
+                    or any(is_diode(d) for d in loaded.annotations.directives)):
                 loaded = clone_loaded_for_edit(loaded)
 
             if self._sink_overrides:
@@ -750,14 +1151,33 @@ class _SolveWorker(QThread):
                     f"Naming {len(self._copper_names)} unnamed copper "
                     "piece(s)…"
                 )
-                from fypa.editor_directives import apply_copper_names
+                from fypa.editor_directives import (
+                    apply_copper_names,
+                    summarize_copper_name_warnings,
+                )
                 cn_warnings = apply_copper_names(
                     loaded, self._copper_names,
                 )
+                # One summary line, not one WARNING per name: auto-minted
+                # names on isolated no-net pads can't be applied and are
+                # harmless, but there can be hundreds of them per resolve.
+                _cn_log = logging.getLogger(__name__)
+                cn_summary = summarize_copper_name_warnings(cn_warnings)
+                if cn_summary:
+                    _cn_log.warning("%s", cn_summary)
                 for w in cn_warnings:
-                    logging.getLogger(__name__).warning(
-                        "Copper name not applied: %s", w,
-                    )
+                    _cn_log.debug("Copper name not applied: %s", w)
+
+            # After copper names, so a via on a newly named net resolves.
+            # Builds a new LoadedProject - the pristine one is untouched.
+            if self._added_vias:
+                self.stage_changed.emit(
+                    f"Adding {len(self._added_vias)} what-if via(s)…")
+                from fypa.whatif_vias import apply_added_vias
+                loaded, av_warnings, self._n_added_vias = apply_added_vias(
+                    loaded, self._added_vias, self._via_clearance_mm)
+                for w in av_warnings:
+                    logging.getLogger(__name__).warning("%s", w)
 
             if self._editor_directives:
                 self.stage_changed.emit(
@@ -773,7 +1193,7 @@ class _SolveWorker(QThread):
                         "Editor directive not applied: %s", w,
                     )
 
-            # is_solveable check runs HERE — after editor directives + copper
+            # is_solveable check runs HERE - after editor directives + copper
             # names + overrides have been applied. A Gerber-sourced project
             # starts with zero schematic directives; an Altium project may also
             # rely entirely on editor-mode directives. Checking earlier would
@@ -784,57 +1204,68 @@ class _SolveWorker(QThread):
                 try:
                     self.stage_changed.emit("Building diagnostic summary…")
                     with _timer.stage("Build diagnostic summary"):
-                        _summary = loaded.diagnostic_summary()
+                        # include_geometry=False: the per-layer all-net
+                        # union costs minutes on a big board and only feeds
+                        # polygon counts in this log line.
+                        _summary = loaded.diagnostic_summary(
+                            include_geometry=False)
                     _log.error("Project is not solveable:\n%s", _summary)
                 except Exception as _exc:
                     _log.error("Project is not solveable (diagnostic failed: %s)", _exc)
 
                 # Recoverable case: the project has copper and the annotation
-                # parse is clean — the *only* missing piece is a SOURCE /
+                # parse is clean - the *only* missing piece is a SOURCE /
                 # REGULATOR directive (see LoadedProject.is_solveable). Rather
                 # than refuse to load, open the viewer in editor mode with a
-                # stub solution — exactly how a Gerber import opens — so the
-                # user can place a SOURCE marker by hand and then Resolve.
+                # stub solution - exactly how a Gerber import opens - so the
+                # user can place a SOURCE marker by hand and then Solve.
                 # Restricted to a plain initial load: overrides / editor
                 # directives mean the user explicitly asked for a re-solve, so
-                # a missing source there is still a hard failure.
+                # a missing source there is still a hard failure. A load-only
+                # run never asked to solve (e.g. a Solve that only rebuilds
+                # the design after a Bridges-tab change), so it always opens.
+                # A restored setup is not an explicit request: if it still
+                # has no source, open for setup like an unconfigured design.
+                explicit_solve = (
+                    not self._load_only
+                    and bool((self._editor_directives
+                              and self._restore_report is None)
+                             or self._stackup_overrides
+                             or self._sink_overrides)
+                )
                 recoverable_no_source = (
                     bool(loaded.extracted.enabled_copper_layer_ids())
                     and not loaded.annotations.errors
-                    and not self._editor_directives
-                    and not self._stackup_overrides
-                    and not self._sink_overrides
+                    and not explicit_solve
                 )
                 if recoverable_no_source:
                     _log.info(
-                        "No SOURCE/REGULATOR directive — opening in editor "
+                        "No SOURCE/REGULATOR directive - opening in editor "
                         "mode (stub solution) for manual setup."
                     )
                     self._emit_stub_and_finish(
                         loaded, pristine_loaded, _timer,
                         needs_directives=True,
-                        stage_message="No PDN settings found — opening design…",
+                        stage_message="No PDN settings found - opening design…",
                     )
                     return
 
-                # Annotation errors but copper present — open stub viewer so
-                # the user can inspect Setup → Annotation log and fix Altium
+                # Annotation errors but copper present - open stub viewer so
+                # the user can inspect Properties → Annotation log and fix Altium
                 # parameters without hunting the log file.
                 recoverable_annotation_errors = (
                     bool(loaded.extracted.enabled_copper_layer_ids())
                     and loaded.annotations.errors
-                    and not self._editor_directives
-                    and not self._stackup_overrides
-                    and not self._sink_overrides
+                    and not explicit_solve
                 )
                 if recoverable_annotation_errors:
                     _log.info(
-                        "Annotation errors — opening design with stub "
+                        "Annotation errors - opening design with stub "
                         "solution for review."
                     )
                     self._emit_stub_and_finish(
                         loaded, pristine_loaded, _timer,
-                        stage_message="Annotation errors — opening design…",
+                        stage_message="Annotation errors - opening design…",
                     )
                     return
 
@@ -865,17 +1296,22 @@ class _SolveWorker(QThread):
             # subprocess path, a failure that already emitted ``failed``).
             if self._use_subprocess:
                 _packaged = self._solve_and_package_subprocess(
-                    loaded, mesher_config, _timer)
+                    loaded, mesher_config, _timer,
+                    pristine_loaded=pristine_loaded)
             else:
                 _packaged = self._solve_and_package_inprocess(
                     loaded, mesher_config, _timer)
             if _packaged is None:
                 return
             new_solution, metadata = _packaged
+            if self._n_added_vias and isinstance(metadata, dict):
+                from fypa.whatif_vias import METADATA_KEY, added_via_report
+                metadata[METADATA_KEY] = added_via_report(
+                    metadata, self._n_added_vias)
 
             # Persist the solve to the FYPA solve cache so the next
             # "Import Altium Design" can skip both extract and solve.
-            # Skip when stackup_overrides / sink_overrides are in play —
+            # Skip when stackup_overrides / sink_overrides are in play -
             # the resulting solve diverges from the on-disk project, so
             # caching it would poison the next plain load. Failures are
             # non-fatal: the viewer still opens.
@@ -890,8 +1326,16 @@ class _SolveWorker(QThread):
                     "Solve cache NOT written: meshing failed "
                     "(stub only).",
                 )
+            elif not self._write_solve_cache:
+                _cache_log.info(
+                    "Solve cache NOT written: What-If solve (the cache "
+                    "keeps the base design's result).",
+                )
             elif (self._stackup_overrides or self._sink_overrides
-                    or self._editor_directives
+                    # Editor directives from a restored setup are keyed by
+                    # its hash; any others make the solve unrepeatable.
+                    or (self._editor_directives
+                        and self._restore_report is None)
                     or self._adaptive_regulator_gain):
                 _cache_log.info(
                     "Solve cache NOT written: stackup/sink overrides, "
@@ -909,15 +1353,27 @@ class _SolveWorker(QThread):
                     # Key the cache on the settings THIS solve used, so a plain
                     # default import (which reads with default settings) can't
                     # reuse a solve run with non-default mesh/physics settings.
+                    from fypa.altium.variants import variant_choice_of
+                    _vc = (variant_choice_of(pristine_loaded)
+                           or variant_choice_of(loaded))
                     solve_fp = _project_fingerprint(
                         self._prjpcb_path, pcbdoc_resolved,
                         settings=self._settings,
+                        pdn_json=self._pdn_json,
+                        pdn_corner=self._pdn_corner,
+                        variant_name=_vc.name if _vc is not None else None,
+                        setup_hash=(self._setup_hash
+                                    if self._restore_report is not None
+                                    else None),
                     )
+                    # A cache hit must hand the viewer the same restore
+                    # outcome as this solve, so it travels with the result.
+                    self._attach_restore_report(metadata)
                     cache_path = _solve_cache_path(
                         self._prjpcb_path, pcbdoc_resolved,
                     )
                     # Pickling the solution + metadata is another GIL-holding
-                    # Python stage — guard it from terminate() the same way.
+                    # Python stage - guard it from terminate() the same way.
                     self._in_python_packaging = True
                     try:
                         with _timer.stage("Write solve cache"):
@@ -941,9 +1397,9 @@ class _SolveWorker(QThread):
                         type(e).__name__, e,
                     )
 
-            # Final stage before handing off — the new PdnViewer construction
+            # Final stage before handing off - the new PdnViewer construction
             # in the GUI thread's _on_solve_finished slot is heavy on big
-            # boards (tabs, GL widgets, setup HTML for thousands of
+            # boards (tabs, GL widgets, Properties HTML for thousands of
             # components) and blocks the dialog from repainting until it
             # finishes. Update the label so the user sees what's actually
             # happening instead of a stale "saving cache" message.
@@ -951,6 +1407,9 @@ class _SolveWorker(QThread):
                 return
             self.stage_changed.emit("Opening viewer…")
             _timer.log_breakdown()
+            record_stackup_overrides(metadata, pristine_loaded,
+                                     self._stackup_overrides)
+            self._attach_restore_report(metadata)
             self.finished_ok.emit(new_solution, metadata, pristine_loaded)
         except Exception as e:
             import traceback
@@ -968,7 +1427,7 @@ class _SolveWorker(QThread):
 
         Returns ``(new_solution, metadata)``, or ``None`` if a cancel was
         requested at a stage boundary. A meshing failure also returns a
-        ``(stub, metadata)`` pair — with ``metadata["mesh_failed"]`` set — so
+        ``(stub, metadata)`` pair - with ``metadata["mesh_failed"]`` set - so
         the caller's single emit path handles it, exactly as the subprocess
         path already did. This is the original in-process path, unchanged
         except that the cancel checks return ``None`` (so the caller returns)
@@ -1000,6 +1459,15 @@ class _SolveWorker(QThread):
         _mesh_log = logging.getLogger("pdnsolver.mesh")
         _solver_log.addHandler(_substage_handler)
         _mesh_log.addHandler(_substage_handler)
+        # The rails' copper, from the per-net geometry cache when the board
+        # is unchanged since it was written (None: union it as before).
+        from fypa.solve_subprocess import load_per_net_geometry
+        self.stage_changed.emit("Loading copper geometry…")
+        with _timer.stage("Load copper geometry"):
+            prebuilt_layers = load_per_net_geometry(
+                loaded, self._per_net_geometry_key(loaded),
+                read_cache=self._use_design_cache,
+                write_cache=self._write_solve_cache)
         with _timer.stage("Mesh + solve"):
             try:
                 (padne_solution, problem, via_segment_records,
@@ -1010,6 +1478,7 @@ class _SolveWorker(QThread):
                     adaptive_regulator_gain=self._adaptive_regulator_gain,
                     stage_callback=self.stage_changed.emit,
                     thermal_config=self._settings.thermal_config(),
+                    per_net_layers=prebuilt_layers,
                 )
             except _pdn_mesh.MeshingException as mesh_exc:
                 from fypa.altium.loader import package_mesh_failure
@@ -1023,9 +1492,9 @@ class _SolveWorker(QThread):
                     return None
                 # Emit first so the progress dialog updates before the
                 # (potentially slow) stub + metadata packaging.
-                self.stage_changed.emit("Meshing failed — opening design…")
+                self.stage_changed.emit("Meshing failed - opening design…")
                 # Packaging may re-run build_problem and triangulate every
-                # stub piece — a long pure-Python phase holding the GIL. Mark
+                # stub piece - a long pure-Python phase holding the GIL. Mark
                 # it so a Cancel here waits instead of calling
                 # QThread.terminate() and deadlocking the app.
                 self._in_python_packaging = True
@@ -1057,7 +1526,7 @@ class _SolveWorker(QThread):
         )
         if abs(si.ground_node_current) > 1e-3:
             _log_post.warning(
-                "Ground node current is %.4g A — far from zero. The FEM "
+                "Ground node current is %.4g A - far from zero. The FEM "
                 "is injecting this current at the reference vertex to "
                 "balance the system. Absolute voltages are unreliable.",
                 si.ground_node_current,
@@ -1065,7 +1534,7 @@ class _SolveWorker(QThread):
 
         if self._cancel_requested():
             return None
-        # Enter the pure-Python packaging phase — signal the GUI abort path not
+        # Enter the pure-Python packaging phase - signal the GUI abort path not
         # to terminate() us while these GIL-holding stages run (see
         # ``_in_python_packaging`` and ``_cancel_requested``).
         self._in_python_packaging = True
@@ -1091,7 +1560,8 @@ class _SolveWorker(QThread):
             self._in_python_packaging = False
         return new_solution, metadata
 
-    def _solve_and_package_subprocess(self, loaded, mesher_config, _timer):
+    def _solve_and_package_subprocess(self, loaded, mesher_config, _timer,
+                                      pristine_loaded=None):
         """Same as :meth:`_solve_and_package_inprocess`, but the mesh + solve +
         package runs in a child process (opt-in, ``FYPA_SOLVE_SUBPROCESS``).
 
@@ -1105,6 +1575,9 @@ class _SolveWorker(QThread):
             mesher_config=mesher_config,
             settings=self._settings,
             adaptive_regulator_gain=self._adaptive_regulator_gain,
+            per_net_geometry_key=self._per_net_geometry_key(loaded),
+            read_per_net_geometry_cache=self._use_design_cache,
+            write_per_net_geometry_cache=self._write_solve_cache,
         )
         try:
             with _timer.stage("Mesh + solve (subprocess)"):
@@ -1114,6 +1587,10 @@ class _SolveWorker(QThread):
                     on_substage=self.substage_changed.emit,
                     is_cancelled=self._cancel_requested,
                     register_process=self._register_solve_child,
+                    # The design as loaded: when it is the one in the
+                    # design-info cache the child reads that file instead of
+                    # having ``loaded`` pickled across.
+                    base_loaded=pristine_loaded,
                 )
         except SolveSubprocessError as e:
             self.failed.emit(f"Solve subprocess failed:\n\n{e}")
@@ -1130,7 +1607,7 @@ class _SolveWorker(QThread):
         ExtractedProject + RawStackupLayer are both frozen dataclasses,
         so we rebuild the stackup tuple via :func:`dataclasses.replace`.
         ``loaded.geometry`` is recomputed too so the displayed per-layer
-        conductance reflects the new thickness — the FEM itself reads
+        conductance reflects the new thickness - the FEM itself reads
         ``loaded.extracted.stackup`` directly via
         :func:`fypa.altium.loader.build_per_net_geometry_layers`, so the
         solve correctness only depends on the new ExtractedProject.
@@ -1138,7 +1615,7 @@ class _SolveWorker(QThread):
         """
         from dataclasses import replace as _dc_replace
         from fypa.altium_geometry import build_layer_geometries
-        from fypa.altium.loader import LoadedProject
+        from fypa.altium.loader import replace_loaded
 
         new_stackup = []
         for s in loaded.extracted.stackup:
@@ -1150,24 +1627,21 @@ class _SolveWorker(QThread):
         new_extracted = _dc_replace(
             loaded.extracted, stackup=tuple(new_stackup),
         )
-        # Rebuild the legacy single-union geometry — cheap relative to
+        # Rebuild the legacy single-union geometry - cheap relative to
         # the solve, and keeps the diagnostic_summary honest about the
-        # new sheet conductance. LoadedProject is no longer a frozen
-        # dataclass (geometry was made lazy to skip ~0.8 s on every
-        # solve), so we construct a fresh one explicitly instead of
-        # going through dataclasses.replace.
+        # new sheet conductance. ``replace_loaded`` carries every other
+        # field across - absorbed low-Ω bridges above all: without them
+        # the merged copper they join floats and the solve goes singular.
         new_geometry = build_layer_geometries(new_extracted)
-        return LoadedProject(
-            extracted=new_extracted,
-            annotations=loaded.annotations,
-            geometry=new_geometry,
+        return replace_loaded(
+            loaded, extracted=new_extracted, geometry=new_geometry,
         )
 
     def _apply_sink_overrides(self, loaded) -> None:
         """Mutate ``loaded.annotations.directives`` in-place so every
         SinkSpec whose ``(designator, schdoc, channel_index)`` matches an
         override gets replaced with a copy carrying the new ``current``.
-        Unmatched overrides are silently ignored — typically because the
+        Unmatched overrides are silently ignored - typically because the
         user deleted a SINK directive (or removed an indexed channel) in
         Altium between solves."""
         from dataclasses import replace as _dc_replace
@@ -1183,11 +1657,65 @@ class _SolveWorker(QThread):
                 )
 
     def _clone_loaded_for_edit(self, loaded):
-        """Backward-compatible alias — see :func:`clone_loaded_for_edit`."""
+        """Backward-compatible alias - see :func:`clone_loaded_for_edit`."""
         from fypa.altium.loader import clone_loaded_for_edit
         return clone_loaded_for_edit(loaded)
 
 
+
+
+def _save_in_background(fn, *args) -> threading.Thread:
+    """Run a cache save off the worker so the result reaches the viewer
+    first. Cache files only speed up the NEXT load, and every save goes
+    through a temp file + atomic replace (serialised in fypa.cli), so a
+    reader meanwhile sees the previous complete file. Daemon: quitting
+    mid-write leaves only the temp file behind."""
+    def _run() -> None:
+        try:
+            fn(*args)
+        except Exception:  # noqa: BLE001 - a missed cache only costs time
+            logging.getLogger(__name__).warning(
+                "Background cache save failed.", exc_info=True)
+    th = threading.Thread(target=_run, name="fypa-cache-save", daemon=True)
+    th.start()
+    return th
+
+
+def record_stackup_overrides(metadata, pristine_loaded, overrides) -> None:
+    """Record on ``metadata`` which copper-thickness overrides this solve
+    applied, and what the design itself says each layer's thickness is.
+
+    ``metadata["stackup"]`` rows carry the thickness the solve USED - the
+    override when there is one - so on their own they cannot tell an
+    override from the design value. The Settings tab needs both: the solved
+    value to show and to mark a field dirty against, the extracted one to
+    decide whether the field is an override at all. Without it a reopened
+    project showed the override as the design value and the next Solve
+    silently solved with the design thickness.
+
+    Writes ``extracted_copper_thickness_mm`` on each stackup row and
+    ``metadata["stackup_overrides"]`` = ``{layer_id: thickness_mm}``.
+    """
+    if not isinstance(metadata, dict):
+        return
+    extracted = {}
+    stackup = getattr(getattr(pristine_loaded, "extracted", None),
+                      "stackup", None) or ()
+    for s in stackup:
+        try:
+            extracted[int(s.layer_id)] = float(s.copper_thickness_mm)
+        except (AttributeError, TypeError, ValueError):
+            continue
+    for row in metadata.get("stackup") or []:
+        try:
+            lid = int(row.get("layer_id"))
+        except (TypeError, ValueError):
+            continue
+        if lid in extracted:
+            row["extracted_copper_thickness_mm"] = extracted[lid]
+    metadata["stackup_overrides"] = {
+        int(lid): float(mm) for lid, mm in (overrides or {}).items()
+    }
 
 
 def _cache_serves_adaptive_request(metadata, adaptive_requested: bool) -> bool:
@@ -1195,8 +1723,8 @@ def _cache_serves_adaptive_request(metadata, adaptive_requested: bool) -> bool:
 
     "Adaptive SMPS gain" is persisted *globally*, so a user who ticks it once
     for one board carries it into every later import. On a design with no
-    eligible regulator the flag is a no-op — ``solve_problem_adaptive``
-    short-circuits on :func:`has_adaptive_smps_regulators` — so refusing the
+    eligible regulator the flag is a no-op - ``solve_problem_adaptive``
+    short-circuits on :func:`has_adaptive_smps_regulators` - so refusing the
     cache there costs a full 10-60 s re-solve on every import for a result
     that would be bit-identical.
 
@@ -1218,7 +1746,12 @@ def _cache_serves_adaptive_request(metadata, adaptive_requested: bool) -> bool:
 
 
 def _try_solve_cache(prjpcb_path: Path,
-                     pcbdoc_path: Path | None) -> tuple[object, dict] | None:
+                     pcbdoc_path: Path | None,
+                     pdn_json=None,
+                     pdn_corner: str | None = None,
+                     variant: str | None = None,
+                     setup_hash: str | None = None
+                     ) -> tuple[object, dict] | None:
     """Return ``(solution, metadata)`` from the FYPA solve cache if the
     fingerprint matches, else ``None``. Wraps the FYPA helpers so menu
     handlers don't have to know about fingerprints; cache misses + import
@@ -1228,7 +1761,12 @@ def _try_solve_cache(prjpcb_path: Path,
             _project_fingerprint,
             _try_load_cached_solution,
         )
-        fp = _project_fingerprint(prjpcb_path, pcbdoc_path)
+        from fypa.altium.variants import read_variants, resolve_variant
+        variant_name = resolve_variant(read_variants(prjpcb_path), variant).name
+        fp = _project_fingerprint(prjpcb_path, pcbdoc_path,
+                                  pdn_json=pdn_json, pdn_corner=pdn_corner,
+                                  variant_name=variant_name,
+                                  setup_hash=setup_hash)
         cached = _try_load_cached_solution(prjpcb_path, fp,
                                             pcbdoc_path=pcbdoc_path)
     except Exception as e:
@@ -1249,17 +1787,31 @@ def _choose_pcbdoc(parent: QWidget | None, prjpcb_path: Path,
 
     Returns ``(proceed, selected_path)``:
 
-    * ``(True, path)``  — caller should solve against ``path``.
-    * ``(True, None)``  — failed to enumerate, but caller may still
+    * ``(True, path)``  - caller should solve against ``path``.
+    * ``(True, None)``  - failed to enumerate, but caller may still
       attempt with altium_monkey's default. Used as a soft fallback.
-    * ``(False, None)`` — user cancelled the chooser; caller should
+    * ``(False, None)`` - user cancelled the chooser; caller should
       abort silently.
 
     A single-PCB project returns the only path without prompting.
     Multi-PCB projects open a modal :class:`QInputDialog.getItem` so the
     user can pick. ``default``, when supplied and present in the list, is
     pre-selected (handy for re-runs of a previously-chosen board).
+
+    A KiCad project has exactly one board, the ``.kicad_pcb`` itself, and so
+    does an Altium ``.PcbDoc`` imported without its project.
     """
+    from fypa.design_source import is_board_only_path
+    if is_board_only_path(prjpcb_path):
+        return True, prjpcb_path
+    from fypa.kicad import is_kicad_path
+    if is_kicad_path(prjpcb_path):
+        try:
+            from fypa.kicad.extract import resolve_kicad_board
+            return True, resolve_kicad_board(prjpcb_path)
+        except FileNotFoundError as e:
+            QMessageBox.critical(parent, "KiCad board not found", str(e))
+            return False, None
     try:
         from fypa.altium.extract import list_pcbdoc_paths
         paths = list_pcbdoc_paths(prjpcb_path)
@@ -1272,7 +1824,7 @@ def _choose_pcbdoc(parent: QWidget | None, prjpcb_path: Path,
     if not paths:
         QMessageBox.critical(
             parent, "No PcbDoc in project",
-            f"{prjpcb_path.name} does not reference any .PcbDoc — FYPA "
+            f"{prjpcb_path.name} does not reference any .PcbDoc - FYPA "
             "needs a PCB document for power analysis.",
         )
         return False, None
@@ -1307,7 +1859,7 @@ def _abort_solve_worker(owner) -> None:
     falls back to ``QThread.terminate()`` for when the worker is mid-solve
     in a long-running scipy/Triangle C call we can't interrupt politely.
     Forcible termination may leak some Triangle / scipy arena memory until
-    process exit, but the interpreter itself stays usable — the user can
+    process exit, but the interpreter itself stays usable - the user can
     open another project without restarting.
 
     Also closes the progress dialog and clears ``owner``'s solve refs so
@@ -1317,7 +1869,7 @@ def _abort_solve_worker(owner) -> None:
     if worker is not None:
         # Detach BOTH the result signals (finished_ok/failed/stage_changed)
         # and QThread.finished. The latter normally fires
-        # ``_cleanup_solve_worker``, but we do its work inline below — and
+        # ``_cleanup_solve_worker``, but we do its work inline below - and
         # leaving it connected would race with a fresh solve started right
         # after cancel: the OLD worker's late ``finished`` would wipe
         # ``owner._solve_worker``, which by then points at the NEW worker.
@@ -1345,7 +1897,7 @@ def _abort_solve_worker(owner) -> None:
         # Subprocess solve path: the heavy work runs in a child process holding
         # the solver's caches/locks in ITS own address space. Kill it directly
         # so the cancel is prompt and nothing in this (parent) process can be
-        # left locked — the whole reason the subprocess path exists. The worker
+        # left locked - the whole reason the subprocess path exists. The worker
         # thread's polling loop also notices requestInterruption() below and
         # tears the child down cooperatively; this is belt-and-braces.
         _child = getattr(worker, "_solve_child", None)
@@ -1357,18 +1909,18 @@ def _abort_solve_worker(owner) -> None:
                 logging.getLogger(__name__).warning(
                     "solve child terminate raised %s; carrying on.", _exc,
                 )
-        # Ask the worker to stop, THEN free the solver caches — never before.
+        # Ask the worker to stop, THEN free the solver caches - never before.
         # free_pardiso_cache/free_mesh_assembly_cache acquire module locks that
         # the worker holds for the whole factorisation ("seconds to minutes");
         # calling them here on the GUI thread while the worker is mid-solve
-        # would block the event loop and show "Not Responding" — the exact hang
+        # would block the event loop and show "Not Responding" - the exact hang
         # cancel exists to avoid.
         worker.requestInterruption()
         # Give the worker a chance to stop cooperatively at its next stage
         # boundary first (see _SolveWorker._cancel_requested). This matters for
         # the pure-Python packaging phase: terminate() fired while the worker
         # holds the GIL would deadlock the GUI. Only force-kill if it doesn't
-        # unwind on its own — that's the native mesh/solve section, where
+        # unwind on its own - that's the native mesh/solve section, where
         # terminate() is safe because the GIL is released.
         reaped = worker.wait(1500)
         if not reaped:
@@ -1376,7 +1928,7 @@ def _abort_solve_worker(owner) -> None:
             # packaging stage (build_solve_metadata / to_lean_solution / cache
             # pickle) it holds the GIL continuously for 10+ s and only observes
             # the cancel at the NEXT stage boundary. terminate() here would kill
-            # the thread while it owns the GIL — it never gets released and the
+            # the thread while it owns the GIL - it never gets released and the
             # whole app hangs (the exact failure cancel exists to avoid). So
             # while the packaging flag is set, keep waiting for it to reach that
             # boundary and unwind cooperatively instead of force-killing.
@@ -1399,9 +1951,9 @@ def _abort_solve_worker(owner) -> None:
                     )
         else:
             # Stuck in a native scipy/Triangle call we can't interrupt (not in a
-            # Python packaging stage — that case kept waiting above). Force it
+            # Python packaging stage - that case kept waiting above). Force it
             # down. terminate() may kill the worker WHILE it holds
-            # _sym_solver_lock / _mesh_assembly_lock — a threading.Lock held by
+            # _sym_solver_lock / _mesh_assembly_lock - a threading.Lock held by
             # a dead thread is never released, so the ordinary frees (and every
             # future solve) would deadlock on it. force_reset rebinds those
             # locks to fresh objects and drops the caches WITHOUT acquiring the
@@ -1427,7 +1979,7 @@ def _abort_solve_worker(owner) -> None:
     if dlg is not None:
         # QProgressDialog.closeEvent re-emits ``canceled``, so closing a dialog
         # whose ``canceled`` is still wired to the cancel handler re-enters it
-        # synchronously — terminating/​waiting the worker a second time and
+        # synchronously - terminating/​waiting the worker a second time and
         # opening a duplicate launcher window. Disconnect first (guarded, same
         # as the worker signals above).
         try:
@@ -1452,7 +2004,7 @@ def _abort_solve_worker(owner) -> None:
 
 
 
-def _build_stub_lean_solution_from_loaded(loaded):
+def _build_stub_lean_solution_from_loaded(loaded, layer_geometry=None):
     """Create a minimal :class:`LeanSolution` from a LoadedProject.
 
     Thin wrapper around
@@ -1462,10 +2014,10 @@ def _build_stub_lean_solution_from_loaded(loaded):
     from fypa.altium.loader import build_stub_lean_solution_from_loaded
     log = logging.getLogger(__name__)
     t_geom0 = time.monotonic()
-    stub = build_stub_lean_solution_from_loaded(loaded)
+    stub = build_stub_lean_solution_from_loaded(loaded, layer_geometry)
     log.info(
         # Spans the lazy loaded.geometry access AND the per-layer LeanLayer
-        # construction — naming only the former made this read as a pure
+        # construction - naming only the former made this read as a pure
         # geometry-access cost when deciding whether that property is the
         # bottleneck.
         "Stub solution: geometry access + build took %.2fs (%d layer(s))",

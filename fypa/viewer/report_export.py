@@ -1,4 +1,4 @@
-"""File > Export > Report… — the design report dialog and its export flow.
+"""Reports > Generate Report… - the design report dialog and its export flow.
 
 The report itself is built headless by :mod:`fypa.report`; this mixin adds
 what only the viewer holds: the capacitor / impedance results, the Messages
@@ -121,12 +121,13 @@ class ReportDialog(QDialog):
             "Optional. Any load whose drop from the setpoint exceeds this "
             "share of nominal fails. Leave blank to check only PDN_MIN_V.")
         form.addRow("Drop budget (% of nominal)", self.drop_edit)
-        self.j_edit = QLineEdit(_opt(settings.j_limit_a_per_mm))
+        self.j_edit = QLineEdit(_opt(settings.j_limit_a_per_mm2))
         self.j_edit.setPlaceholderText("none")
         self.j_edit.setToolTip(
-            "Optional. Copper whose peak current density exceeds this is a "
-            "warning. Leave blank to report the peak without checking it.")
-        form.addRow("Current density limit (A/mm)", self.j_edit)
+            "Optional. Copper whose peak current density (per mm² of copper "
+            "cross-section) exceeds this is a warning. Leave blank to report "
+            "the peak without checking it.")
+        form.addRow("Current density limit (A/mm²)", self.j_edit)
         root.addWidget(limits)
 
         who = QGroupBox("Document")
@@ -165,7 +166,7 @@ class ReportDialog(QDialog):
             return
         self.result_settings = ReportSettings(
             via_limit_a=via, margin_warn_pct=margin or 0.0,
-            drop_budget_pct=drop, j_limit_a_per_mm=j,
+            drop_budget_pct=drop, j_limit_a_per_mm2=j,
             detail=self.detail_combo.currentData(),
             sections=[k for k, cb in self.section_checks.items()
                       if cb.isChecked()],
@@ -201,13 +202,15 @@ def _parse(text: str, name: str, optional: bool = False) -> float | None:
 
 
 class _ReportExportMixin:
-    """File > Export > Report… on :class:`PdnViewer`."""
+    """Reports > Generate Report… on :class:`PdnViewer`."""
 
     def _on_menu_export_report(self) -> None:
+        # The report documents the base design, not a what-if on screen.
+        self._whatif_ensure_base()
         if self.solution is None or not self._has_solve_results():
             QMessageBox.information(
                 self, "Nothing to report",
-                "Solve the design first — the report documents the solved "
+                "Solve the design first - the report documents the solved "
                 "results.")
             return
         stored = {}
@@ -250,13 +253,16 @@ class _ReportExportMixin:
             self._write_report(path, fmt, settings, decoupling, note,
                                json_sidecar, open_after)
 
-        if "decoupling" in settings.sections \
-                and getattr(self, "_loaded_project", None) is not None:
+        product_mode = getattr(self, "_product_mode", None)
+        ac_mode = product_mode is None or product_mode() == "ac"
+        if "decoupling" in settings.sections and ac_mode:
+            # Loads the design first when this viewer came from the solve
+            # cache and holds none; if that fails the rows come back empty
+            # and _report_decoupling carries the reason into the report.
             self._ensure_cap_rows_async(
                 lambda: _with_decoupling(*self._report_decoupling()))
         else:
-            _with_decoupling(None, "Capacitor analysis needs the design info "
-                             "(Reload Design Info) and was not run.")
+            _with_decoupling(None, "")
 
     def _report_decoupling(self):
         """``(results by rail, note)`` from the Capacitors / Impedance tabs'
@@ -319,6 +325,13 @@ class _ReportExportMixin:
                         f"loop L {l_best:.2g} nH")
                     flagged.append((r["designator"], why, l_best))
             summary = rollup.get(rail)
+            z_png = impedance_png(f, z, target if math.isfinite(target)
+                                  else None, f_max, shown)
+            probe_png = getattr(self, "_report_probe_png", None)
+            if probe_png is not None:
+                z_png = probe_png(rail) or z_png
+            probe_note = getattr(self, "_report_probe_note", None)
+            rail_note = tier_note + (probe_note(rail) if probe_note else "")
             out[rail] = DecouplingResult(
                 analysed=True,
                 target_ohm=target if math.isfinite(target) else None,
@@ -332,12 +345,55 @@ class _ReportExportMixin:
                                if summary is not None
                                and getattr(summary, "parallel_h", None)
                                else None),
-                tier_note=tier_note, flagged=flagged,
+                tier_note=rail_note, flagged=flagged,
                 skipped=list(res.skipped), cap_rows=cap_rows,
-                z_png=impedance_png(f, z, target if math.isfinite(target)
-                                    else None, f_max, shown),
+                z_png=z_png,
             )
         return out, ""
+
+    def _report_probe_png(self, rail: str) -> bytes | None:
+        """The per-probe figure of the last quasi-static or plane run on
+        this rail (each probe with its own target), else None."""
+        res = getattr(self, "_imp_result", None)
+        if res is None or res.rail != rail or res.level == "lumped" \
+                or not res.curves:
+            return None
+        from fypa.report.figures import impedance_probes_png
+        lvl = "plane solve" if res.level == "plane" else "quasi-static"
+        try:
+            return impedance_probes_png(
+                res.freqs_hz,
+                [(cv.probe.name, np.abs(cv.z), cv.mask) for cv in res.curves],
+                title=f"{rail} - {lvl}, case {res.case_name}")
+        except Exception:  # noqa: BLE001 - the lumped figure stands in
+            log.warning("Per-probe report figure failed", exc_info=True)
+            return None
+
+    def _report_probe_note(self, rail: str) -> str:
+        """The per-probe verdicts of the last quasi-static or plane run on
+        this rail, for the report (the plot above is the lumped model)."""
+        res = getattr(self, "_imp_result", None)
+        if res is None or res.rail != rail or res.level == "lumped":
+            return ""
+        lvl = "plane solve" if res.level == "plane" else "quasi-static"
+        parts = []
+        for cv in res.curves:
+            v = cv.verdict
+            if not v.has_target:
+                parts.append(f"{cv.probe.name}: no target")
+            elif v.passes:
+                parts.append(f"{cv.probe.name}: meets target to "
+                             f"{cv.probe.target.f_cutoff_hz / 1e6:.3g} MHz")
+            else:
+                parts.append(f"{cv.probe.name}: misses target from "
+                             f"{(v.first_breach_hz or 0) / 1e6:.3g} MHz "
+                             f"({v.worst_ratio:.2f}x at worst)")
+        extra = ""
+        if res.level == "plane" and res.modes:
+            extra = (f" First plane resonance "
+                     f"{res.modes[0][0] / 1e6:.3g} MHz.")
+        return (f" Per-probe impedance ({lvl}, case {res.case_name}): "
+                + "; ".join(parts) + "." + extra)
 
     def _write_report(self, path: Path, fmt: str, settings: ReportSettings,
                       decoupling, decoupling_note: str, json_sidecar: bool,
@@ -347,10 +403,20 @@ class _ReportExportMixin:
 
         messages = [(m.level_name, m.message) for m in log_buffer.records()
                     if m.level >= _MESSAGE_LEVEL][-_MAX_MESSAGES:]
-        solution, metadata = self.solution, self.metadata
+        from fypa.project_file import with_marker_names
+
+        project = getattr(self, "_project", None)
+        solution = self.solution
+        # Free markers appear under their names, not their EDIT_<id> keys.
+        metadata = with_marker_names(
+            self.metadata, project.editor_directives if project else None)
         stale = bool(getattr(self, "_solve_stale", False))
-        source_kind = getattr(getattr(self, "_project", None), "source_kind",
-                              None) or "altium"
+        # The .fypa says "gerber" for a Gerber import; Altium and KiCad
+        # designs are told apart by the solve's metadata / design path.
+        from fypa.design_source import GERBER
+        from fypa.design_source import source_kind as _design_kind
+        source_kind = (GERBER if getattr(project, "source_kind", None) == GERBER
+                       else _design_kind(self.metadata))
 
         def _work():
             # Worker thread: build_report and the renderers touch no widgets.

@@ -18,6 +18,18 @@ from collections.abc import Callable
 
 import numpy as np
 
+from fypa.altium_geometry import (
+    solve_copper_conductivity,
+    volume_current_density,
+)
+from fypa.via_kinds import via_record_kind
+from fypa.worst_case import (
+    highest_voltage,
+    lowest_voltage,
+    rail_ranges,
+    regulator_input_minimum,
+)
+
 # Tolerance for "this xy matches a mesh vertex". 0.01 mm is well below any
 # Altium grid and comfortably above float noise. Anything farther is treated
 # as off-mesh (the sample comes back ``None``).
@@ -49,7 +61,7 @@ def face_to_vertex_average(tris: np.ndarray, face_values: np.ndarray,
 
 
 def pin_display_pad(pin: dict | None) -> str:
-    """Display label for a metadata pin — prefer compound ``pad_label``."""
+    """Display label for a metadata pin - prefer compound ``pad_label``."""
     if not pin:
         return ""
     label = pin.get("pad_label")
@@ -65,13 +77,13 @@ def pin_display_pad(pin: dict | None) -> str:
 class SolutionSampler:
     """Nearest-vertex sampler over a solved :class:`LeanSolution`.
 
-    Trees are built lazily per (physical layer, net) — only for pairs that
-    are actually sampled — and cached for the sampler's lifetime.
+    Trees are built lazily per (physical layer, net) - only for pairs that
+    are actually sampled - and cached for the sampler's lifetime.
 
     Orphan vertices (not referenced by any triangle) are left out of every
     tree. Padne pins those to V=0 to keep the linear system non-singular;
     including them would let a pin or via sample V=0 instead of the real
-    voltage when its (x, y) sits within the match tolerance of an orphan —
+    voltage when its (x, y) sits within the match tolerance of an orphan -
     which, combined with a ~1 mΩ via hop, reads as a multi-thousand-amp
     ghost current.
     """
@@ -194,10 +206,14 @@ def compute_node_rows(sampler: SolutionSampler,
     """One row per directive-terminal pin with V / drop / |J| / P.
 
     ``drop`` is voltage minus the rail group's highest directive-pin voltage.
-    Current density |J| = sqrt(power_density × sheet conductance), in A/mm.
-    ``min_voltage`` / ``margin`` / ``status`` come from ``PDN_MIN_V`` and are
-    carried on SINK P-terminal pins only, so the margin check never fires on
-    a return (N) terminal or on a non-sink.
+    Current density |J| = sqrt(power_density × sheet conductance) / copper
+    thickness, in A/mm² of copper cross-section.
+    ``min_voltage`` / ``max_voltage`` / ``margin`` / ``status`` come from a
+    SINK's ``PDN_MIN_V`` / ``PDN_MAX_V`` (on its P pins) and a REGULATOR's
+    input limits (on its IN_P pins), so the check never fires on a return
+    terminal or on an output. ``voltage_low`` / ``voltage_high`` are the
+    pin's worst case over its supply's range (:mod:`fypa.worst_case`) and
+    ``margin`` already includes them.
     """
     metadata = sampler.metadata
     preps: list[dict] = []
@@ -213,9 +229,25 @@ def compute_node_rows(sampler: SolutionSampler,
         # ``label`` disambiguates multi-channel SOURCE/SINK pins ("U5" vs
         # "U5#1").
         display_desig = str(d.get("label") or desig)
-        directive_min_v = d.get("min_voltage") if role == "SINK" else None
+        # Limits live on the supply-side terminal only: a SINK's P pins
+        # (PDN_MIN_V / PDN_MAX_V) and a REGULATOR's IN_P pins (the input it
+        # needs: dropout / PDN_VIN_MIN, and PDN_VIN_MAX).
+        if role == "SINK":
+            limit_term = "P"
+            directive_min_v = d.get("min_voltage")
+            directive_max_v = d.get("max_voltage")
+        elif role == "REGULATOR":
+            limit_term = "IN_P"
+            need = regulator_input_minimum(d)
+            directive_min_v = need[0] if need else None
+            directive_max_v = d.get("vin_max")
+        else:
+            limit_term = None
+            directive_min_v = directive_max_v = None
         for term_name, term in (d.get("terminals") or {}).items():
-            pin_min_v = directive_min_v if term_name == "P" else None
+            limited = term_name == limit_term
+            pin_min_v = directive_min_v if limited else None
+            pin_max_v = directive_max_v if limited else None
             for pin in term.get("pins", []):
                 layer_id = pin.get("layer_id")
                 net = pin.get("net", "")
@@ -234,6 +266,8 @@ def compute_node_rows(sampler: SolutionSampler,
                     "x_mm": x,
                     "y_mm": y,
                     "min_voltage": pin_min_v,
+                    "max_voltage": pin_max_v,
+                    "limited": limited,
                 })
                 if phys is not None and x is not None and y is not None:
                     requests.setdefault((phys, net), []).append(
@@ -241,33 +275,66 @@ def compute_node_rows(sampler: SolutionSampler,
 
     samples = sampler.sample_batch(requests)
 
+    net_to_rail = {n: rail for rail, members in rail_to_members.items()
+                   for n in members}
+    ranges = rail_ranges(
+        [d for d in metadata.get("directives", [])
+         if d.get("role") != "AUTO_BRIDGE"], rail_to_members)
+
     rows: list[dict] = []
     for prep_idx, prep in enumerate(preps):
         voltage, pd_val, conductance = samples.get(prep_idx, (None, None, 0.0))
-        cd_val = (math.sqrt(max(pd_val * conductance, 0.0))
+        # Per layer: a resistivity override changes the conductivity, so the
+        # thickness behind ``conductance`` has to be backed out with it.
+        sigma = solve_copper_conductivity(
+            metadata, sampler.id_to_phys.get(prep["layer_id"]))
+        cd_val = (volume_current_density(
+                      math.sqrt(max(pd_val * conductance, 0.0)),
+                      conductance, sigma)
                   if pd_val is not None else None)
         min_v = prep["min_voltage"]
-        # Margin = actual sample - declared minimum; ``None`` whenever either
-        # side is missing (no PDN_MIN_V, or the mesh sample failed).
-        if min_v is None or voltage is None:
-            margin = None
-            status = None
-        else:
-            margin = voltage - min_v
-            status = "PASS" if margin >= 0 else "FAIL"
+        max_v = prep["max_voltage"]
+        limited = prep.pop("limited")
+        # Worst case: the pin with its rail's supply at the ends of its
+        # range (fypa.worst_case). Shown on the limited pins of a rail whose
+        # supply gave a range, and wherever there is a maximum to check.
+        rng = ranges.get(net_to_rail.get(prep["net"]))
+        v_low = v_high = None
+        if voltage is not None and limited:
+            if rng is not None and rng.low > 0:
+                v_low = lowest_voltage(voltage, rng)
+            if rng is not None and (max_v is not None or rng.high > 0):
+                v_high = highest_voltage(voltage, rng)
+            elif max_v is not None:
+                v_high = voltage
+        # Margin = the smallest margin to a declared limit, at nominal and
+        # in the worst case; ``None`` when no limit applies or the mesh
+        # sample failed. ``margin_typical`` is the solved voltage alone
+        # against the minimum.
+        margins = []
+        margin_typical = None
+        if voltage is not None and min_v is not None:
+            margin_typical = voltage - min_v
+            margins.append((v_low if v_low is not None else voltage) - min_v)
+        if v_high is not None and max_v is not None:
+            margins.append(max_v - v_high)
+        margin = min(margins) if margins else None
+        status = (None if margin is None
+                  else "PASS" if margin >= 0 else "FAIL")
         row = dict(prep)
         row.update({
             "voltage": voltage,
+            "voltage_low": v_low,
+            "voltage_high": v_high,
             "power_density": pd_val,
             "current_density": cd_val,
             "margin": margin,
+            "margin_typical": margin_typical,
             "status": status,
         })
         rows.append(row)
 
     # Drop per row: V - max(V on the same rail group).
-    net_to_rail = {n: rail for rail, members in rail_to_members.items()
-                   for n in members}
     rail_max_v: dict[str, float] = {}
     for r in rows:
         rail = net_to_rail.get(r["net"])
@@ -290,7 +357,7 @@ def compute_via_rows(sampler: SolutionSampler,
     """One row per via with its worst per-hop current and total power.
 
     The voltage at the via's (x, y) is sampled on every layer that is an
-    endpoint of one of the via's FEM segments — the same Layer instances
+    endpoint of one of the via's FEM segments - the same Layer instances
     :func:`fypa.altium.loader._coupling_networks` built the via resistors
     between. Per-hop resistance comes from the via's own ``segments`` list,
     so a hop across a thicker dielectric uses the R the FEM solved with.
@@ -300,6 +367,9 @@ def compute_via_rows(sampler: SolutionSampler,
     # Stackup layer ids in physical order (top → bottom).
     stackup_ids = [row["layer_id"] for row in metadata.get("stackup", [])]
     stackup_idx: dict[int, int] = {lid: i for i, lid in enumerate(stackup_ids)}
+    # Copper layers the via kind (through / blind / buried / micro) is
+    # judged against, for records that carry no ``via_kind`` of their own.
+    kind_layers = list(metadata.get("enabled_copper_layer_ids") or stackup_ids)
 
     preps: list[dict] = []
     requests: dict[tuple[str, str], list[tuple[object, float, float]]] = {}
@@ -322,7 +392,7 @@ def compute_via_rows(sampler: SolutionSampler,
             continue
         # An EMPTY segments list means _coupling_networks skipped this via
         # (no copper on >=2 layers in its span, so no resistor was inserted
-        # in the FEM). A "current" for it would be meaningless — every hop R
+        # in the FEM). A "current" for it would be meaningless - every hop R
         # would be the fallback constant while the voltages came from
         # neighbouring sites, giving ghost currents of thousands of amps.
         site_segments = via.get("segments") or []
@@ -381,7 +451,7 @@ def compute_via_rows(sampler: SolutionSampler,
         top_lid, v_top = sampled_sorted[0]
         bot_lid, v_bottom = sampled_sorted[-1]
         via_dict = prep["via"]
-        ipc_label = via_dict.get("ipc4761_label", "—") or "—"
+        ipc_label = via_dict.get("ipc4761_label", "-") or "-"
         # A · marker on conductively-filled rows flags the parallel-shunt
         # resistance model.
         if via_dict.get("is_conductive_fill"):
@@ -391,6 +461,7 @@ def compute_via_rows(sampler: SolutionSampler,
             "layer_span": f"{layer_name(top_lid)} → {layer_name(bot_lid)}",
             # Sampled-and-coupled layer ids in stackup order (top first).
             "layer_ids": [lid for lid, _v in sampled_sorted],
+            "via_kind": via_record_kind(via_dict, kind_layers),
             "x_mm": prep["x"],
             "y_mm": prep["y"],
             "diameter_mm": via_dict.get("diameter_mm"),

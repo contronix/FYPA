@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -13,7 +13,9 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QPushButton,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -30,7 +32,7 @@ log = logging.getLogger(__name__)
 # Fix kind -> the word the table shows.
 _KIND_LABELS = {"widen": "Widen", "parallel": "Add layer", "via": "Add via"}
 
-_LOAD_COLUMNS = ("Load", "Rail", "Drop", "Budget", "Used", "Budget basis")
+_LOAD_COLUMNS = ("Sink", "Rail", "Drop", "Budget", "Used", "Budget basis")
 _FIX_COLUMNS = ("", "#", "Fix", "Est. gain", "Where", "Notes")
 _FIX_GO_COL = 0
 
@@ -60,11 +62,12 @@ class _FixesTabMixin:
         outer.setContentsMargins(8, 8, 8, 8)
 
         intro = QLabel(
-            "Where extra copper would help each load most. Loads are listed "
-            "by how much of their drop budget they use — the drop from the "
+            "Where extra copper would help each sink most. Sinks are listed "
+            "by how much of their drop budget they use - the drop from the "
             "rail's setpoint over (nominal − PDN_MIN_V) where PDN_MIN_V is "
             f"set, otherwise over {copper_roi.DEFAULT_BUDGET_PCT:g} % of "
-            "nominal. Pick a load to rank its fixes; click Go to see one "
+            "nominal. A source with a tolerance is counted at its minimum. "
+            "Pick a sink to rank its fixes; click Go to see one "
             "on the heatmap.")
         intro.setWordWrap(True)
         intro.setStyleSheet(f"QLabel {{ color: {t['fg_muted']}; }}")
@@ -84,15 +87,29 @@ class _FixesTabMixin:
         rl.addWidget(self.fixes_summary)
         self.fixes_table = self._fixes_table(_FIX_COLUMNS)
         self.fixes_table.setWordWrap(True)
+        # Several "Add via" fixes can be tried together in one what-if.
+        self.fixes_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.fixes_table.itemSelectionChanged.connect(
             self._on_fixes_fix_selected)
         self.fixes_table.cellClicked.connect(self._on_fixes_cell_clicked)
+        self.fixes_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.fixes_table.customContextMenuRequested.connect(
+            self._on_fixes_context_menu)
         self.fixes_table.setToolTip(
             "Widen: push that copper edge out. Add layer: a stitched parallel "
             "copy of the copper, same weight, on the named free layer. Add "
             "via: another via beside this one. Greyed fixes run into other "
             "copper.")
         rl.addWidget(self.fixes_table, 1)
+
+        try_row = QHBoxLayout()
+        self.fixes_try_btn = QPushButton("Try as what-if")
+        self.fixes_try_btn.setToolTip(self._FIXES_TRY_TIP)
+        self.fixes_try_btn.clicked.connect(self._on_fixes_try_as_whatif)
+        self.fixes_try_btn.setEnabled(False)
+        try_row.addWidget(self.fixes_try_btn)
+        try_row.addStretch(1)
+        rl.addLayout(try_row)
 
         opts = QHBoxLayout()
         self.fixes_show_box = QCheckBox("Show fixes on the heatmap")
@@ -122,9 +139,66 @@ class _FixesTabMixin:
         split.setStretchFactor(1, 3)
         outer.addWidget(split, 1)
 
-        self._fixes_stack = self._wrap_placeholder(widget)
+        # Page 0 asks for the report, page 1 shows it. The report isn't run
+        # on tab open: ranking every load and analysing one takes a moment,
+        # and a tab that stalls just from being clicked feels broken.
+        self._fixes_pages = QStackedWidget(self.tabs)
+        self._fixes_pages.addWidget(self._build_fixes_run_page())
+        self._fixes_pages.addWidget(widget)
+        self._sync_fixes_page()
+        self._fixes_stack = self._wrap_placeholder(self._fixes_pages)
         self._sync_placeholder_tabs()
         return self._fixes_stack
+
+    def _build_fixes_run_page(self) -> QWidget:
+        t = _T()
+        page = QWidget(self.tabs)
+        lay = QVBoxLayout(page)
+        lay.addStretch(1)
+        text = QLabel(
+            "Rank the sinks by drop budget used and find where extra copper "
+            "would help each one most.")
+        text.setWordWrap(True)
+        text.setAlignment(Qt.AlignCenter)
+        text.setStyleSheet(f"QLabel {{ color: {t['fg_muted']}; }}")
+        lay.addWidget(text)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        btn = QPushButton("Run fixes report")
+        btn.clicked.connect(self._run_fixes_report)
+        row.addWidget(btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addStretch(1)
+        return page
+
+    def _sync_fixes_page(self) -> None:
+        """Show the report once it has run for this solution, else the
+        Run button."""
+        pages = getattr(self, "_fixes_pages", None)
+        if pages is not None and _qt_widget_alive(pages):
+            pages.setCurrentIndex(
+                1 if getattr(self, "_fixes_populated", False) else 0)
+        refresh_strip = getattr(self, "_refresh_tab_strip_state", None)
+        if refresh_strip is not None:
+            refresh_strip()
+
+    def _fixes_unrun(self) -> bool:
+        """True while there is a solve to rank but the report hasn't run
+        for it - the tab shows its Run button."""
+        return (not getattr(self, "_fixes_populated", False)
+                and not self._placeholder_text("_fixes_stack"))
+
+    def _run_fixes_report(self) -> None:
+        if self._placeholder_text("_fixes_stack"):
+            return
+        self._fixes_populated = True
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self._populate_fixes_tab()
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._sync_fixes_page()
 
     def _fixes_table(self, columns) -> QTableWidget:
         t = _T()
@@ -155,14 +229,17 @@ class _FixesTabMixin:
         return bool(getattr(getattr(self, "solution", None),
                             "sensitivity", None))
 
-    def _needs_fixes_text(self, shows: str) -> str:
-        text = self._needs_solve_text(shows)
-        if text:
-            return text
+    def _needs_fixes_state(self, shows: str) -> tuple | None:
+        state = self._needs_solve_state(shows)
+        if state:
+            return state
         if not self._roi_available():
-            return ("This solution was saved before FYPA could rank copper "
-                    f"fixes, or has no SINK loads. Re-solve to show {shows}.")
-        return ""
+            from fypa.viewer.empty_state import ACTION_SOLVE
+            return ("Solve again to rank fixes",
+                    "This solution was saved before FYPA could rank copper "
+                    f"fixes, or has no sinks. Solve again to show {shows}.",
+                    ACTION_SOLVE)
+        return None
 
     # --- populate ---------------------------------------------------------------
 
@@ -177,7 +254,9 @@ class _FixesTabMixin:
                 self._roi_scores = []
         tbl = self.fixes_loads_table
         tbl.blockSignals(True)
-        rows = [s for s in self._roi_scores if s.has_field]
+        # Global Focus: only the focused rail's loads.
+        rows = [s for s in self._roi_scores
+                if s.has_field and self._global_focus_allows_rail(s.rail)]
         tbl.setRowCount(len(rows))
         # Over-budget rows in the same red the Nodes tab uses for FAIL.
         t = _T()
@@ -198,7 +277,10 @@ class _FixesTabMixin:
         tbl.resizeColumnsToContents()
         tbl.blockSignals(False)
         if not rows:
-            self.fixes_summary.setText("No solved SINK loads to rank copper for.")
+            focus = self._global_focus_rail()
+            self.fixes_summary.setText(
+                f"No solved sinks on {focus} to rank copper for."
+                if focus is not None else "No solved sinks to rank copper for.")
             self.fixes_table.setRowCount(0)
             return
         pending = getattr(self, "_fixes_pending", None)
@@ -206,8 +288,9 @@ class _FixesTabMixin:
             # A Nodes row names the designator; a channel label adds "#n".
             pending = next((s.label for s in rows
                             if s.label.split("#")[0] == pending), None)
-        key = (pending or self._roi_key
-               or copper_roi.default_target(self._roi_scores).label)
+        shown = {s.label for s in rows}
+        key = next((k for k in (pending, self._roi_key) if k in shown),
+                   None) or copper_roi.default_target(rows).label
         self._select_fixes_load(key)
 
     def _select_fixes_load(self, key: str) -> None:
@@ -280,7 +363,7 @@ class _FixesTabMixin:
         self.fixes_summary.setText(
             f"<b>{s.label}</b> on {s.rail} sees {s.drop_v * 1e3:.3g} mV of "
             f"drop against a {s.budget_v * 1e3:.3g} mV budget "
-            f"({s.basis_text}) — {s.used:.0%}, {status}.")
+            f"({s.basis_text}) - {s.used:.0%}, {status}.")
 
     def _fill_fixes_table(self) -> None:
         tbl = self.fixes_table
@@ -305,24 +388,97 @@ class _FixesTabMixin:
         if not opps and self._roi_result is not None:
             tbl.setRowCount(1)
             tbl.setItem(0, 4, QTableWidgetItem(
-                "No copper change would move this load's voltage noticeably."))
+                "No copper change would move this sink's voltage noticeably."))
         tbl.resizeColumnsToContents()
         tbl.resizeRowsToContents()
         tbl.blockSignals(False)
+        self._sync_fixes_try_button()
 
     # --- fixes on the board -----------------------------------------------------
 
     def _on_fixes_fix_selected(self) -> None:
         rows = self.fixes_table.selectionModel().selectedRows()
-        self._roi_selected = rows[0].row() if rows else -1
+        cur = self.fixes_table.currentRow()
+        self._roi_selected = (cur if cur in {r.row() for r in rows}
+                              else (rows[0].row() if rows else -1))
         self._refresh_roi_highlights()
+        self._sync_fixes_try_button()
+
+    # --- try a fix as a what-if ---------------------------------------------------
+
+    _FIXES_TRY_TIP = (
+        "Make a what-if with a via punched beside each selected Add via fix "
+        "(a copy of that via, at the nearest free spot) and run it, to see "
+        "the real change next to the estimate. Ctrl- or Shift-click to "
+        "select several. Widen and Add layer fixes change copper shapes, "
+        "which a what-if can't.")
+
+    def _selected_via_fixes(self) -> list:
+        opps = getattr(self._roi_result, "opportunities", None) or []
+        rows = sorted({r.row() for r in
+                       self.fixes_table.selectionModel().selectedRows()})
+        return [opps[r] for r in rows
+                if 0 <= r < len(opps) and opps[r].kind == "via"]
+
+    def _sync_fixes_try_button(self) -> None:
+        btn = getattr(self, "fixes_try_btn", None)
+        if btn is None or not _qt_widget_alive(btn):
+            return
+        n = len(self._selected_via_fixes())
+        editor = bool(getattr(self, "_editor_mode", False))
+        blocked = self._fixes_try_blocked()
+        btn.setEnabled(n > 0 and not editor and not blocked)
+        btn.setText("Try as what-if" if n <= 1
+                    else f"Try {n} vias as a what-if")
+        btn.setToolTip(self._FIXES_TRY_TIP + (
+            "\n\nLeave Edit Mode first." if editor else
+            f"\n\n{blocked}" if blocked else
+            "" if n else "\n\nSelect an Add via fix."))
+
+    def _fixes_try_blocked(self) -> str:
+        """Why the fixes on screen can't become a what-if, or ``""``.
+
+        A what-if is built on the base design. While a What-If's own result
+        is shown, these fixes are ranked for THAT result - a suggestion can
+        sit beside a via the what-if punched, which the base doesn't have.
+        (The Difference view shows the base, so its fixes are fine.)"""
+        if getattr(self, "_whatif_view", "base") == "whatif":
+            return ("These fixes are for the what-if's result. Show Base in "
+                    "the What-If panel and run the report again to try one.")
+        return ""
+
+    def _on_fixes_try_as_whatif(self) -> None:
+        fixes = self._selected_via_fixes()
+        if fixes:
+            self._whatif_try_fixes(fixes, self._roi_key or "")
+
+    def _on_fixes_context_menu(self, pos) -> None:
+        from PySide6.QtWidgets import QMenu
+        item = self.fixes_table.itemAt(pos)
+        if item is None:
+            return
+        if not self.fixes_table.selectionModel().isRowSelected(
+                item.row(), self.fixes_table.rootIndex()):
+            self.fixes_table.selectRow(item.row())
+        fixes = self._selected_via_fixes()
+        menu = QMenu(self)
+        act = menu.addAction(
+            "Try as what-if" if len(fixes) <= 1
+            else f"Try {len(fixes)} vias as a what-if",
+            self._on_fixes_try_as_whatif)
+        act.setEnabled(bool(fixes)
+                       and not getattr(self, "_editor_mode", False)
+                       and not self._fixes_try_blocked())
+        menu.addAction("Show on Board",
+                       lambda: self._go_to_fix(item.row()))
+        menu.exec(self.fixes_table.viewport().mapToGlobal(pos))
 
     def _on_fixes_cell_clicked(self, row: int, col: int) -> None:
         if col == _FIX_GO_COL:
             self._go_to_fix(row)
 
     def _go_to_fix(self, row: int) -> None:
-        """Switch to the Heatmap, make the fix's copper visible, zoom to it."""
+        """Switch to the Board, make the fix's copper visible, zoom to it."""
         opps = getattr(self._roi_result, "opportunities", None) or []
         if not 0 <= row < len(opps):
             return
@@ -361,7 +517,6 @@ class _FixesTabMixin:
                 changed = True
         if changed:
             self._sync_all_rails_eye()
-            self._sync_rail_only_visibility()
 
     def _refresh_roi_highlights(self) -> None:
         gl = getattr(self, "_gl_viewer", None)
@@ -397,7 +552,7 @@ class _FixesTabMixin:
 
     def _roi_vertex_values(self, layer_index: int, geom: dict) -> list:
         """Per kept mesh, the selected load's value density averaged onto
-        vertices (V/mm², clipped at 0 — copper that would lower the voltage
+        vertices (V/mm², clipped at 0 - copper that would lower the voltage
         is rare and reads as no value). Zeros until a load is analysed."""
         per_mesh = (getattr(self._roi_result, "density", None) or {}
                     ).get(layer_index)
@@ -417,8 +572,8 @@ class _FixesTabMixin:
     # --- lifecycle ------------------------------------------------------------------
 
     def _reset_copper_roi(self) -> None:
-        """Forget every result — a new solution invalidates them. If the tab
-        is open, rebuild it once the solution swap is done."""
+        """Forget every result - a new solution invalidates them. The tab
+        goes back to its Run button."""
         self._roi_key = None
         self._roi_scores = None
         self._roi_result = None
@@ -428,20 +583,20 @@ class _FixesTabMixin:
         gl = getattr(self, "_gl_viewer", None)
         if gl is not None:
             gl.set_roi_highlights(None)
-        tabs = getattr(self, "tabs", None)
-        if (tabs is not None and _qt_widget_alive(tabs)
-                and tabs.currentIndex() == getattr(
-                    self, "_fixes_tab_index", -1)):
-            QTimer.singleShot(
-                0, lambda: self._on_tabs_current_changed(tabs.currentIndex()))
+        self._sync_fixes_page()
 
     def _show_fixes_for(self, label: str) -> None:
-        """Nodes-tab entry point: open the Fixes tab on this load."""
-        # Picked up by the populate a first open triggers, so it analyses
-        # this load rather than the default one first.
-        self._fixes_pending = label
+        """Nodes-tab entry point: open the Fixes tab on this load, running
+        the report if it hasn't run - the menu pick is the request for it."""
         self.tabs.setCurrentIndex(self._fixes_tab_index)
-        self._fixes_pending = None
+        if not self._fixes_populated:
+            # Picked up by the populate, so it analyses this load rather
+            # than the default one first.
+            self._fixes_pending = label
+            try:
+                self._run_fixes_report()
+            finally:
+                self._fixes_pending = None
         if self._roi_score(label) is None and self._roi_scores:
             # A pin row names the designator; a channel label adds "#n".
             label = next((s.label for s in self._roi_scores

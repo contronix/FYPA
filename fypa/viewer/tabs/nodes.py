@@ -29,7 +29,7 @@ class _NodesTabMixin:
 
     # --- Nodes tab ------------------------------------------------------------
 
-    # Columns of the Nodes-tab table. (display label, numeric? — used for
+    # Columns of the Nodes-tab table. (display label, numeric? - used for
     # tab-stop alignment and sort key.)
     # Column 0 is the per-row "Go" jump cell (a clickable text cell, same
     # as the Vias tab); the rest are normal text/numeric cells.
@@ -44,27 +44,47 @@ class _NodesTabMixin:
         ("Y (mm)",     True),
         ("Voltage (V)",        True),
         ("Drop (V)",           True),
-        ("|J| (A/mm)",         True),
+        ("|J| (A/mm^2)",       True),
         ("Power (W/mm^2)",     True),
-        # PDN_MIN_V check (SINK only): the declared minimum acceptable rail
-        # voltage, the measured-vs-declared margin, and the per-pin pass/fail
-        # verdict. Cells are blank ("—") for non-SINK rows and for the SINK
-        # N-terminal (the return side); the margin and status are highlighted
-        # red on FAIL so a long table can be skim-audited at a glance.
+        # Voltage-limit check: a SINK's PDN_MIN_V / PDN_MAX_V on its P pins
+        # and a REGULATOR's input limits on its IN_P pins. "V low" / "V high"
+        # are the pin's worst case over its supply's range (blank when the
+        # supply gave none); Margin is the smallest margin to a limit, worst
+        # case included. Cells are blank ("-") on every other row; the limit
+        # cells are highlighted red on FAIL so a long table can be
+        # skim-audited at a glance.
         ("Min V (V)",          True),
+        ("Max V (V)",          True),
+        ("V low (V)",          True),
+        ("V high (V)",         True),
         ("Margin (V)",         True),
         ("Status",             False),
     )
 
+    _NODES_HEADER_TOOLTIPS: dict[str, str] = {
+        "Min V (V)": "Lowest voltage the pin accepts: a sink's PDN_MIN_V, or "
+                     "the input a regulator needs (its output plus dropout, "
+                     "or PDN_VIN_MIN).",
+        "Max V (V)": "Highest voltage the pin accepts: a sink's PDN_MAX_V or "
+                     "a regulator's PDN_VIN_MAX.",
+        "V low (V)": "Worst case: the solved voltage with the rail's supply "
+                     "at the bottom of its range. Blank when the supply has "
+                     "no range.",
+        "V high (V)": "Worst case: the rail lightly loaded with its supply "
+                      "at the top of its range.",
+        "Margin (V)": "Smallest margin to a limit, at nominal and in the "
+                      "worst case. Negative fails.",
+    }
+
     def _build_nodes_tab(self) -> QWidget:
-        """Build the Nodes tab — a sortable table of every directive node
+        """Build the Nodes tab - a sortable table of every directive node
         and its computed metrics. The filter combo lets users narrow down
         to a single role (e.g. just SINKs) when there are hundreds of nodes."""
         widget = QWidget(self.tabs)
         outer = QVBoxLayout(widget)
         outer.setContentsMargins(8, 8, 8, 8)
 
-        # Filter bar — role + rail combos. Both filters apply; rows must
+        # Filter bar - role + rail combos. Both filters apply; rows must
         # satisfy BOTH selections to be visible.
         filter_row = QHBoxLayout()
         filter_row.addWidget(QLabel("Role:"))
@@ -76,7 +96,8 @@ class _NodesTabMixin:
         filter_row.addWidget(self.nodes_filter_combo)
 
         filter_row.addSpacing(12)
-        filter_row.addWidget(QLabel("Rail:"))
+        self.nodes_rail_label = QLabel("Rail:")
+        filter_row.addWidget(self.nodes_rail_label)
         self.nodes_rail_combo = QComboBox()
         self.nodes_rail_combo.addItem("All rails")
         for r in self._rails:
@@ -101,6 +122,10 @@ class _NodesTabMixin:
         cols = self._NODES_TABLE_COLUMNS
         self.nodes_table.setColumnCount(len(cols))
         self.nodes_table.setHorizontalHeaderLabels([c[0] for c in cols])
+        for i, (label, _numeric) in enumerate(cols):
+            tip = self._NODES_HEADER_TOOLTIPS.get(label)
+            if tip:
+                self.nodes_table.horizontalHeaderItem(i).setToolTip(tip)
         self.nodes_table.setSortingEnabled(True)
         self.nodes_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.nodes_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -108,7 +133,7 @@ class _NodesTabMixin:
         self.nodes_table.verticalHeader().setVisible(False)
         self.nodes_table.horizontalHeader().setStretchLastSection(True)
         # Interactive (user-draggable). See _build_vias_tab for why
-        # ResizeToContents during populate is a perf disaster — the same
+        # ResizeToContents during populate is a perf disaster - the same
         # one-shot ``resizeColumnsToContents`` after populate applies here.
         self.nodes_table.horizontalHeader().setSectionResizeMode(
             QHeaderView.Interactive)
@@ -126,8 +151,13 @@ class _NodesTabMixin:
         self.nodes_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.nodes_table.customContextMenuRequested.connect(
             self._on_nodes_context_menu)
+        from fypa.viewer.table_export import viewer_table_export
+        self.nodes_export = viewer_table_export(
+            self, self.nodes_table, "Nodes",
+            numeric_cols=[i for i, (_n, num) in enumerate(cols) if num])
+        filter_row.addWidget(self.nodes_export.make_button())
         outer.addWidget(self.nodes_table, 1)
-        # Deliberately NOT calling _populate_nodes_table() here — the row build
+        # Deliberately NOT calling _populate_nodes_table() here - the row build
         # is deferred to first tab activation (see __init__ + _on_tabs_current_changed).
         self._nodes_stack = self._wrap_placeholder(widget)
         self._sync_placeholder_tabs()
@@ -161,97 +191,150 @@ class _NodesTabMixin:
             return False
         return not getattr(solution, "solver_info", {}).get("stub")
 
-    def _needs_solve_text(self, shows: str) -> str:
-        """Placeholder for a tab whose every value comes from the FEM, or
-        "" once there is a solve. ``shows`` ends the sentence."""
-        if self._has_solve_results():
-            return ""
-        if (getattr(self, "metadata", None) or {}).get("mesh_failed"):
-            return ("The last solve failed to mesh — see the Messages tab. "
-                    f"Fix the reported copper and re-solve to show {shows}.")
-        return f"Run a solve first to show {shows}."
-
     def _has_editor_sources_or_sinks(self) -> bool:
         project = getattr(self, "_project", None)
         return any(
-            getattr(ed, "role", None) in ("SOURCE", "SINK")
+            getattr(ed, "role", None) in ("SOURCE", "SINK", "REGULATOR")
             for ed in (getattr(project, "editor_directives", None) or [])
         )
 
-    def _needs_rails_text(self, shows: str) -> str:
-        """Placeholder for a tab grouped by rail, or "" when rails exist.
+    def _has_any_setup(self) -> bool:
+        """True once anything defines a source, sink or regulator: rails in
+        the metadata (schematic parameters, or a past solve) or directives
+        placed in FYPA that haven't been solved yet."""
+        if getattr(self, "_rails", None):
+            return True
+        if self._has_editor_sources_or_sinks():
+            return True
+        return any(
+            isinstance(d, dict)
+            and d.get("role") in ("SOURCE", "SINK", "REGULATOR")
+            for d in ((getattr(self, "metadata", None) or {})
+                      .get("directives") or []))
+
+    def _needs_solve_state(self, shows: str) -> tuple | None:
+        """Placeholder for a tab whose every value comes from the FEM, or
+        ``None`` once there is a solve. ``shows`` ends the sentence.
+
+        A placeholder state is ``(title, body, action)``; the action is one
+        of :mod:`fypa.viewer.empty_state`'s (or ``None``)."""
+        from fypa.viewer.empty_state import (
+            ACTION_SETUP, ACTION_SOLVE, SETUP_TITLE, SOLVE_TITLE,
+        )
+
+        if self._has_solve_results():
+            return None
+        if (getattr(self, "metadata", None) or {}).get("mesh_failed"):
+            return ("The last solve failed to mesh",
+                    "See the Messages tab for the copper it couldn't mesh. "
+                    f"Fix it and solve again to show {shows}.", None)
+        if not self._has_any_setup():
+            return (SETUP_TITLE,
+                    "Define where power enters the board and where it is "
+                    f"drawn, then solve to show {shows}.", ACTION_SETUP)
+        return (SOLVE_TITLE, f"Run a solve to show {shows}.", ACTION_SOLVE)
+
+    def _needs_rails_state(self, shows: str) -> tuple | None:
+        """Placeholder for a tab grouped by rail, or ``None`` when rails
+        exist.
 
         Rails come from SOURCE / SINK / REGULATOR directives in the metadata,
-        not from the solve — a schematic-annotated design has them before any
-        solve. Sources and sinks placed in the PDN editor only reach the
-        metadata on the next solve, so those need one first."""
+        not from the solve - a schematic-annotated design has them before any
+        solve. Sources and sinks placed in FYPA only reach the metadata on
+        the next solve, so those need one first."""
+        from fypa.viewer.empty_state import (
+            ACTION_SETUP, ACTION_SOLVE, SETUP_TITLE, SOLVE_TITLE,
+        )
+
         if getattr(self, "_rails", None):
-            return ""
+            return None
         extracted = getattr(getattr(self, "_loaded_project", None),
                             "extracted", None)
         if extracted is not None and not extracted.pcb_components:
-            # No rail would help — say the thing that actually would.
-            return ("Capacitor analysis needs component data, which Gerber "
-                    "imports don't carry — import the Altium design instead.")
+            # No rail would help - say the thing that actually would.
+            return ("Needs component data",
+                    "Capacitor analysis needs component data, which Gerber "
+                    "imports don't carry - import the Altium design instead.",
+                    None)
         if self._has_editor_sources_or_sinks():
-            return (f"Run a solve first to show {shows} — capacitors are "
-                    "grouped by rail, and the sources and sinks placed in "
-                    "the PDN editor only define rails once solved.")
-        return ("No sources or sinks set up yet. Capacitors are grouped by "
-                "the rails they define — place SOURCE and SINK directives in "
-                f"the PDN editor, then run a solve to show {shows}.")
+            return (SOLVE_TITLE,
+                    f"Run a solve to show {shows}. Capacitors are grouped by "
+                    "rail, and sources and sinks set up in FYPA define their "
+                    "rails once solved.", ACTION_SOLVE)
+        return (SETUP_TITLE,
+                "Capacitors are grouped by the rails that sources and sinks "
+                f"define. Set them up, then solve to show {shows}.",
+                ACTION_SETUP)
 
-    # (stack attribute, placeholder-text method, end of its sentence)
+    # (stack attribute, placeholder-state method, end of its sentence)
     _PLACEHOLDER_TABS: tuple[tuple[str, str, str], ...] = (
-        ("_nodes_stack", "_needs_solve_text",
-         "the voltage, drop and current density at each directive pin"),
-        ("_vias_stack", "_needs_solve_text",
+        ("_nodes_stack", "_needs_solve_state",
+         "the voltage, drop and current density at each source and sink pin"),
+        ("_vias_stack", "_needs_solve_state",
          "the current and power dissipated in each via"),
-        ("_fixes_stack", "_needs_fixes_text",
+        ("_fixes_stack", "_needs_fixes_state",
          "which copper changes would help each load most"),
-        ("_caps_stack", "_needs_rails_text",
+        ("_caps_stack", "_needs_rails_state",
          "each decoupling capacitor's loop inductance"),
-        ("_impedance_stack", "_needs_rails_text",
+        ("_impedance_stack", "_needs_rails_state",
          "each rail's impedance against its target"),
     )
 
     def _wrap_placeholder(self, content: QWidget) -> QStackedWidget:
-        """Stack *content* over a centred placeholder sentence — a table of
-        blank cells says less than a sentence saying why they're blank.
-        :meth:`_sync_placeholder_tabs` picks which one shows."""
+        """Stack *content* over an empty-state panel - a table of blank
+        cells says less than a sentence saying why they're blank, and the
+        panel's button gets the tab filled. :meth:`_sync_placeholder_tabs`
+        picks which one shows."""
+        from fypa.viewer.empty_state import EmptyStatePanel, run_empty_state_action
+
         stack = QStackedWidget(self.tabs)
         stack.addWidget(content)
-        label = QLabel("")
-        label.setAlignment(Qt.AlignCenter)
-        label.setWordWrap(True)
-        label.setStyleSheet(f"QLabel {{ color: {_T()['fg_muted']}; }}")
-        stack.addWidget(label)
+        stack.addWidget(EmptyStatePanel(
+            lambda what: run_empty_state_action(self, what)))
         return stack
 
-    def _placeholder_text(self, stack_attr: str) -> str:
-        """The placeholder a tab is showing, or "" when it shows its content.
-        Also what the lazy populate checks, so a placeholder tab isn't built."""
+    def _placeholder_state(self, stack_attr: str) -> tuple | None:
+        """``(title, body, action)`` of the placeholder a tab is showing, or
+        ``None`` when it shows its content."""
         for attr, method, shows in self._PLACEHOLDER_TABS:
             if attr == stack_attr:
                 return getattr(self, method)(shows)
-        return ""
+        return None
+
+    def _placeholder_text(self, stack_attr: str) -> str:
+        """The placeholder a tab is showing as plain text, or "" when it
+        shows its content. Also what the lazy populate checks, so a
+        placeholder tab isn't built."""
+        state = self._placeholder_state(stack_attr)
+        if not state:
+            return ""
+        title, body, _action = state
+        return " ".join(s for s in (f"{title}." if title else "", body) if s)
 
     def _sync_placeholder_tabs(self) -> None:
         """Show or hide each tab's placeholder. Run when the tab is built,
         when a solve lands, and on every tab switch (editor edits can change
         the rail-less wording)."""
+        has_schematic = ((getattr(self, "metadata", None) or {})
+                         .get("source_kind") != "gerber")
         for attr, _method, _shows in self._PLACEHOLDER_TABS:
             stack = getattr(self, attr, None)
             if stack is None or not _qt_widget_alive(stack):
                 continue
-            text = self._placeholder_text(attr)
-            stack.widget(1).setText(text)
-            stack.setCurrentIndex(1 if text else 0)
+            state = self._placeholder_state(attr)
+            if state:
+                stack.widget(1).set_state(*state, has_schematic=has_schematic)
+            else:
+                stack.widget(1).set_state("", "", None)
+            stack.setCurrentIndex(1 if state else 0)
+        refresh_strip = getattr(self, "_refresh_tab_strip_state", None)
+        if refresh_strip is not None:
+            refresh_strip()
 
     def _update_bridges_tab_title(self) -> None:
         """Badge the tab with the number of parts that affect a solved rail.
 
-        Those are the rows that change an answer — a part joining a solved
+        Those are the rows that change an answer - a part joining a solved
         rail to copper no directive touches means that copper is missing
         from the FEM. Putting the count on the tab is what stops the whole
         feature being something the user has to think to go and look at.
@@ -270,8 +353,8 @@ class _NodesTabMixin:
         opens them. On a 7 000-via board the Vias populate alone takes
         ~35 s of blocked GUI thread; doing it on initial viewer open was
         the freeze users were seeing under the "saving cache" label.
-        Done once per tab — the populated flags guard against re-runs.
-        A tab showing its placeholder stays unpopulated — there's nothing
+        Done once per tab - the populated flags guard against re-runs.
+        A tab showing its placeholder stays unpopulated - there's nothing
         to fill it with yet, and its populated flag stays False so it
         builds once the placeholder clears."""
         self._sync_placeholder_tabs()
@@ -293,35 +376,42 @@ class _NodesTabMixin:
                 self._populate_vias_table()
             finally:
                 QApplication.restoreOverrideCursor()
-        elif (index == getattr(self, "_fixes_tab_index", -1)
-                and not self._placeholder_text("_fixes_stack")
-                and not getattr(self, "_fixes_populated", True)):
-            self._fixes_populated = True
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            try:
-                self._populate_fixes_tab()
-            finally:
-                QApplication.restoreOverrideCursor()
+        elif index == getattr(self, "_fixes_tab_index", -1):
+            # Not run on open - the tab shows a Run button until the
+            # report has run for this solution (_run_fixes_report).
+            self._sync_fixes_page()
         elif (index == getattr(self, "_bridges_tab_index", -1)
                 and not getattr(self, "_bridges_table_populated", True)):
             self._bridges_table_populated = True
             self._populate_bridges_table()
-        elif (index == getattr(self, "_caps_tab_index", -1)
-                and not self._placeholder_text("_caps_stack")
-                and not getattr(self, "_caps_table_populated", True)):
-            # The row build is seconds of geometry work — run it behind a busy
-            # dialog rather than freezing on the GUI thread. The populated flag
-            # is set by the continuation, so a build that fails or is re-entered
-            # doesn't leave the tab permanently blank.
-            def _populate() -> None:
+        elif index == getattr(self, "_caps_tab_index", -1):
+            # Not run on open - like Fixes, the tab shows a Run button until
+            # the check has run for this design (_run_caps_check). Rows built
+            # elsewhere (the Impedance tab needs them too) fill the table
+            # straight away.
+            self._sync_caps_page()
+            if (not self._placeholder_text("_caps_stack")
+                    and getattr(self, "_caps_rows_cache", None) is not None
+                    and not getattr(self, "_caps_table_populated", True)):
                 self._caps_table_populated = True
                 self._populate_caps_table()
-            self._ensure_cap_rows_async(_populate)
-        elif (index == getattr(self, "_impedance_tab_index", -1)
-                and not self._placeholder_text("_impedance_stack")
-                and not getattr(self, "_impedance_populated", True)):
-            self._impedance_populated = True
-            self._populate_impedance_tab()
+        elif index == getattr(self, "_impedance_tab_index", -1):
+            # Like Capacitors: the capacitor check runs from the tab's Run
+            # button, not on open. Rows already built fill the plot at once.
+            self._sync_impedance_page()
+            if (not self._placeholder_text("_impedance_stack")
+                    and getattr(self, "_caps_rows_cache", None) is not None
+                    and not getattr(self, "_impedance_populated", True)):
+                self._impedance_populated = True
+                self._populate_impedance_tab()
+        elif index == getattr(self, "_capmodels_tab_index", -1):
+            # Grouped capacitor models: needs the capacitor rows, like the
+            # Capacitors tab - Run button until the check has run.
+            self._sync_capmodels_page()
+            if (getattr(self, "_caps_rows_cache", None) is not None
+                    and not getattr(self, "_capmodels_populated", True)):
+                self._capmodels_populated = True
+                self._populate_capmodels_tab()
         elif index == getattr(self, "_topology_tab_index", -1):
             if not getattr(self, "_topology_populated", True):
                 self._topology_populated = True
@@ -332,11 +422,11 @@ class _NodesTabMixin:
 
     def _get_or_compute_node_rows(self) -> list[dict]:
         """Run :meth:`_compute_node_report` at most once per viewer and cache
-        the result. Mirrors :meth:`_get_or_compute_via_rows` — used both by
+        the result. Mirrors :meth:`_get_or_compute_via_rows` - used both by
         the deferred PDN_MIN_V warning-count initialiser (so the tab title
         shows "Nodes ⚠ N" before the user ever opens the tab) and by
         :meth:`_populate_nodes_table` (so the first populate skips the
-        compute cost — it's already done)."""
+        compute cost - it's already done)."""
         cached = getattr(self, "_nodes_rows_cache", None)
         if cached is None:
             cached = self._compute_node_report()
@@ -364,6 +454,7 @@ class _NodesTabMixin:
         idx = getattr(self, "_nodes_tab_index", -1)
         if idx < 0:
             return
+        warn_count = self._global_focus_warn_count("nodes", warn_count)
         title = "Nodes" if warn_count == 0 else f"Nodes ⚠ {warn_count}"
         self.tabs.setTabText(idx, title)
 
@@ -382,7 +473,7 @@ class _NodesTabMixin:
         # Action-column styling, fetched once. Mirrors the Vias tab.
         _t = _T()
         action_fg = QBrush(QColor(_t["accent"]))
-        # Red highlight for FAIL rows on the PDN_MIN_V check — same palette
+        # Red highlight for FAIL rows on the PDN_MIN_V check - same palette
         # the Vias tab uses for over-current cells. PASS gets a green
         # counterpart so a row that was deliberately limit-checked stands
         # out from rows where no PDN_MIN_V was declared (those stay neutral).
@@ -390,7 +481,8 @@ class _NodesTabMixin:
         fail_fg = QBrush(QColor(_t["warn_fg"]))
         pass_bg = QBrush(QColor(_t["pass_bg"]))
         pass_fg = QBrush(QColor(_t["pass_fg"]))
-        status_cols = {"Min V (V)", "Margin (V)", "Status"}
+        status_cols = {"Min V (V)", "Max V (V)", "V low (V)", "V high (V)",
+                       "Margin (V)", "Status"}
 
         # Column 0 is the action ("Go") cell; everything else is data in
         # columns 1..N. Stays aligned with _NODES_TABLE_COLUMNS and the
@@ -410,7 +502,7 @@ class _NodesTabMixin:
             action_item.setForeground(action_fg)
             action_item.setTextAlignment(Qt.AlignCenter)
             action_item.setToolTip(
-                "Click to jump to this node in the Heatmap tab — zooms "
+                "Click to jump to this node in the Board tab - zooms "
                 "in, enables the node's layer if needed, and drops a "
                 "yellow highlight ring."
             )
@@ -430,6 +522,9 @@ class _NodesTabMixin:
                 row.get("current_density"),
                 row.get("power_density"),
                 row.get("min_voltage"),
+                row.get("max_voltage"),
+                row.get("voltage_low"),
+                row.get("voltage_high"),
                 row.get("margin"),
                 row.get("status"),
             )
@@ -443,7 +538,7 @@ class _NodesTabMixin:
                     continue
                 value = cells[c]
                 if value is None:
-                    item = QTableWidgetItem("—")
+                    item = QTableWidgetItem("-")
                 elif is_numeric and isinstance(value, (int, float)):
                     if isinstance(value, int):
                         text = f"{value:d}"
@@ -465,7 +560,7 @@ class _NodesTabMixin:
         log.info("Nodes populate: items %.2fs", time.monotonic() - _t1)
         _t2 = time.monotonic()
         self.nodes_table.setSortingEnabled(True)
-        # Default sort: Role ascending (column 1 — column 0 is the "Go"
+        # Default sort: Role ascending (column 1 - column 0 is the "Go"
         # action cell).
         self.nodes_table.sortByColumn(1, Qt.AscendingOrder)
         log.info("Nodes populate: sort %.2fs", time.monotonic() - _t2)
@@ -488,7 +583,7 @@ class _NodesTabMixin:
 
     def _on_nodes_cell_clicked(self, row: int, col: int) -> None:
         """Single-click on the action column (col 0) → jump to that node
-        in the Heatmap tab. Mirrors :meth:`_on_vias_cell_clicked`."""
+        in the Board tab. Mirrors :meth:`_on_vias_cell_clicked`."""
         if col != 0:
             return
         item = self.nodes_table.item(row, 0)
@@ -504,11 +599,15 @@ class _NodesTabMixin:
         Both must pass for a row to remain visible."""
         role_choice = (self.nodes_filter_combo.currentText()
                        if hasattr(self, "nodes_filter_combo") else "All roles")
-        rail_choice = (self.nodes_rail_combo.currentText()
-                       if hasattr(self, "nodes_rail_combo") else "All rails")
+        rail_choice = self._global_focus_rail_choice(
+            getattr(self, "nodes_rail_combo", None))
         # Resolve the rail choice into the set of member net names. "All
-        # rails" → no filtering; an explicit rail → the rail group's nets.
-        if rail_choice == "All rails":
+        # rails" → no filtering; an explicit rail → the rail group's nets;
+        # Global Focus → the focused rail's nets (its picker is hidden).
+        focus_nets = self._global_focus_nets()
+        if focus_nets is not None:
+            allowed_nets = set(focus_nets)
+        elif rail_choice == "All rails":
             allowed_nets: set[str] | None = None
         else:
             allowed_nets = set(self._rail_to_members.get(rail_choice, [rail_choice]))

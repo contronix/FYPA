@@ -11,8 +11,8 @@ from fypa.viewer.widgets import _esc, _focus_pixmap
 
 
 # Item-data role carrying the net table's per-row payload ({name, area,
-# poly_keys, ...}) on the row's first cell. Stashing it on the item — rather
-# than indexing a parallel list by visual row — keeps click / rename handlers
+# poly_keys, ...}) on the row's first cell. Stashing it on the item - rather
+# than indexing a parallel list by visual row - keeps click / rename handlers
 # correct after the user re-sorts the table by clicking a column header.
 _NET_TABLE_ROW_ROLE = int(Qt.UserRole) + 1
 
@@ -25,19 +25,52 @@ class _EditorNetsMixin:
     # Class-level "no focus held" defaults, so the render / panel paths that
     # read them stay safe on a viewer built with ``__new__`` (the test stubs,
     # which skip ``__init__``). Frozen, because every write replaces the set
-    # rather than mutating it — an in-place mutation of a shared class
+    # rather than mutating it - an in-place mutation of a shared class
     # attribute would leak one viewer's focus into the next, so make it fail
     # loudly instead.
     _editor_focus_net: str | None = None
-    _editor_focus_nets: frozenset | set = frozenset()
+    _editor_focus_user_nets: frozenset | set = frozenset()
     _editor_focus_polys: frozenset | set = frozenset()
+    _editor_focus_nets_memo: tuple | None = None
+
+    @property
+    def _editor_focus_nets(self) -> frozenset | set:
+        """Net names that survive the focus. The user's own net focus
+        (editor mode only), narrowed to the Global Focus rail when that is on;
+        Global Focus alone, in either mode, keeps just the rail's nets (see
+        :mod:`fypa.viewer.global_focus`). Assigning sets the user's focus."""
+        user = self._editor_focus_user_nets
+        gf = getattr(self, "_global_focus_net_set", None)
+        if getattr(self, "_global_focus_rail_name", None) is None:
+            gf = None
+        if gf is None:
+            return user
+        editor = bool(getattr(self, "_editor_mode", False))
+        memo = self._editor_focus_nets_memo
+        if memo is not None and memo[0] is user and memo[1] is gf \
+                and memo[2] == editor:
+            return memo[3]
+        out = gf
+        if editor and user:
+            # A user focus outside the rail can't be reached (the rail's
+            # copper is all there is to click), but never let an empty
+            # intersection read as "no focus" and show everything.
+            out = frozenset(user & gf) or gf
+        self._editor_focus_nets_memo = (user, gf, editor, out)
+        return out
+
+    @_editor_focus_nets.setter
+    def _editor_focus_nets(self, value) -> None:
+        self._editor_focus_user_nets = value
 
     def _editor_focus_active(self) -> bool:
-        """True while a net focus is held — i.e. copper outside the focused
-        net is being suppressed. Requires editor mode: focus is an editor
-        control and must not leak into the viewer-mode heatmap."""
+        """True while copper outside a net set is being suppressed: the
+        editor's net focus (editor mode only - it must not leak into the
+        viewer-mode heatmap), or Global Focus in either mode."""
+        if getattr(self, "_global_focus_rail_name", None) is not None:
+            return True
         return bool(
-            self._editor_mode
+            getattr(self, "_editor_mode", False)
             and (self._editor_focus_nets or self._editor_focus_polys)
         )
 
@@ -47,7 +80,7 @@ class _EditorNetsMixin:
         """Whether net focus suppresses this piece of copper entirely.
 
         The counterpart of :meth:`_editor_dim_rgb`'s dim test, but a hard
-        skip rather than a colour blend — focus means the other nets are
+        skip rather than a colour blend - focus means the other nets are
         gone, not faded. ``net`` alone settles it for real nets; unnamed /
         synthetic copper shares the ``"(none)"`` sentinel, so the
         polygon-identity set is what keeps the focused region drawn while
@@ -95,8 +128,8 @@ class _EditorNetsMixin:
                 and row.get("name") == self._editor_focus_net)
 
     def _set_editor_focus(self, row: dict | None) -> None:
-        """Focus the net described by ``row`` — from here on only its copper
-        draws — or release the focus when ``row`` is ``None``. Passing the
+        """Focus the net described by ``row`` - from here on only its copper
+        draws - or release the focus when ``row`` is ``None``. Passing the
         already-focused row toggles it off, so the crosshair is its own
         release.
 
@@ -125,7 +158,11 @@ class _EditorNetsMixin:
 
     def _clear_editor_focus(self, *, render: bool = True) -> None:
         """Release the net focus; all copper comes back."""
-        had = bool(self._editor_focus_nets or self._editor_focus_polys
+        # The user's own focus, not the Global Focus rail it may be narrowed to.
+        user = getattr(self, "_editor_focus_user_nets", None)
+        if user is None:
+            user = self._editor_focus_nets
+        had = bool(user or self._editor_focus_polys
                    or self._editor_focus_net)
         self._editor_focus_net = None
         self._editor_focus_nets = set()
@@ -138,7 +175,7 @@ class _EditorNetsMixin:
             self._render()
 
     def _hotkey_toggle_net_focus(self) -> None:
-        """F — release an active net focus, or focus the net the current
+        """F - release an active net focus, or focus the net the current
         editor selection sits on. A no-op outside editor mode, and on a
         selection with no single net to focus."""
         if not self._editor_mode:
@@ -176,7 +213,7 @@ class _EditorNetsMixin:
                 if len(nets) == 1:
                     name = next(iter(nets))
         if not name or name == "(none)":
-            # Fall back to the highlighted table row — the user may have
+            # Fall back to the highlighted table row - the user may have
             # clicked a row rather than the canvas.
             return self._selected_net_table_row()
         for r in getattr(self, "_net_table_rows", ()) or ():
@@ -221,7 +258,7 @@ class _EditorNetsMixin:
         # the top rather than shuffling rows by an empty display string.
         cell.setData(Qt.UserRole, 0 if on else 1)
         cell.setToolTip(
-            "Showing only this net — click to show all copper again (F)"
+            "Showing only this net - click to show all copper again (F)"
             if on else
             "Show only this net's copper, hiding every other net until "
             "clicked again. Keyboard: F"
@@ -252,7 +289,7 @@ class _EditorNetsMixin:
         chip.setVisible(show)
 
     def _on_editor_focus_chip_link(self, _href: str) -> None:
-        """"Show all" in the focus chip — release the focus."""
+        """"Show all" in the focus chip - release the focus."""
         self._clear_editor_focus()
 
     # --- Editor mode: net inventory table -----------------------------------
@@ -270,8 +307,15 @@ class _EditorNetsMixin:
         components index uses. ``shape_by_key`` re-uses the Shapely polygons
         already built for :meth:`_layer_strtrees` (no rebuild); ``net_by_key``
         carries each polygon's record-level net name (``"(none)"`` for
-        unnamed copper)."""
+        unnamed copper).
+
+        Cached against the :meth:`_layer_strtrees` index it derives from,
+        so it is rebuilt exactly when that is. Callers must not mutate the
+        returned dicts."""
         strt = self._layer_strtrees()
+        cached = getattr(self, "_all_copper_poly_maps_cache", None)
+        if cached is not None and cached[0] is strt:
+            return cached[1]
         shape_by_key: dict[tuple[int, int], object] = {}
         for lid, d in strt.items():
             for shp, poly in zip(d["shapes"], d["polys"]):
@@ -284,7 +328,27 @@ class _EditorNetsMixin:
             net = rec.get("net")
             for poly in rec.get("polygons", []):
                 net_by_key[(int(lid), id(poly))] = net
+        self._all_copper_poly_maps_cache = (strt, (shape_by_key, net_by_key))
         return shape_by_key, net_by_key
+
+    def _all_copper_poly_areas(self) -> dict[tuple[int, int], float]:
+        """``{(layer_id, id(poly_dict)): area}`` for every polygon in
+        :meth:`_layer_strtrees`, from the areas it computed in bulk - the
+        same keys as :meth:`_all_copper_poly_maps`'s ``shape_by_key``.
+        Cached the same way; callers must not mutate it."""
+        strt = self._layer_strtrees()
+        cached = getattr(self, "_all_copper_poly_areas_cache", None)
+        if cached is not None and cached[0] is strt:
+            return cached[1]
+        out: dict[tuple[int, int], float] = {}
+        for lid, d in strt.items():
+            areas = d.get("areas")
+            if areas is None:
+                areas = [s.area for s in d["shapes"]]
+            for a, poly in zip(areas, d["polys"]):
+                out[(int(lid), id(poly))] = a
+        self._all_copper_poly_areas_cache = (strt, out)
+        return out
 
     def _copper_name_root_map(self, cc: dict | None = None) -> dict:
         """``{component_root: name}`` for every :class:`CopperName` rename,
@@ -305,9 +369,51 @@ class _EditorNetsMixin:
             if p is None:
                 continue
             root = component_of.get((int(c.layer_id), id(p)))
-            if root is not None:
+            if root is not None and root not in cc.get("real_net_of", ()):
                 out[root] = c.name
         return out
+
+    def _prune_auto_names_on_real_nets(self, cc: dict) -> None:
+        """Drop auto-minted ``$NET_xxx`` names whose copper turns out to be
+        connected to a real net, and move editor directives that used the
+        name onto that net. An older build minted these for no-net regions
+        drawn over netted copper (it didn't join same-layer overlaps), so
+        a project saved then carries names for copper that already has a
+        net. User-typed names are left alone."""
+        import re
+        proj = self._project
+        if proj is None or not proj.copper_names:
+            return
+        real_net_of = cc.get("real_net_of") or {}
+        if not real_net_of:
+            return
+        auto = re.compile(r"^\$NET_\d+$")
+        remap: dict[str, str] = {}
+        for c in list(proj.copper_names):
+            if not c.name or not auto.match(c.name):
+                continue
+            p = self._copper_poly_under_point(
+                float(c.anchor_xy[0]), float(c.anchor_xy[1]), int(c.layer_id))
+            if p is None:
+                continue
+            root = cc["component_of"].get((int(c.layer_id), id(p)))
+            real = real_net_of.get(root) if root is not None else None
+            if real is None:
+                continue
+            proj.remove_copper_name(c.id)
+            remap[c.name] = real
+        if not remap:
+            return
+        for d in proj.editor_directives:
+            for attr in ("p_net", "n_net"):
+                v = getattr(d, attr, None)
+                if v in remap:
+                    setattr(d, attr, remap[v])
+        logging.getLogger(__name__).info(
+            "Dropped %d auto-named copper piece(s) connected to a real net: %s",
+            len(remap), ", ".join(f"{k} -> {v}" for k, v in remap.items()))
+        self._all_net_names_cache = None
+        self._mark_project_dirty()
 
     def _auto_name_isolated_regions(self) -> None:
         """Mint a stable ``$NET_xxx`` name for each electrically-isolated
@@ -320,7 +426,7 @@ class _EditorNetsMixin:
 
         The number is zero-padded to the width of the region count: 5
         regions → ``$NET_1``…``$NET_5``; 150 regions → ``$NET_001``…
-        ``$NET_150``. Idempotent — a region already named (real net or an
+        ``$NET_150``. Idempotent - a region already named (real net or an
         existing CopperName) is skipped, so re-entering editor mode is a
         no-op."""
         md = self.metadata or {}
@@ -328,8 +434,10 @@ class _EditorNetsMixin:
             return
         from fypa.project_file import CopperName
         shape_by_key, net_by_key = self._all_copper_poly_maps()
+        area_by_key = self._all_copper_poly_areas()
         cc = self._connected_components_data()
         members_of = cc["members_of"]
+        self._prune_auto_names_on_real_nets(cc)
         named_roots = set(self._copper_name_root_map(cc).keys())
         existing_names = {n for n in self._all_net_names()
                           if n and n != "(none)"}
@@ -340,8 +448,8 @@ class _EditorNetsMixin:
                 continue
             if any(net_by_key.get(k) not in (None, "(none)") for k in members):
                 continue
-            area = sum(shape_by_key[k].area
-                       for k in members if k in shape_by_key)
+            area = sum(area_by_key[k]
+                       for k in members if k in area_by_key)
             candidates.append((area, root, members))
         if not candidates:
             return
@@ -351,8 +459,8 @@ class _EditorNetsMixin:
         proj = self._ensure_project()
         n = 0
         for _area, _root, members in candidates:
-            best_key = max((k for k in members if k in shape_by_key),
-                           key=lambda k: shape_by_key[k].area, default=None)
+            best_key = max((k for k in members if k in area_by_key),
+                           key=area_by_key.__getitem__, default=None)
             if best_key is None:
                 continue
             shp = shape_by_key[best_key]
@@ -372,10 +480,12 @@ class _EditorNetsMixin:
                 CopperName(anchor_xy=(ax, ay), layer_id=lid, name=name))
             existing_names.add(name)
         self._all_net_names_cache = None
-        self._mark_project_dirty()
+        # Naming copper no directive uses doesn't change the solve: needs a
+        # save, but mustn't light up Solve on merely entering editor mode.
+        self._mark_project_names_dirty()
 
     def _compute_net_table_rows(self) -> list[dict]:
-        """Per-net rows for the editor net table — one entry per effective
+        """Per-net rows for the editor net table - one entry per effective
         net name with its total copper area (mm²) summed across every
         connected polygon (both layers of a two-layer pour count). Each row
         carries the polygon-identity set used to drive the click highlight
@@ -384,7 +494,8 @@ class _EditorNetsMixin:
         md = self.metadata or {}
         if not md.get("all_copper"):
             return []
-        shape_by_key, net_by_key = self._all_copper_poly_maps()
+        _shape_by_key, net_by_key = self._all_copper_poly_maps()
+        area_by_key = self._all_copper_poly_areas()
         cc = self._connected_components_data()
         members_of = cc["members_of"]
         name_by_root = self._copper_name_root_map(cc)
@@ -402,8 +513,8 @@ class _EditorNetsMixin:
             else:
                 nm = name_by_root.get(root)
                 name, real = (nm if nm else "(none)"), False
-            area = sum(shape_by_key[k].area
-                       for k in members if k in shape_by_key)
+            area = sum(area_by_key[k]
+                       for k in members if k in area_by_key)
             bucket = agg.setdefault(
                 name, {"area": 0.0, "poly_keys": set(), "real": False})
             bucket["area"] += area
@@ -429,6 +540,10 @@ class _EditorNetsMixin:
         except Exception:
             logging.getLogger(__name__).exception("net table build failed")
             rows = []
+        focus = getattr(self, "_global_focus_nets", lambda: None)()
+        if focus is not None:
+            # Global Focus: only the focused rail's nets can be picked.
+            rows = [r for r in rows if r.get("name") in focus]
         self._net_table_rows = rows
         # Remember the current sort so a rebuild (e.g. after a rename) keeps
         # the column / direction the user clicked, defaulting to area-desc.
@@ -471,8 +586,10 @@ class _EditorNetsMixin:
                 area_item.setTextAlignment(
                     Qt.AlignRight | Qt.AlignVCenter)
                 table.setItem(i, self._NET_COL_AREA, area_item)
+            # Enabling sorting sorts by the header's indicator, so set that
+            # first and the 7k-row table on a big board is sorted once.
+            hdr.setSortIndicator(sort_col, sort_order)
             table.setSortingEnabled(True)
-            table.sortItems(sort_col, sort_order)
         finally:
             self._net_table_populating = False
         # Re-apply the active name filter (and refresh the count label).
@@ -481,7 +598,7 @@ class _EditorNetsMixin:
         self._apply_net_table_filter()
 
     def _on_net_table_filter_changed(self, _text: str) -> None:
-        """Slot for the net-table filter edit — re-run the row filter as
+        """Slot for the net-table filter edit - re-run the row filter as
         the user types."""
         self._apply_net_table_filter()
 
@@ -506,7 +623,7 @@ class _EditorNetsMixin:
 
     def _update_net_table_label(self, *, visible: int | None = None,
                                 filtered: bool | None = None) -> None:
-        """Rewrite the net table's header line — the row count, plus the focus
+        """Rewrite the net table's header line - the row count, plus the focus
         release link while a focus is held.
 
         The link lives here rather than in a banner of its own because the
@@ -603,7 +720,7 @@ class _EditorNetsMixin:
             return
         if new in {n for n in self._all_net_names() if n != old}:
             self.statusBar().showMessage(
-                f"'{new}' is already a net on this board — pick a "
+                f"'{new}' is already a net on this board - pick a "
                 "different name.", 4000)
             _revert()
             return

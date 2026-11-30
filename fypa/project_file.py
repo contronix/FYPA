@@ -3,20 +3,22 @@
 A project file is a small JSON document that ties together everything FYPA
 needs to reopen a board exactly as the user left it:
 
-* the design source it came from — either an Altium project (``.PrjPcb`` +
+* the design source it came from - either an Altium project (``.PrjPcb`` +
   ``.PcbDoc``) or a set of Gerber + Excellon files (``gerber_files`` +
   ``drill_files`` + an optional ``outline_file``),
-* the two cache pickles produced by the solve pipeline — ``design-info.pkl``
+* the two cache pickles produced by the solve pipeline - ``design-info.pkl``
   (extraction + geometry, see :func:`fypa.cli._design_info_cache_path`) and
   ``solve.pkl`` (the FEM solution, see :func:`fypa.cli._solve_cache_path`),
 * any **editor-mode directives** the user has placed by hand (sources / sinks
   dropped on components or free on copper),
+* the Settings-tab **stackup copper-thickness overrides**
+  (``stackup_overrides``),
 * a reserved ``net_renames`` map for a future gerber-export mode, and
 * (Gerber projects only) the per-file ``layer_assignments`` and per-layer
   ``gerber_stackup`` the user confirmed in the import dialogs, so reopening
   the project skips those dialogs.
 
-The pickles are *referenced*, not embedded — they can be large (tens to
+The pickles are *referenced*, not embedded - they can be large (tens to
 hundreds of MB). Paths are stored relative to the ``.fypa`` file when both sit
 on the same drive, so a project folder can be moved or shared as a unit.
 """
@@ -57,7 +59,7 @@ class EditorDirective:
     for SINK, ``resistance`` for SERIES; the unused ones are ``None``.
 
     A SERIES directive always bridges two real nets (a ferrite bead, sense
-    resistor, 0 Ω jumper, …), so it is inherently two-net — ``single_net``
+    resistor, 0 Ω jumper, …), so it is inherently two-net - ``single_net``
     is ``False`` and both ``p_net`` and ``n_net`` are required.
     """
 
@@ -75,18 +77,30 @@ class EditorDirective:
     # ``PDN_PINS`` / ``PDN_P_PINS`` / ``PDN_N_PINS`` parameters). Each is a
     # list of pad designators (e.g. ``["1"]``) the terminal couples to;
     # ``None`` means *every* pad of the component that sits on the terminal's
-    # net — the default for a freshly placed marker. Only meaningful for a
+    # net - the default for a freshly placed marker. Only meaningful for a
     # component-bound directive; ignored for a free marker. ``p_pins`` pairs
     # with ``p_net`` (PDN_PINS in single-net mode), ``n_pins`` with ``n_net``.
     p_pins: list[str] | None = None
     n_pins: list[str] | None = None
     # Optional multi-connector designator lists (schematic ``PDN_P_DES`` /
     # ``PDN_N_DES``). When set on a two-net SOURCE/SINK, that terminal's pads
-    # come only from the listed designators — the host is not auto-included.
+    # come only from the listed designators - the host is not auto-included.
     # ``None`` keeps host-only resolution (backward compatible). Ignored for
     # free markers and single-net / SERIES directives.
     p_des: list[str] | None = None
     n_des: list[str] | None = None
+    # Remote sense of a SOURCE / REGULATOR output (schematic
+    # ``PDN_SENSE_DES`` / ``PDN_SENSE_N_DES``): designators whose pads on the
+    # P (N) net - a regulator's OUT (GND) net - are the sense point; the
+    # supply holds its voltage there. ``None`` = sense locally.
+    # ``sense_pins`` / ``sense_n_pins`` (``PDN_SENSE_PINS`` /
+    # ``PDN_SENSE_N_PINS``) narrow those parts' pads to the listed ones;
+    # ``None`` = all of them on the net. Component-bound only; the N side
+    # needs a copper return (two-net).
+    sense_des: list[str] | None = None
+    sense_pins: list[str] | None = None
+    sense_n_des: list[str] | None = None
+    sense_n_pins: list[str] | None = None
     voltage: float | None = None
     current: float | None = None
     resistance: float | None = None       # SERIES only, ohms
@@ -96,11 +110,54 @@ class EditorDirective:
     # this limit and flags pass / fail. Meaningful for SINK only; ``None`` to
     # disable the check or for non-SINK roles.
     min_voltage: float | None = None
+    # Its upper counterpart (``PDN_MAX_V``), SINK only.
+    max_voltage: float | None = None
+    # Optional output range of a SOURCE / REGULATOR, in one of two forms
+    # (never both): ``v_tol`` is the tolerance as typed (``"5%"``,
+    # ``"50mV"``, ``"+3/-5%"`` - the ``PDN_V_TOL`` equivalent), or ``v_min``
+    # / ``v_max`` are explicit limits in volts (``PDN_V_MIN`` /
+    # ``PDN_V_MAX``). The solve runs at ``voltage``; the checks use the range.
+    v_tol: str | None = None
+    v_min: float | None = None
+    v_max: float | None = None
+    # Optional REGULATOR input limits, volts: the headroom its input needs
+    # above its output (``PDN_DROPOUT``) and its absolute input range
+    # (``PDN_VIN_MIN`` / ``PDN_VIN_MAX``).
+    dropout: float | None = None
+    vin_min: float | None = None
+    vin_max: float | None = None
     # When set, this editor directive replaces (overrides) the Altium
-    # schematic directive carrying this designator — the re-solve drops the
+    # schematic directive carrying this designator - the re-solve drops the
     # schematic one so they don't both stamp a lumped element. ``None`` for
     # an ordinary editor directive that simply adds a new source / sink.
     overrides_designator: str | None = None
+    # --- REGULATOR only ---------------------------------------------------
+    # A regulator has four terminals: ``p_net`` / ``n_net`` (with ``p_pins``
+    # / ``n_pins``) are its OUTPUT pair, these are its INPUT pair - the
+    # editor-mode equivalent of PDN_IN_P_NET / PDN_IN_N_NET / PDN_IN_*_PINS.
+    # ``in_n_net`` defaults to ``n_net`` when unset. ``voltage`` is the output
+    # voltage. A regulator is always component-bound and two-net.
+    in_p_net: str | None = None
+    in_n_net: str | None = None
+    in_p_pins: list[str] | None = None
+    in_n_pins: list[str] | None = None
+    regulator_type: str | None = None     # "LDO" | "SMPS"
+    efficiency: float | None = None       # SMPS only, 0 < η ≤ 1
+    smps_topology: str | None = None      # BUCK | BOOST | BUCKBOOST | INVERTER
+    # Where the directive came from when a tool proposed it (e.g.
+    # ``"autosetup"``), so the UI can say so. ``None`` = placed by hand.
+    origin: str | None = None
+    # Free markers only: the name shown for it everywhere (diagram, Manual
+    # setup, report, hover). Set automatically on placement (``SRC1``,
+    # ``SNK2`` ...; see :func:`ensure_marker_names`) or typed by the user.
+    # Display only: the solve still keys the marker as ``EDIT_<id>``.
+    name: str | None = None
+
+    @property
+    def display_name(self) -> str:
+        """What to call this directive in the UI: a free marker's name, a
+        component directive's designator."""
+        return self.name or self.designator or f"marker {self.id[:6]}"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -110,6 +167,13 @@ class EditorDirective:
         d["n_pins"] = list(self.n_pins) if self.n_pins is not None else None
         d["p_des"] = list(self.p_des) if self.p_des is not None else None
         d["n_des"] = list(self.n_des) if self.n_des is not None else None
+        for name in ("sense_des", "sense_pins", "sense_n_des", "sense_n_pins"):
+            lst = getattr(self, name)
+            d[name] = list(lst) if lst is not None else None
+        d["in_p_pins"] = (list(self.in_p_pins)
+                          if self.in_p_pins is not None else None)
+        d["in_n_pins"] = (list(self.in_n_pins)
+                          if self.in_n_pins is not None else None)
         return d
 
     @staticmethod
@@ -142,14 +206,115 @@ class EditorDirective:
             n_pins=cls._coerce_pins(d.get("n_pins")),
             p_des=cls._coerce_pins(d.get("p_des")),
             n_des=cls._coerce_pins(d.get("n_des")),
+            sense_des=cls._coerce_pins(d.get("sense_des")),
+            sense_pins=cls._coerce_pins(d.get("sense_pins")),
+            sense_n_des=cls._coerce_pins(d.get("sense_n_des")),
+            sense_n_pins=cls._coerce_pins(d.get("sense_n_pins")),
             voltage=(None if d.get("voltage") is None else float(d["voltage"])),
             current=(None if d.get("current") is None else float(d["current"])),
             resistance=(None if d.get("resistance") is None
                         else float(d["resistance"])),
             min_voltage=(None if d.get("min_voltage") is None
                          else float(d["min_voltage"])),
+            v_tol=(str(d["v_tol"]).strip() or None
+                   if d.get("v_tol") is not None else None),
+            **{name: (None if d.get(name) is None else float(d[name]))
+               for name in ("max_voltage", "v_min", "v_max", "dropout",
+                            "vin_min", "vin_max")},
             overrides_designator=d.get("overrides_designator"),
+            in_p_net=d.get("in_p_net"),
+            in_n_net=d.get("in_n_net"),
+            in_p_pins=cls._coerce_pins(d.get("in_p_pins")),
+            in_n_pins=cls._coerce_pins(d.get("in_n_pins")),
+            regulator_type=(str(d["regulator_type"]).upper()
+                            if d.get("regulator_type") else None),
+            efficiency=(None if d.get("efficiency") is None
+                        else float(d["efficiency"])),
+            smps_topology=(str(d["smps_topology"]).upper()
+                           if d.get("smps_topology") else None),
+            origin=d.get("origin"),
+            name=clean_marker_name(d.get("name")),
         )
+
+
+# --- free-marker names ----------------------------------------------------------
+
+# Automatic names: a role prefix and a number (``SRC1``, ``SNK2``).
+MARKER_NAME_PREFIX = {"SOURCE": "SRC", "SINK": "SNK", "SERIES": "SER",
+                      "REGULATOR": "REG"}
+MARKER_NAME_MAX = 24
+
+
+def clean_marker_name(raw: Any) -> str | None:
+    """A typed or stored marker name, trimmed to :data:`MARKER_NAME_MAX`;
+    ``None`` when blank."""
+    if raw is None:
+        return None
+    text = " ".join(str(raw).split())[:MARKER_NAME_MAX].strip()
+    return text or None
+
+
+def _auto_name_prefix(name: str) -> str | None:
+    """The role prefix of an automatic name (``"SNK"`` for ``SNK12``)."""
+    for prefix in MARKER_NAME_PREFIX.values():
+        rest = name[len(prefix):]
+        if name.startswith(prefix) and rest.isdigit() and not rest.startswith("0"):
+            return prefix
+    return None
+
+
+def ensure_marker_names(directives: list[EditorDirective]) -> bool:
+    """Give every free marker a name, in list order: the next unused
+    ``SRC<n>`` / ``SNK<n>`` / ``SER<n>`` for its role. An automatic name
+    whose prefix no longer matches the role (a source switched to a sink)
+    is replaced; a name the user typed is kept. Returns whether anything
+    changed."""
+    taken = {d.name.upper() for d in directives if d.kind == "free" and d.name}
+    changed = False
+    for d in directives:
+        if d.kind != "free":
+            continue
+        want = MARKER_NAME_PREFIX.get(d.role, "MKR")
+        if d.name:
+            prefix = _auto_name_prefix(d.name)
+            if prefix is None or prefix == want:
+                continue
+            taken.discard(d.name.upper())
+        n = 1
+        while f"{want}{n}" in taken:
+            n += 1
+        d.name = f"{want}{n}"
+        taken.add(d.name)
+        changed = True
+    return changed
+
+
+def marker_names(directives: list[EditorDirective]) -> dict[str, str]:
+    """``{solve designator: name}`` for the free markers (``EDIT_<id>`` is
+    how the solve and its metadata know a marker)."""
+    ensure_marker_names(directives)
+    return {f"EDIT_{d.id}": d.name for d in directives
+            if d.kind == "free" and d.name}
+
+
+def with_marker_names(metadata: dict | None,
+                      directives: list[EditorDirective] | None) -> dict | None:
+    """A copy of solve ``metadata`` whose free-marker directives carry
+    ``display_name`` (the marker's name) and ``marker: True``. The
+    ``designator`` / ``label`` keys are untouched: results are keyed on
+    them."""
+    if not metadata or not directives:
+        return metadata
+    names = marker_names(directives)
+    if not names:
+        return metadata
+    out = dict(metadata)
+    out["directives"] = [
+        {**d, "display_name": names[d.get("designator")], "marker": True}
+        if d.get("designator") in names else d
+        for d in metadata.get("directives") or []
+    ]
+    return out
 
 
 @dataclass
@@ -158,7 +323,7 @@ class CopperName:
 
     Altium copper without a net assignment surfaces as the sentinel string
     ``"(none)"`` everywhere downstream, which collapses every disjoint
-    unnamed copper piece on the board onto one rail — the solver then
+    unnamed copper piece on the board onto one rail - the solver then
     can't tell them apart, and any source / sink placed on one piece is
     silently dropped (no rail of that name in the solution).
 
@@ -167,7 +332,7 @@ class CopperName:
     :func:`fypa.editor_directives.apply_copper_names` walks the extracted
     project, finds the no-net region whose geometry contains
     ``anchor_xy`` on ``layer_id``, adds a synthetic net carrying
-    ``name``, and re-points that region at it — so only THIS piece gets
+    ``name``, and re-points that region at it - so only THIS piece gets
     the new name (the other disjoint unnamed pieces stay ``"(none)"``).
     """
 
@@ -199,7 +364,7 @@ class CopperName:
 class CapOverride:
     """Per-capacitor user override for the Capacitors (loop inductance) tab.
 
-    Keyed by the physical (PCB) designator — unique per board, stable across
+    Keyed by the physical (PCB) designator - unique per board, stable across
     re-extractions. ``include`` overrides the auto-detection verdict
     (``True`` forces a structurally-valid cap into the analysis, ``False``
     drops a detected one); ``None`` leaves detection alone. ``target_label``
@@ -210,7 +375,7 @@ class CapOverride:
     ``esl_h`` / ``esr_ohm`` override the part's own parasitics for the
     impedance model, which otherwise reads them from the SMD package library
     by case size. They are the only way to model a capacitor whose footprint
-    carries no case-size code — a tantalum brick, an electrolytic — since no
+    carries no case-size code - a tantalum brick, an electrolytic - since no
     table can predict those.
 
     ``capacitance_f`` replaces the value parsed from the part's Altium
@@ -296,9 +461,41 @@ class ProjectFile:
     # nets merged; listing it here leaves it open at DC instead. Needed
     # because the auto-bridge runs during annotation parsing, long before
     # editor directives are applied, so an editor directive cannot veto one
-    # — this list is the only thing that can. Case-insensitive on use.
+    # - this list is the only thing that can. Case-insensitive on use.
     no_auto_bridge: list[str] = field(default_factory=list)
+    # A Tomachie power-tree file supplying PDN_* directives, and the corner
+    # ("typ" / "max") it is solved at (File > Load Custom… > Tomachie pdn.json…).
+    pdn_json: str | None = None
+    pdn_corner: str = "typ"
+    # Unannotated resistors whose value is at or below this many ohms are
+    # modelled as SERIES with their own value (current-sense shunts). 0 turns
+    # it off. Mirrors fypa.altium.annotations.DEFAULT_AUTO_SERIES_MAX_OHM -
+    # not imported, so loading a .fypa never pulls in the Altium parser.
+    auto_series_max_ohm: float = 0.1
+    # Altium assembly variant to load (Properties tab). ``None`` follows the
+    # .PrjPcb's own CurrentVariant (what the designer last had selected in
+    # Altium); ``""`` is the base design with every part fitted; a name picks
+    # that variant. Not Fitted parts are never bridged or merged - see
+    # fypa.altium.variants. Acts while annotations are parsed, like
+    # no_auto_bridge, so changing it needs a design reload.
+    variant: str | None = None
+    # Settings-tab copper-thickness overrides, keyed by copper layer id:
+    # ``{layer_id: {"thickness_mm": t, "extracted_thickness_mm": t0}}``.
+    # ``extracted_thickness_mm`` is the thickness the design itself states
+    # (None when unknown); it lets a reopened project tell an override from
+    # the design value even when the linked solve pickle predates this field.
+    stackup_overrides: dict[int, dict[str, float | None]] = field(
+        default_factory=dict)
     viewer_settings: dict[str, Any] = field(default_factory=dict)
+    # What-If scenarios (see fypa.whatif): plain dicts from
+    # WhatIfScenario.to_dict, so loading a .fypa doesn't import numpy.
+    # ``result_pickle`` inside each is made relative on save.
+    what_ifs: list[dict[str, Any]] = field(default_factory=list)
+    # AC analysis setup (probes, regulator models, capacitor groups, cases,
+    # virtual capacitors) - a plain dict from fypa.acpdn.setup.AcSetup.to_dict
+    # so loading a .fypa doesn't import the AC stack. Additive: older files
+    # lack it and older builds ignore it, so the schema version is unchanged.
+    ac_setup: dict[str, Any] = field(default_factory=dict)
 
     # ---- Gerber-import fields (schema v2) --------------------------------
     # Populated when the project was imported from Gerber files instead of
@@ -311,7 +508,7 @@ class ProjectFile:
     # basename -> Altium-convention layer id (1 Top, 32 Bottom, 2..31 inner,
     # 33/34 silk; see fypa.gerber.extract for sentinels).
     layer_assignments: dict[str, int] = field(default_factory=dict)
-    # Serialised GerberStackupLayer list — each dict carries layer_id /
+    # Serialised GerberStackupLayer list - each dict carries layer_id /
     # name / copper_thickness_mm / dielectric_thickness_mm. We round-trip
     # plain dicts so that loading a v2 .fypa doesn't force a hard import
     # of fypa.gerber.extract (PySide6 may not be needed for a CLI load).
@@ -339,7 +536,21 @@ class ProjectFile:
             "cap_overrides": [c.to_dict() for c in self.cap_overrides],
             "net_renames": dict(self.net_renames),
             "no_auto_bridge": list(self.no_auto_bridge),
+            "pdn_json": _rel(self.pdn_json, base),
+            "pdn_corner": self.pdn_corner,
+            "auto_series_max_ohm": float(self.auto_series_max_ohm),
+            "variant": self.variant,
+            # JSON object keys are strings; load() turns them back to ints.
+            "stackup_overrides": {
+                str(int(lid)): dict(entry)
+                for lid, entry in sorted(self.stackup_overrides.items())
+            },
             "viewer_settings": dict(self.viewer_settings),
+            "what_ifs": [
+                {**dict(w), "result_pickle": _rel(w.get("result_pickle"), base)}
+                for w in self.what_ifs if isinstance(w, dict)
+            ],
+            "ac_setup": dict(self.ac_setup),
             "source_kind": self.source_kind,
             "gerber_files": [_rel(p, base) for p in self.gerber_files],
             "drill_files": [_rel(p, base) for p in self.drill_files],
@@ -367,7 +578,7 @@ class ProjectFile:
                 "Please update FYPA."
             )
 
-        return cls(
+        project = cls(
             prjpcb_path=_abs(doc.get("prjpcb_path"), base),
             pcbdoc_path=_abs(doc.get("pcbdoc_path"), base),
             design_info_pickle=_abs(doc.get("design_info_pickle"), base),
@@ -387,8 +598,24 @@ class ProjectFile:
                 for c in doc.get("cap_overrides", [])
             ],
             no_auto_bridge=[str(d) for d in doc.get("no_auto_bridge", [])],
+            pdn_json=_abs(doc.get("pdn_json"), base),
+            pdn_corner=str(doc.get("pdn_corner", "typ")),
+            # Additive like cap_overrides; older files get the default.
+            auto_series_max_ohm=float(doc.get("auto_series_max_ohm", 0.1)),
+            # Additive; absent or null = follow Altium's current variant.
+            variant=(None if doc.get("variant") is None else str(doc.get("variant"))),
+            stackup_overrides=_load_stackup_overrides(
+                doc.get("stackup_overrides")),
             net_renames=dict(doc.get("net_renames", {})),
             viewer_settings=dict(doc.get("viewer_settings", {})),
+            # Additive: older files have no what-ifs.
+            what_ifs=[
+                {**dict(w), "result_pickle": _abs(w.get("result_pickle"), base)}
+                for w in doc.get("what_ifs", []) if isinstance(w, dict)
+            ],
+            # Additive: older files have no AC setup.
+            ac_setup=(dict(doc.get("ac_setup"))
+                      if isinstance(doc.get("ac_setup"), dict) else {}),
             source_kind=str(doc.get("source_kind", "altium")),
             gerber_files=[_abs(p, base) for p in doc.get("gerber_files", [])
                           if p],
@@ -398,6 +625,10 @@ class ProjectFile:
             layer_assignments=dict(doc.get("layer_assignments", {})),
             gerber_stackup=[dict(d) for d in doc.get("gerber_stackup", [])],
         )
+        # Markers saved before they had names get them now (in file order,
+        # so the same file always gives the same names).
+        ensure_marker_names(project.editor_directives)
+        return project
 
     # ------------------------------------------------------------------
     # Editor-directive helpers
@@ -410,12 +641,15 @@ class ProjectFile:
         return None
 
     def upsert_directive(self, directive: EditorDirective) -> None:
-        """Replace the directive with the same ``id`` if present, else append."""
+        """Replace the directive with the same ``id`` if present, else append.
+        A free marker without a name gets its automatic one."""
         for i, d in enumerate(self.editor_directives):
             if d.id == directive.id:
                 self.editor_directives[i] = directive
-                return
-        self.editor_directives.append(directive)
+                break
+        else:
+            self.editor_directives.append(directive)
+        ensure_marker_names(self.editor_directives)
 
     def remove_directive(self, directive_id: str) -> bool:
         before = len(self.editor_directives)
@@ -483,7 +717,7 @@ class ProjectFile:
         left untouched, so the include toggle, the target picker and the
         value / package / parasitic editors each update their own part
         independently. An override whose fields are all back at ``None`` is
-        removed entirely — the .fypa doesn't accumulate no-op entries."""
+        removed entirely - the .fypa doesn't accumulate no-op entries."""
         existing = self.cap_override_for(designator)
         merged = existing or CapOverride(designator=designator)
         if include is not ...:
@@ -555,6 +789,31 @@ class ProjectFile:
 
 
 # --- path helpers -------------------------------------------------------------
+
+
+def _load_stackup_overrides(raw: Any) -> dict[int, dict[str, float | None]]:
+    """Parse the ``stackup_overrides`` object of a ``.fypa``. Entries that
+    are malformed, or carry a missing / negative thickness, are dropped
+    rather than failing the whole load - a hand-edited file should still
+    open."""
+    out: dict[int, dict[str, float | None]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, entry in raw.items():
+        try:
+            lid = int(key)
+            thk = float(entry["thickness_mm"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if not thk >= 0.0:      # also rejects NaN
+            continue
+        extracted = entry.get("extracted_thickness_mm")
+        try:
+            extracted = None if extracted is None else float(extracted)
+        except (TypeError, ValueError):
+            extracted = None
+        out[lid] = {"thickness_mm": thk, "extracted_thickness_mm": extracted}
+    return out
 
 
 def _rel(p: str | None, base: Path) -> str | None:

@@ -10,7 +10,7 @@ directive into a real :class:`~fypa.altium.annotations.SourceSpec` /
 and appends it to the loaded
 project's :class:`~fypa.altium.annotations.AnnotationResult`. From there
 :func:`fypa.altium.loader.build_problem` treats it exactly like a schematic
-directive — it meshes the referenced nets and stamps the lumped element.
+directive - it meshes the referenced nets and stamps the lumped element.
 """
 
 from __future__ import annotations
@@ -34,14 +34,45 @@ _EDITOR_SCHDOC = "(editor)"
 _ANCHOR_PAD = "(editor)"
 
 
+def merged_net_targets(loaded) -> dict[int, int]:
+    """``{merged-away net index: the net index its copper carries now}``.
+
+    The loader's low-Ω merge rewrites every primitive onto the surviving net
+    but leaves ``extracted.nets`` alone, so the old index still resolves by
+    name while owning nothing. Read back from the pre-merge records the
+    loader keeps (pads, then the other primitives); a merged-away net with
+    neither (an old design-info pickle) is left out."""
+    ex = loaded.extracted
+    out: dict[int, int] = {}
+    pre_pads = getattr(loaded, "premerge_pad_nets", None) or {}
+    if pre_pads:
+        now = {(int(p.component_index), (p.designator or "").strip().upper()):
+               int(p.net_index)
+               for p in ex.pads if getattr(p, "component_index", -1) >= 0}
+        for key, old in pre_pads.items():
+            new = now.get(key)
+            if new is not None and new != old:
+                out.setdefault(int(old), new)
+    for kind, moved in (getattr(loaded, "premerge_primitive_nets", None) or {}).items():
+        items = getattr(ex, kind, None)
+        if kind == "planes" or not items:
+            continue
+        for i, old in moved.items():
+            if 0 <= i < len(items):
+                new = int(items[i].net_index)
+                if new != old:
+                    out.setdefault(int(old), new)
+    return out
+
+
 def apply_editor_directives(loaded, editor_directives) -> list[str]:
     """Append synthetic SourceSpec / SinkSpec / ResistorSpec specs to
-    ``loaded.annotations.directives`` — one per editor directive.
+    ``loaded.annotations.directives`` - one per editor directive.
 
     ``loaded`` is a :class:`fypa.altium.loader.LoadedProject`; it is mutated
     in place (the caller owns a fresh copy loaded from the design-info
     pickle). Returns a list of human-readable warnings for directives that
-    could not be resolved — those are skipped rather than aborting the solve.
+    could not be resolved - those are skipped rather than aborting the solve.
     """
     from fypa.altium.annotations import (
         ResistorSpec,
@@ -66,6 +97,16 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
         nm = getattr(net, "name", None)
         if nm:
             net_index.setdefault(nm.upper(), i)
+
+    # Nets the low-Ω merge folded away keep their names (and indices) in
+    # ``extracted.nets`` but own no copper: their pads and primitives now
+    # carry the surviving net. Auto setup names nets as drawn (a module's
+    # ``VOUT_PS1V8``, not the ``+PS_1V8`` a 0 Ω link merged it into), so a
+    # directive on a merged-away name has to land on the surviving net - at
+    # the pads that were on the named net before the merge.
+    premerge_pads: dict[tuple[int, str], int] = (
+        getattr(loaded, "premerge_pad_nets", None) or {})
+    merged_to = merged_net_targets(loaded)
 
     def _comp_indices(designator: str | None) -> list[int]:
         """All PCB placements matching ``designator``.
@@ -97,7 +138,7 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
     # --- Per-rail return groups for single-net editor directives ----------
     # Each electrically-connected rail needs its OWN ideal-0 V return node.
     # One return group shared across the whole board lets a SINK on rail A
-    # close its loop through a SOURCE on rail B — a path the copper can't
+    # close its loop through a SOURCE on rail B - a path the copper can't
     # carry, so the FEM matrix goes near-singular. Mirror fypa.altium.annotations'
     # _assign_return_groups: union connected nets, one return id per group.
     _uf: dict[str, str] = {}
@@ -116,7 +157,7 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
         if ra != rb:
             _uf[rb] = ra
 
-    # SERIES directives bridge two nets — keep a point-to-point check that
+    # SERIES directives bridge two nets - keep a point-to-point check that
     # spans a ferrite / 0 Ω link inside a single rail group.
     for _d in loaded.annotations.directives:
         if not isinstance(_d, ResistorSpec):
@@ -132,7 +173,7 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
         for other in bridged[1:]:
             _uf_union(bridged[0], other)
 
-    # Editor SERIES directives bridge two nets as well — they aren't in
+    # Editor SERIES directives bridge two nets as well - they aren't in
     # ``loaded.annotations.directives`` yet (they get appended below), so
     # union their P / N nets here, same reasoning as the schematic
     # ResistorSpec loop above: a single-net SOURCE / SINK on either side of
@@ -142,7 +183,27 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
                 and _ed.p_net and _ed.n_net:
             _uf_union(_ed.p_net.upper(), _ed.n_net.upper())
 
+    # A merged-away net is the same copper as the net it was merged into.
+    for _old, _new in merged_to.items():
+        _uf_union(extracted.nets[_new].name.upper(),
+                  extracted.nets[_old].name.upper())
+
     _rail_return_group: dict[str, int] = {}
+    # A rail the schematic already gives an ideal return (PDN_NET) keeps that
+    # group: an editor sink with an ideal return on it must close its loop
+    # through the schematic source's 0 V node, not a fresh node of its own
+    # that nothing else touches (an empty row - singular FEM matrix).
+    for _d in loaded.annotations.directives:
+        if (not isinstance(_d, (SourceSpec, SinkSpec)) or _d.n is not None
+                or getattr(_d, "return_group", None) is None):
+            continue
+        for pin in getattr(_d.p, "pins", ()):
+            ni = pin.net_index
+            if 0 <= ni < len(extracted.nets):
+                nm = getattr(extracted.nets[ni], "name", None)
+                if nm:
+                    _rail_return_group.setdefault(_uf_find(nm.upper()),
+                                                  _d.return_group)
 
     def _return_group_for(net_name: str) -> int:
         """Return-group id for the rail ``net_name`` sits on, minting a fresh
@@ -165,11 +226,21 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
                 sum(p.y for p in pts) / len(pts))
 
     def _pads_on_component(ci: int, nidx: int, wanted_pins):
-        """Pads of component ``ci`` on net ``nidx``, optionally pin-filtered."""
+        """Pads of component ``ci`` on net ``nidx``, optionally pin-filtered.
+
+        For a merged-away ``nidx`` these are the pads that were on it before
+        the merge, on the net they carry now."""
         out: list = []
         pcb_des = extracted.pcb_components[ci].designator or None
+        merged = nidx in merged_to
         for p in extracted.pads:
-            if p.component_index != ci or p.net_index != nidx:
+            if p.component_index != ci:
+                continue
+            if merged:
+                key = (ci, (p.designator or "").strip().upper())
+                if premerge_pads.get(key) != nidx:
+                    continue
+            elif p.net_index != nidx:
                 continue
             if wanted_pins is not None and \
                     (p.designator or "").upper() not in wanted_pins:
@@ -179,7 +250,7 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
             out.append(TerminalPin(
                 pad_designator=p.designator or _ANCHOR_PAD,
                 layer_id=lid,
-                net_index=nidx,
+                net_index=p.net_index,
                 point=p.center,
                 pad_polygon=None,
                 component_designator=pcb_des,
@@ -195,7 +266,7 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
 
         ``pin_filter`` is the directive's optional pad-designator restriction
         (the PDN_PINS equivalent): when set, only the component's pads whose
-        designator is in the set couple — so a source declared on pin 1 stays
+        designator is in the set couple - so a source declared on pin 1 stays
         on pin 1 instead of spreading to every pad on the net."""
         if not net_name:
             return None
@@ -209,13 +280,13 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
         if ci is not None:
             pins = _pads_on_component(ci, nidx, wanted_pins)
         if not pins:
-            # Free marker, or a component with no pad on this net — couple
+            # Free marker, or a component with no pad on this net - couple
             # at the supplied fallback point on the net's copper.
             fx, fy = fallback_xy
             pins.append(TerminalPin(
                 pad_designator=_ANCHOR_PAD,
                 layer_id=fallback_layer_id or top_layer,
-                net_index=nidx,
+                net_index=merged_to.get(nidx, nidx),
                 point=Pt2D(float(fx), float(fy)),
                 pad_polygon=None,
                 component_designator=designator or None,
@@ -265,8 +336,12 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
             for ci in indices:
                 des_pins.extend(_pads_on_component(ci, nidx, wanted_pins))
             if not des_pins:
+                on_net = wanted_pins is not None and any(
+                    _pads_on_component(ci, nidx, None) for ci in indices)
+                what = (f"none of pins {sorted(wanted_pins)}" if on_net
+                        else "no pad")
                 return None, (
-                    f"{label}: designator {des!r} has no pad on net "
+                    f"{label}: designator {des!r} has {what} on net "
                     f"{net_name!r}; skipped."
                 )
             all_pins.extend(des_pins)
@@ -284,6 +359,35 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
             TerminalSpec(pins=tuple(all_pins), requested_net=net_name),
             None,
         )
+
+    def _resolve_sense(ed, p_net, n_net, two_net, label):
+        """Remote-sense terminals of an editor SOURCE / REGULATOR output
+        (the ``PDN_SENSE_DES`` / ``PDN_SENSE_N_DES`` equivalent): pads of the
+        listed parts on the output P (N) net, narrowed by ``sense_pins`` /
+        ``sense_n_pins``. A side left blank senses locally (``None``); the N
+        side needs a copper return. Free markers always sense locally.
+
+        Returns ``((sense_p, sense_n), None)`` or ``(None, warning)``."""
+        out = []
+        for des_list, pins, net, side, two_only in (
+                (ed.sense_des, ed.sense_pins, p_net, "sense +", False),
+                (ed.sense_n_des, ed.sense_n_pins, n_net, "sense −", True)):
+            if ed.kind == "free" or (two_only and not two_net):
+                out.append(None)
+                continue
+            if not des_list:
+                if pins:
+                    return None, (f"{label}: {side} pins are set but not the "
+                                  "part they are on; skipped.")
+                out.append(None)
+                continue
+            term, warn = _resolve_terminal_multi_des(
+                net, designators=des_list, pin_filter=pins, label=label,
+                side=side)
+            if warn:
+                return None, warn
+            out.append(term)
+        return (out[0], out[1]), None
 
     warnings: list[str] = []
 
@@ -303,8 +407,50 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
                      "directive(s) overridden by the editor.", dropped)
 
     applied = 0
+    # Several directives on one part (a load on two rails, a dual-output
+    # regulator) become channels of it, like a schematic PDN1_* / PDN2_*
+    # part - so each gets its own label (U1#1, U1#2) instead of two results
+    # both called U1. That includes an editor directive added to a part the
+    # schematic already sets up for another rail: it numbers on from the
+    # schematic's channels.
+    sch_channels: dict[str, list] = {}
+    for _d in loaded.annotations.directives:
+        if getattr(_d, "designator", None):
+            sch_channels.setdefault(_d.designator.upper(), []).append(
+                getattr(_d, "channel_index", None))
+    by_part: dict[str, list[str]] = {}
+    for _ed in editor_directives:
+        if _ed.kind == "component" and _ed.designator:
+            by_part.setdefault(_ed.designator.upper(), []).append(_ed.id)
+    channel_of: dict[str, int] = {}
+    for _des, ids in by_part.items():
+        existing = sch_channels.get(_des)
+        if len(ids) < 2 and not existing:
+            continue
+        start = max((c for c in existing or () if c is not None), default=0) + 1
+        for i, eid in enumerate(ids):
+            channel_of[eid] = start + i
+    # Regulators are resolved in the loop but built after it: an SMPS needs
+    # its input voltage for the gain, and that comes from whichever source
+    # or regulator feeds its input - possibly another editor directive.
+    pending_regulators: list[tuple] = []
     for ed in editor_directives:
-        label = ed.designator or f"editor:{ed.id}"
+        label = (ed.designator
+                 or (f"marker {ed.name}" if ed.name else f"editor:{ed.id}"))
+        if ed.role == "REGULATOR":
+            terms, reg_warn = _resolve_regulator_terminals(
+                ed, label, _component_center, _resolve_terminal, top_layer)
+            if reg_warn:
+                warnings.append(reg_warn)
+                continue
+            sense, sense_warn = _resolve_sense(
+                ed, ed.p_net, ed.n_net or ed.in_n_net, True, label)
+            if sense_warn:
+                warnings.append(sense_warn)
+                continue
+            pending_regulators.append(
+                (ed, label, terms, channel_of.get(ed.id), sense))
+            continue
         if ed.role not in ("SOURCE", "SINK", "SERIES"):
             warnings.append(
                 f"{label}: role {ed.role!r} is not supported by the editor "
@@ -319,7 +465,7 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
             if center is None:
                 # The bound component is gone from the PCB (renamed / deleted).
                 # Falling back to (0, 0) would silently anchor the terminal at
-                # the origin — and if any copper of its net happens to sit
+                # the origin - and if any copper of its net happens to sit
                 # there, the solve succeeds with a wrong injection point. Skip
                 # with a warning instead.
                 warnings.append(
@@ -333,7 +479,7 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
         # Pin restrictions only apply to a component-bound terminal that
         # actually has pads to pick from; a free marker couples at its anchor.
         # Multi-DES lists (PDN_*_DES) likewise apply only to component-bound
-        # two-net SOURCE/SINK — listed designators only, host not included.
+        # two-net SOURCE/SINK - listed designators only, host not included.
         p_pins = getattr(ed, "p_pins", None) if ed.kind != "free" else None
         n_pins = getattr(ed, "n_pins", None) if ed.kind != "free" else None
         p_des = getattr(ed, "p_des", None) if ed.kind != "free" else None
@@ -397,7 +543,7 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
                     continue
             # The same short the annotation path arbitrates, which this path
             # never called: a lumped element with both terminals on one node.
-            # Two shapes reach it — both terminals on one real pad (overlapping
+            # Two shapes reach it - both terminals on one real pad (overlapping
             # pin filters), or both on one net (a free marker whose P and N
             # nets are the same). Anchor pins carry the ``_ANCHOR_PAD``
             # placeholder rather than a pad name, so comparing designators
@@ -436,10 +582,18 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
             if ed.voltage is None:
                 warnings.append(f"{label}: SOURCE has no voltage; skipped.")
                 continue
+            sense, sense_warn = _resolve_sense(
+                ed, ed.p_net, ed.n_net, two_net, label)
+            if sense_warn:
+                warnings.append(sense_warn)
+                continue
+            v_min, v_max = _editor_voltage_range(ed, label, warnings)
             spec = SourceSpec(
                 designator=spec_designator, schdoc_name=_EDITOR_SCHDOC,
                 voltage=float(ed.voltage), p=p_term, n=n_term,
-                channel_index=None, return_group=return_group,
+                channel_index=channel_of.get(ed.id), return_group=return_group,
+                sense_p=sense[0], sense_n=sense[1],
+                v_min=v_min, v_max=v_max,
             )
         elif ed.role == "SINK":
             if ed.current is None:
@@ -451,10 +605,11 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
             spec = SinkSpec(
                 designator=spec_designator, schdoc_name=_EDITOR_SCHDOC,
                 current=float(ed.current), p=p_term, n=n_term,
-                channel_index=None, return_group=return_group,
+                channel_index=channel_of.get(ed.id), return_group=return_group,
                 min_voltage=min_v,
+                max_voltage=_opt_float(getattr(ed, "max_voltage", None)),
             )
-        else:  # SERIES — a lumped resistance bridging the two nets
+        else:  # SERIES - a lumped resistance bridging the two nets
             if ed.resistance is None:
                 warnings.append(f"{label}: SERIES has no resistance; skipped.")
                 continue
@@ -469,13 +624,22 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
             spec = ResistorSpec(
                 designator=spec_designator, schdoc_name=_EDITOR_SCHDOC,
                 resistance=float(ed.resistance), p=p_term, n=n_term,
+                channel_index=channel_of.get(ed.id),
             )
         loaded.annotations.directives.append(spec)
         applied += 1
 
+    if pending_regulators:
+        # A regulator's input and output rails are separate return groups'
+        # worth of copper, but SERIES bridges join rails: look supplies up by
+        # the bridged group so a regulator fed through a sense resistor still
+        # finds its source's voltage.
+        applied += _append_editor_regulators(
+            loaded, pending_regulators, _uf_find, warnings)
+
     # Open-loop rails (only sources or only sinks) are detected centrally in
     # :func:`fypa.altium.loader._flag_open_loop_rails`, which runs over the
-    # merged schematic + editor directive list at solve time — so a rail
+    # merged schematic + editor directive list at solve time - so a rail
     # closed by a mix of schematic and editor markers is recognised, and the
     # offending rail is skipped (not solved as an unreliable open loop) while
     # the rest of the board still solves.
@@ -485,39 +649,176 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
     return warnings
 
 
+def _opt_float(value) -> float | None:
+    return None if value is None else float(value)
+
+
+def _editor_voltage_range(ed, label: str, warnings: list[str]
+                          ) -> tuple[float | None, float | None]:
+    """An editor SOURCE / REGULATOR's output range as ``(v_min, v_max)``.
+
+    A range that can't be used (a tolerance that doesn't parse, a limit on
+    the wrong side of the nominal) is dropped with a warning: the directive
+    still solves, only the worst-case check is lost."""
+    from fypa.altium.annotations import resolve_voltage_range
+
+    try:
+        return resolve_voltage_range(
+            float(ed.voltage), getattr(ed, "v_tol", None),
+            _opt_float(getattr(ed, "v_min", None)),
+            _opt_float(getattr(ed, "v_max", None)))
+    except ValueError as e:
+        warnings.append(f"{label}: output range ignored - {e}.")
+        return None, None
+
+
+_REGULATOR_TYPES = ("LDO", "SMPS")
+_SMPS_TOPOLOGIES = ("BUCK", "BOOST", "BUCKBOOST", "INVERTER")
+
+
+def _resolve_regulator_terminals(ed, label, component_center, resolve_terminal,
+                                 top_layer):
+    """Resolve an editor REGULATOR's four terminals.
+
+    Returns ``((out_p, out_n, in_p, in_n), None)`` or ``(None, warning)``.
+    A regulator is a real part with input and output pins, so it must be
+    component-bound; the return nets default to each other (most regulators
+    share one ground)."""
+    if ed.kind != "component" or not ed.designator:
+        return None, f"{label}: a REGULATOR must be bound to a component; skipped."
+    if ed.voltage is None or ed.voltage <= 0:
+        return None, f"{label}: REGULATOR has no output voltage; skipped."
+    center = component_center(ed.designator)
+    if center is None:
+        return None, (f"{label}: component {ed.designator!r} not found on the "
+                      "board (renamed or deleted); skipped.")
+    out_n_net = ed.n_net or ed.in_n_net
+    in_n_net = ed.in_n_net or ed.n_net
+    wanted = (("OUT net", ed.p_net, ed.p_pins), ("OUT return", out_n_net, ed.n_pins),
+              ("IN net", ed.in_p_net, ed.in_p_pins), ("IN return", in_n_net, ed.in_n_pins))
+    terms = []
+    for what, net, pins in wanted:
+        if not net:
+            return None, f"{label}: REGULATOR {what} is not set; skipped."
+        term = resolve_terminal(net, designator=ed.designator, fallback_xy=center,
+                                fallback_layer_id=top_layer, pin_filter=pins)
+        if term is None:
+            return None, (f"{label}: REGULATOR {what} {net!r} not found on the "
+                          "board; skipped.")
+        terms.append(term)
+    if (ed.p_net or "").upper() == (ed.in_p_net or "").upper():
+        return None, (f"{label}: REGULATOR input and output are both on "
+                      f"{ed.p_net!r}; skipped.")
+    return tuple(terms), None
+
+
+def _append_editor_regulators(loaded, pending, rail_root, warnings) -> int:
+    """Build a RegulatorSpec for each resolved editor regulator.
+
+    Gain follows the schematic rules (:func:`fypa.altium.annotations.
+    _resolve_regulator_gain`): an LDO draws its output current (gain 1); an
+    SMPS draws ``Vout / (Vin · η)`` of it, with ``Vin`` taken from whatever
+    drives the input rail - a source, or another regulator's output, looked
+    up across SERIES bridges via ``rail_root``. The SMPS is marked
+    adaptive-gain eligible like a schematic SMPS without PDN_GAIN, so the
+    solve can refine the gain from the input voltage it actually finds.
+    """
+    from fypa.altium.annotations import RegulatorSpec, SourceSpec
+
+    def _rail(term) -> str | None:
+        name = getattr(term, "requested_net", None)
+        return rail_root(name.upper()) if name else None
+
+    supply: dict[str, float] = {}
+    for d in loaded.annotations.directives:
+        if isinstance(d, SourceSpec):
+            key = _rail(d.p)
+        elif isinstance(d, RegulatorSpec):
+            key = _rail(d.out_p)
+        else:
+            continue
+        if key:
+            supply.setdefault(key, float(d.voltage))
+    # Editor regulators can feed each other: settle output rails first so a
+    # cascade (12 V → 3.3 V → 1.8 V) resolves in any list order.
+    for _ in range(len(pending)):
+        changed = False
+        for ed, _label, terms, _ch, _sense in pending:
+            key = _rail(terms[0])
+            if key and key not in supply:
+                supply[key] = float(ed.voltage)
+                changed = True
+        if not changed:
+            break
+
+    count = 0
+    for ed, label, terms, channel, sense in pending:
+        reg_type = (ed.regulator_type or "").upper() or None
+        if reg_type is None:
+            reg_type = "SMPS" if (ed.efficiency or ed.smps_topology) else "LDO"
+            warnings.append(f"{label}: REGULATOR type not set; using {reg_type}.")
+        if reg_type not in _REGULATOR_TYPES:
+            warnings.append(f"{label}: REGULATOR type {reg_type!r} must be LDO "
+                            "or SMPS; skipped.")
+            continue
+        topo = (ed.smps_topology or "").upper() or None
+        if topo is not None and topo not in _SMPS_TOPOLOGIES:
+            warnings.append(f"{label}: SMPS topology {topo!r} is not one of "
+                            f"{', '.join(_SMPS_TOPOLOGIES)}; ignored.")
+            topo = None
+        vout = float(ed.voltage)
+        eff = 1.0
+        adaptive = False
+        if reg_type == "LDO":
+            gain = 1.0
+        else:
+            eff = float(ed.efficiency) if ed.efficiency else 1.0
+            if not (0.0 < eff <= 1.0):
+                warnings.append(f"{label}: efficiency must be in (0, 1], got "
+                                f"{eff}; skipped.")
+                continue
+            if topo == "INVERTER":
+                gain = 1.0 / eff
+            else:
+                adaptive = True
+                vin = supply.get(_rail(terms[2]) or "")
+                if vin and vin > 0:
+                    gain = vout / (vin * eff)
+                else:
+                    gain = 1.0 / eff
+                    warnings.append(
+                        f"{label}: nothing drives the input rail "
+                        f"{ed.in_p_net!r}, so the SMPS gain can't be derived "
+                        "from Vin; starting from 1/η.")
+        v_min, v_max = _editor_voltage_range(ed, label, warnings)
+        loaded.annotations.directives.append(RegulatorSpec(
+            designator=ed.designator, schdoc_name=_EDITOR_SCHDOC,
+            voltage=vout, gain=gain,
+            out_p=terms[0], out_n=terms[1], in_p=terms[2], in_n=terms[3],
+            channel_index=channel,
+            regulator_type=reg_type,
+            efficiency=eff,
+            adaptive_gain_eligible=adaptive,
+            smps_topology=topo,
+            out_sense_p=sense[0], out_sense_n=sense[1],
+            v_min=v_min, v_max=v_max,
+            dropout=_opt_float(getattr(ed, "dropout", None)),
+            vin_min=_opt_float(getattr(ed, "vin_min", None)),
+            vin_max=_opt_float(getattr(ed, "vin_max", None)),
+        ))
+        count += 1
+    return count
+
+
 # ``p_net`` / ``n_net`` value the editor writes for copper that has no net.
 _UNNAMED_NET = "(none)"
 
 
-def has_closed_pdn_loop(loaded, editor_directives, *,
-                        p_net_resolver=None) -> bool:
-    """True when the schematic + editor directives together form at least
-    one **closed** rail — a connected group of nets carrying both a source
-    (schematic ``SourceSpec`` / ``RegulatorSpec`` or an editor SOURCE) and a
-    sink (``SinkSpec`` or an editor SINK). This is the condition
-    :attr:`fypa.altium.loader.LoadedProject.is_solveable` checks *after*
-    :func:`apply_editor_directives` has run, evaluated here without mutating
-    ``loaded`` so the viewer can grey out ↻ Solve when a click would only
-    produce the "Project is not solveable" dialog.
-
-    Mirrors the two functions it stands in for:
-
-    * like :func:`apply_editor_directives`, it drops schematic directives an
-      editor directive overrides (``overrides_designator``) and skips editor
-      directives the re-solve would skip — unsupported roles, a SOURCE with
-      no voltage, a SINK with no current, a SERIES with no positive
-      resistance, or a terminal still on unnamed ``"(none)"`` copper;
-    * like :func:`fypa.altium.loader._analyze_open_loop_rails`, it unions
-      the nets each directive touches (a SERIES / ``ResistorSpec`` and a
-      ``RegulatorSpec`` bridge their terminals' rails) and looks for a group
-      with both roles.
-
-    ``p_net_resolver(ed) -> str | None`` may supply a net name for a free
-    marker whose ``p_net`` is still ``"(none)"`` — the viewer passes its
-    :class:`~fypa.project_file.CopperName` lookup so copper the user named
-    after placing the marker still counts, exactly as the resolve path
-    promotes it.
-    """
+def _pdn_loop_items(loaded, editor_directives, p_net_resolver=None):
+    """The :mod:`fypa.open_loop` items for the schematic + editor directives,
+    as the re-solve would see them, and the editor directive id behind each
+    item (``None`` for a schematic one). Shared by
+    :func:`has_closed_pdn_loop` and :func:`stranded_ideal_sinks`."""
     from fypa.altium.annotations import (
         RegulatorSpec,
         ResistorSpec,
@@ -525,11 +826,8 @@ def has_closed_pdn_loop(loaded, editor_directives, *,
         SourceSpec,
     )
     from fypa.altium.extract import NO_NET
-    from fypa.altium.loader import _directive_terminals
 
     extracted = loaded.extracted
-    if not extracted.enabled_copper_layer_ids():
-        return False
     nets = list(getattr(extracted, "nets", ()) or ())
 
     def _net_key(name) -> str | None:
@@ -537,8 +835,25 @@ def has_closed_pdn_loop(loaded, editor_directives, *,
             return None
         return str(name).upper()
 
-    # (role, touched-net keys) per directive; role in {source, sink, bridge}.
-    items: list[tuple[str, set[str]]] = []
+    from fypa import open_loop as OL
+
+    def _keys(*names) -> set[str]:
+        return {k for k in (_net_key(n) for n in names) if k}
+
+    def _term_keys(term) -> set[str]:
+        out: set[str] = set()
+        pins = (getattr(term, "pins", None) or ()) if term is not None else ()
+        for pin in pins:
+            idx = pin.net_index
+            if idx != NO_NET and 0 <= idx < len(nets):
+                k = _net_key(getattr(nets[idx], "name", None))
+                if k:
+                    out.add(k)
+        return out
+
+    items: list[OL.Item] = []
+    # Editor directive id per item (None for schematic directives).
+    ids: list[str | None] = []
 
     override_desigs = {
         ed.overrides_designator for ed in editor_directives
@@ -547,40 +862,40 @@ def has_closed_pdn_loop(loaded, editor_directives, *,
     for d in getattr(loaded.annotations, "directives", ()):
         if getattr(d, "designator", None) in override_desigs:
             continue
-        if isinstance(d, (SourceSpec, RegulatorSpec)):
-            role = "source"
+        n_before = len(items)
+        if isinstance(d, SourceSpec):
+            items.append(OL.Item("source", out=_term_keys(d.p), ret=_term_keys(d.n),
+                                 ideal=d.n is None))
         elif isinstance(d, SinkSpec):
-            role = "sink"
+            items.append(OL.Item("sink", inp=_term_keys(d.p), ret=_term_keys(d.n),
+                                 ideal=d.n is None))
+        elif isinstance(d, RegulatorSpec):
+            items.append(OL.Item("regulator", out=_term_keys(d.out_p),
+                                 inp=_term_keys(d.in_p),
+                                 ret=_term_keys(d.out_n) | _term_keys(d.in_n)))
         elif isinstance(d, ResistorSpec):
-            role = "bridge"
-        else:
-            continue
-        keys: set[str] = set()
-        for term in _directive_terminals(d):
-            for pin in getattr(term, "pins", ()) or ():
-                idx = pin.net_index
-                if idx != NO_NET and 0 <= idx < len(nets):
-                    k = _net_key(getattr(nets[idx], "name", None))
-                    if k:
-                        keys.add(k)
-        if keys:
-            items.append((role, keys))
+            items.append(OL.Item("series", out=_term_keys(d.p), inp=_term_keys(d.n)))
+        ids.extend([None] * (len(items) - n_before))
 
     for ed in editor_directives:
-        if ed.role == "SOURCE":
-            if ed.voltage is None:
+        if ed.role == "REGULATOR":
+            if (ed.voltage is None or ed.kind != "component"
+                    or not ed.p_net or not ed.in_p_net):
                 continue
-            role = "source"
-        elif ed.role == "SINK":
-            if ed.current is None:
-                continue
-            role = "sink"
-        elif ed.role == "SERIES":
-            if ed.resistance is None or ed.resistance <= 0:
-                continue
-            role = "bridge"
-        else:
-            continue  # REGULATOR etc. — apply_editor_directives skips these
+            items.append(OL.Item("regulator", out=_keys(ed.p_net),
+                                 inp=_keys(ed.in_p_net),
+                                 ret=_keys(ed.n_net or ed.in_n_net,
+                                           ed.in_n_net or ed.n_net)))
+            ids.append(ed.id)
+            continue
+        if ed.role == "SOURCE" and ed.voltage is None:
+            continue
+        if ed.role == "SINK" and ed.current is None:
+            continue
+        if ed.role == "SERIES" and (ed.resistance is None or ed.resistance <= 0):
+            continue
+        if ed.role not in ("SOURCE", "SINK", "SERIES"):
+            continue  # unsupported role - apply_editor_directives skips it
         p_name = ed.p_net
         if p_name == _UNNAMED_NET and p_net_resolver is not None:
             try:
@@ -589,32 +904,146 @@ def has_closed_pdn_loop(loaded, editor_directives, *,
                 log.debug("p_net_resolver failed for %s", ed.id, exc_info=True)
         two_net = ed.role == "SERIES" or not ed.single_net
         names = [p_name] + ([ed.n_net] if two_net else [])
-        keys = {k for k in (_net_key(n) for n in names) if k}
-        # A terminal on unnamed copper can't be solved — treat the whole
+        # A terminal on unnamed copper can't be solved - treat the whole
         # directive as unresolved, as apply_editor_directives drops it.
-        if len(keys) != len(names):
+        if len(_keys(*names)) != len(names):
             continue
-        items.append((role, keys))
+        p, n = _keys(p_name), (_keys(ed.n_net) if two_net else set())
+        if ed.role == "SOURCE":
+            items.append(OL.Item("source", out=p, ret=n, ideal=not two_net))
+        elif ed.role == "SINK":
+            items.append(OL.Item("sink", inp=p, ret=n, ideal=not two_net))
+        else:
+            items.append(OL.Item("series", out=p, inp=n))
+        ids.append(ed.id)
 
-    parent: dict[str, str] = {}
+    return items, ids, OL
 
-    def find(x: str) -> str:
-        while parent.setdefault(x, x) != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
 
-    for _role, keys in items:
-        ordered = sorted(keys)
-        for other in ordered[1:]:
-            ra, rb = find(ordered[0]), find(other)
-            if ra != rb:
-                parent[rb] = ra
+def has_closed_pdn_loop(loaded, editor_directives, *,
+                        p_net_resolver=None) -> bool:
+    """True when the schematic + editor directives together form at least
+    one **closed** rail - a connected group of nets carrying both a source
+    (schematic ``SourceSpec`` / ``RegulatorSpec`` or an editor SOURCE) and a
+    sink (``SinkSpec`` or an editor SINK). This is the condition
+    :attr:`fypa.altium.loader.LoadedProject.is_solveable` checks *after*
+    :func:`apply_editor_directives` has run, evaluated here without mutating
+    ``loaded`` so the viewer can grey out Solve when a click would only
+    produce the "Project is not solveable" dialog.
 
-    roles_by_group: dict[str, set[str]] = {}
-    for role, keys in items:
-        roles_by_group.setdefault(find(min(keys)), set()).add(role)
-    return any({"source", "sink"} <= roles for roles in roles_by_group.values())
+    Mirrors the two functions it stands in for:
+
+    * like :func:`apply_editor_directives`, it drops schematic directives an
+      editor directive overrides (``overrides_designator``) and skips editor
+      directives the re-solve would skip - unsupported roles, a SOURCE with
+      no voltage, a SINK with no current, a SERIES with no positive
+      resistance, or a terminal still on unnamed ``"(none)"`` copper;
+    * like :func:`fypa.altium.loader._analyze_open_loop_rails`, it applies
+      the :mod:`fypa.open_loop` rules - rails joined by series elements but
+      not through return nets, a sink fed by a source (through regulators) -
+      and is true when any sink survives them.
+
+    ``p_net_resolver(ed) -> str | None`` may supply a net name for a free
+    marker whose ``p_net`` is still ``"(none)"`` - the viewer passes its
+    :class:`~fypa.project_file.CopperName` lookup so copper the user named
+    after placing the marker still counts, exactly as the resolve path
+    promotes it.
+    """
+    if not loaded.extracted.enabled_copper_layer_ids():
+        return False
+    items, _ids, OL = _pdn_loop_items(loaded, editor_directives, p_net_resolver)
+    dropped, _rails = OL.analyse(items)
+    return any(it.kind == "sink" and i not in dropped for i, it in enumerate(items))
+
+
+def stranded_ideal_sinks(loaded, editor_directives, *,
+                         p_net_resolver=None) -> dict[str, list[str]]:
+    """Editor SINKs with an ideal return the solve would skip because
+    everything supplying their rail returns through copper (see
+    :data:`fypa.open_loop.NO_RETURN`): ``{directive id: [return nets]}``,
+    the return nets of the rail's supplies (e.g. ``["GND"]``) being the
+    ground to suggest for it. Empty when every ideal-return sink has an
+    ideal-return source on its rail."""
+    items, ids, OL = _pdn_loop_items(loaded, editor_directives, p_net_resolver)
+    dropped, rails = OL.analyse(items)
+    out: dict[str, list[str]] = {}
+    for i, why in dropped.items():
+        if why != OL.NO_RETURN or ids[i] is None:
+            continue
+        rail = rails.of(items[i].inp)
+        gnds: set[str] = set()
+        for it in items:
+            if it.kind in ("source", "regulator") and not it.ideal                     and rails.of(it.out) & rail:
+                gnds |= {str(n) for n in it.ret}
+        out[ids[i]] = sorted(gnds)
+    return out
+
+
+def rail_copper_return(loaded, editor_directives, net: str) -> str | None:
+    """The return net a new SOURCE / SINK marker on ``net`` should use, or
+    ``None`` for an ideal return.
+
+    ``None`` unless the rail already has sources, sinks or regulators and
+    none of them uses an ideal return - then the return net most of them
+    use (``"GND"``): a marker with an ideal return there would be cut off
+    from the rest of the rail's current loop."""
+    from collections import Counter
+
+    if not net or net == _UNNAMED_NET:
+        return None
+    items, _ids, OL = _pdn_loop_items(loaded, editor_directives)
+    rails = OL.Rails(items)
+    rail = rails.of({net.upper()})
+    if not rail:
+        return None
+    seen = Counter()
+    for it in items:
+        if it.kind not in ("source", "sink", "regulator"):
+            continue
+        if not rails.of(it.out | it.inp) & rail:
+            continue
+        if it.ideal:
+            return None
+        seen.update(it.ret)
+    if not seen:
+        return None
+    # Keys are upper-cased; hand back the net's own spelling.
+    key = seen.most_common(1)[0][0]
+    for n in getattr(loaded.extracted, "nets", ()) or ():
+        if (getattr(n, "name", "") or "").upper() == key:
+            return n.name
+    return str(key)
+
+
+# (substring of an apply_copper_names warning, short reason for the summary).
+_COPPER_NAME_SKIP_REASONS: tuple[tuple[str, str], ...] = (
+    ("no unnamed copper on layer", "no unnamed copper on their layer"),
+    ("is not on a NO_NET copper polygon", "anchor not on unnamed copper"),
+    ("is not in the enabled copper stack", "layer not in the copper stack"),
+)
+
+
+def summarize_copper_name_warnings(warnings: list[str]) -> str | None:
+    """One-line summary of :func:`apply_copper_names` skip warnings,
+    counted by reason, or ``None`` when there are none.
+
+    A board's auto-minted ``$NET_xxx`` names routinely include hundreds
+    of isolated no-net pads the solver cannot rename (they carry no
+    current, so skipping them changes nothing). Logging each one buried
+    the rest of the resolve log; callers log this summary instead and
+    keep the per-name lines at DEBUG."""
+    if not warnings:
+        return None
+    counts: dict[str, int] = {}
+    for w in warnings:
+        reason = next((label for key, label in _COPPER_NAME_SKIP_REASONS
+                       if key in w), "other")
+        counts[reason] = counts.get(reason, 0) + 1
+    parts = ", ".join(f"{n} {reason}"
+                      for reason, n in sorted(counts.items(),
+                                              key=lambda kv: -kv[1]))
+    return (f"{len(warnings)} copper name(s) not applied ({parts}); "
+            "run with --debug for the per-name list.")
 
 
 def apply_copper_names(loaded, copper_names) -> list[str]:
@@ -639,7 +1068,7 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
 
     The mutation uses :func:`dataclasses.replace` because
     :class:`~fypa.altium.extract.ExtractedProject` is a frozen
-    dataclass — the result is a brand-new tuple of nets / regions /
+    dataclass - the result is a brand-new tuple of nets / regions /
     tracks / etc., and ``loaded.extracted`` is rebound to it.
     """
     import dataclasses
@@ -679,12 +1108,14 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
     matches: list[tuple[int, _sg.base.BaseGeometry, int]] = []
     enabled = extracted.enabled_copper_layer_ids()
 
+    from fypa.altium.extract import via_connected_layers
     from fypa.altium_geometry import MULTI_LAYER_PAD_LAYER_ID
 
     def _bridge_layers_for_via(v) -> list[int]:
         lo = min(v.layer_start, v.layer_end)
         hi = max(v.layer_start, v.layer_end)
-        return [lid for lid in enabled if lo <= lid <= hi]
+        return via_connected_layers(
+            v, [lid for lid in enabled if lo <= lid <= hi])
 
     def _bridge_layers_for_pad(p) -> list[int]:
         if p.is_through_hole or p.layer_id == MULTI_LAYER_PAD_LAYER_ID:
@@ -721,7 +1152,7 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
     # Single-pass collection of NO_NET primitives across all enabled
     # layers. Building each primitive's shapely polygon ONCE and caching
     # it by primitive id lets the retag step at the end skip the
-    # rebuild — on a Gerber-sourced board with tens of thousands of SBRs
+    # rebuild - on a Gerber-sourced board with tens of thousands of SBRs
     # the rebuild used to be the dominant cost of the resolve.
     t0 = time.monotonic()
     pieces_by_layer: dict[int, list[_sg.base.BaseGeometry]] = {}
@@ -764,7 +1195,7 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
     # entries) goes through a vectorised batch path: one
     # ``shapely.linearrings`` + one ``shapely.polygons`` C call builds all
     # exteriors + holes at once, dropping ~10× the per-instance Python
-    # overhead. SBRs with arc edges fall through to the slow path —
+    # overhead. SBRs with arc edges fall through to the slow path -
     # discretising arcs has to happen per-region anyway.
     import numpy as _np
     import shapely as _shp
@@ -786,7 +1217,7 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
         # One numpy array per ring; concat once. Per-vertex tuple gather
         # is still in Python, but the shapely construction itself is one
         # vectorised C dispatch. The whole batch path is wrapped in
-        # try/except — any shapely / numpy upset (API drift, malformed
+        # try/except - any shapely / numpy upset (API drift, malformed
         # ring, etc.) falls back to the per-region builder so the resolve
         # still completes instead of bubbling up as an opaque crash.
         batch_polys = None
@@ -817,7 +1248,7 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
                 # (exterior + holes) live in the same flat array, the
                 # first occurrence of each index becomes the shell, and
                 # indices must be in increasing order. So: stack
-                # exteriors then holes, then stable-sort by index — the
+                # exteriors then holes, then stable-sort by index - the
                 # exterior of polygon i keeps its position before any
                 # holes that target i. Passing ``holes=`` alongside
                 # ``indices=`` is explicitly disallowed.
@@ -886,7 +1317,7 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
     # electrically-disjoint copper piece, plus an STRtree for fast
     # point-in-polygon queries. Each layer's ``unary_union`` is the
     # dominant cost on a Gerber board (thousands of disjoint pieces per
-    # layer, 16 layers) — shapely 2 releases the GIL inside union_all,
+    # layer, 16 layers) - shapely 2 releases the GIL inside union_all,
     # so we fan out across a thread pool the same way
     # :func:`fypa.altium_geometry._parallel_union_buckets` does.
     t0 = time.monotonic()
@@ -913,7 +1344,7 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
     if big_layers >= 2 and len(pieces_by_layer) >= 2:
         import concurrent.futures
         import os
-        # Cap workers — union_all releases the GIL but still pegs a core
+        # Cap workers - union_all releases the GIL but still pegs a core
         # per task; min(8, cpu_count()) is plenty.
         max_workers = min(8, (os.cpu_count() or 4),
                           len(pieces_by_layer))
@@ -930,7 +1361,7 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
     timings["per-layer union + STRtree"] = time.monotonic() - t0
 
     if not layer_index:
-        # Nothing to rename — every rename will hit the "no unnamed copper"
+        # Nothing to rename - every rename will hit the "no unnamed copper"
         # warning path. Skip the heavy setup.
         for c in copper_names:
             layer_id = int(c.layer_id)
@@ -1050,7 +1481,7 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
     timings["rename closure"] = time.monotonic() - t0
 
     if not matches:
-        # No anchors landed on NO_NET copper — every rename was a no-op
+        # No anchors landed on NO_NET copper - every rename was a no-op
         # (warned above). ``nets`` is still a fresh copy of the original
         # tuple; no replacement needed.
         log.info("apply_copper_names: applied 0, %d warning(s), %.2fs",
@@ -1099,7 +1530,7 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
 
     def _maybe(prim):
         """Retag a NO_NET primitive on a rename layer using the cached
-        polygon — never rebuilds the polygon, never iterates matches."""
+        polygon - never rebuilds the polygon, never iterates matches."""
         if prim.net_index != NO_NET or prim.layer_id not in rename_layers:
             return prim
         poly = prim_poly_cache.get(id(prim))
@@ -1179,7 +1610,7 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
     )
 
     # If the loaded project cached its lazy unioned geometry, it's stale
-    # now — drop the cache so the next access rebuilds against the
+    # now - drop the cache so the next access rebuilds against the
     # renamed primitives.
     loaded.__dict__.pop("geometry", None)
 

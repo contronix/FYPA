@@ -1,6 +1,7 @@
 """Voltage-difference tool, cursor tooltip, via and marker hover probes."""
 from __future__ import annotations
 
+import math
 import time
 import numpy as np
 import shapely.geometry as _sg
@@ -46,20 +47,20 @@ class _ProbeMixin:
     # white line is drawn from there to the live cursor position. The
     # status-bar probe label gains a "Difference = X V" suffix that
     # reports the live cursor's voltage minus the anchor voltage. The
-    # over-copper / mode checks happen exactly once on shift-press — once
+    # over-copper / mode checks happen exactly once on shift-press - once
     # the tool is active, the line tracks the cursor regardless of where
     # it ends up.
 
     def eventFilter(self, obj, event) -> bool:
         """Application-wide hook for Shift press/release. Filter is
         installed on the QApplication so we see modifier-key events
-        regardless of which child widget has focus — required because
+        regardless of which child widget has focus - required because
         Qt only dispatches key events to the focused widget by default,
         and the GL viewer doesn't get focus until the user clicks it.
 
         Auto-repeat suppression keeps a held key from re-anchoring on
         every OS keyboard-repeat tick. The window-deactivate branch is
-        a safety net for Alt-Tab — the user releases Shift in another
+        a safety net for Alt-Tab - the user releases Shift in another
         window, our window never sees the release event, so we treat
         any deactivate while the tool is active as an implicit release.
         """
@@ -75,6 +76,12 @@ class _ProbeMixin:
             # Escape disarms a pending free-marker drop (same as clicking
             # its button again). Consumed so it doesn't close the window.
             self._on_editor_add_marker(self._editor_pending_marker)
+            return True
+        elif (et == QEvent.KeyPress and event.key() == Qt.Key_Escape
+              and not event.isAutoRepeat() and self.isActiveWindow()
+              and getattr(self, "_whatif_punch_armed", False)):
+            # Escape stops What-If via punching (same as its button).
+            self._whatif_punch_disarm()
             return True
         elif (et == QEvent.KeyPress and event.key() == Qt.Key_Escape
               and not event.isAutoRepeat() and self.isActiveWindow()
@@ -112,12 +119,14 @@ class _ProbeMixin:
             self._position_scale_overlay()
             self._position_editor_overlays()
             self._position_editor_panel()
+            self._position_whatif_banner()
+            self._position_view_mode_tag()
         return False
 
     def _position_scale_overlay(self) -> None:
         """Pin the heatmap colour-scale strip to the GL viewer's
         bottom-left corner. Safe to call before the overlay / viewer
-        exist (no-op) — wired to every GL-viewer resize via
+        exist (no-op) - wired to every GL-viewer resize via
         :meth:`eventFilter`."""
         bar = getattr(self, "_scale_overlay", None)
         gl = getattr(self, "_gl_viewer", None)
@@ -128,11 +137,53 @@ class _ProbeMixin:
         bar.move(margin, max(margin, y))
         bar.raise_()
 
+    def _apply_view_mode_tag_theme(self) -> None:
+        """Pin the 3D view tag's colours to the active theme (re-run on a
+        theme switch by :meth:`_refresh_inline_theme`)."""
+        tag = getattr(self, "_view_mode_tag", None)
+        if tag is None:
+            return
+        t = _T()
+        tag.setStyleSheet(
+            f"QLabel {{ color: {t['fg']}; background-color: {t['bg']};"
+            f" border: 1px solid {t['accent']}; border-radius: 4px;"
+            f" padding: 3px 8px; font-size: 8pt; }}"
+        )
+        tag.adjustSize()
+        self._position_view_mode_tag()
+
+    def _position_view_mode_tag(self) -> None:
+        """Show the 3D view tag in 3D mode only, pinned to the GL viewer's
+        bottom-right corner and kept left of the right-hand panel while
+        that is open. Safe before the widgets exist (no-op); wired to every
+        GL-viewer resize via :meth:`eventFilter` and to the 2D / 3D
+        toggle."""
+        tag = getattr(self, "_view_mode_tag", None)
+        gl = getattr(self, "_gl_viewer", None)
+        box = getattr(self, "view_3d_box", None)
+        if tag is None or gl is None or box is None:
+            return
+        if not box.isChecked():
+            tag.hide()
+            return
+        margin = 12
+        panel = getattr(self, "_editor_panel", None)
+        right = gl.width()
+        if panel is not None and panel.isVisible():
+            right -= panel.width()
+        handle = getattr(self, "_editor_panel_toggle_btn", None)
+        if handle is not None and handle.isVisible():
+            right -= handle.width()
+        tag.move(max(margin, right - tag.width() - margin),
+                 max(margin, gl.height() - tag.height() - margin))
+        tag.show()
+        tag.raise_()
+
     def _position_editor_panel(self) -> None:
         """Pin the right-hand editor / copper-properties panel to the GL
         viewer's right edge, full height (minus margins). The panel is a
         child of the GL viewer so it floats over the viewport rather than
-        consuming layout space — that keeps the visible copper from
+        consuming layout space - that keeps the visible copper from
         shifting sideways when the panel appears / disappears. Wired to
         every GL-viewer resize via :meth:`eventFilter`.
 
@@ -160,10 +211,31 @@ class _ProbeMixin:
         panel.setFixedHeight(max(h, 50))
         panel.move(gl.width() - w - margin, margin)
         panel.raise_()
-        gl.set_legend_right_inset(float(w) if panel.isVisible() else 0.0)
+        # Editor mode: the panel is always wanted, so its visibility is just
+        # the collapse state, and the collapse handle rides its left edge
+        # (or the viewport's right edge while collapsed). Viewer mode leaves
+        # visibility to the copper selection and has no handle.
+        handle = getattr(self, "_editor_panel_toggle_btn", None)
+        handle_w = 0
+        if handle is not None:
+            editing = bool(getattr(self, "_editor_mode", False))
+            collapsed = bool(getattr(self, "_editor_panel_collapsed", False))
+            if editing:
+                panel.setVisible(not collapsed)
+                handle_w = handle.width()
+                handle.setCollapsed(collapsed)
+                handle.setFixedHeight(max(h, 50))
+                handle.move(
+                    gl.width() - margin - handle_w - (0 if collapsed else w),
+                    margin)
+                handle.raise_()
+            handle.setVisible(editing)
+        gl.set_legend_right_inset(
+            float(handle_w + (w if panel.isVisible() else 0)))
+        self._position_view_mode_tag()
 
     def _on_spacemouse_fit(self) -> None:
-        """SpaceMouse menu / fit button — frame board or reset 3D view."""
+        """SpaceMouse menu / fit button - frame board or reset 3D view."""
         self._fit_board_to_view()
 
     def closeEvent(self, event) -> None:
@@ -172,6 +244,11 @@ class _ProbeMixin:
         Python object."""
         if getattr(self, "_spacemouse", None) is not None:
             self._spacemouse.shutdown()
+        # Write a setup edit still waiting to be saved beside the design.
+        from fypa.viewer.setup_restore import flush_setup_save
+        flush_setup_save(self)
+        # Stop the background copper workers and release the copper data.
+        self._shutdown_copper_layers()
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
@@ -183,7 +260,7 @@ class _ProbeMixin:
             return
         # 2D only. In 3D the anchor would sit on a specific layer's z
         # plane but the cursor's "current voltage" comes from a ray-pick
-        # that can land on a different layer — the resulting difference
+        # that can land on a different layer - the resulting difference
         # would mix two unrelated readings.
         if self.view_3d_box.isChecked():
             return
@@ -227,10 +304,10 @@ class _ProbeMixin:
         if is_3d:
             hit = self._probe_at_point_3d(x_px, y_px)
             if hit is not None:
-                v, lp = hit
-                z = self._layer_z_for(lp.get("physical", ""))
-                wx, wy = self._gl_viewer.screen_to_world_at_z(x_px, y_px, z)
-                return float(v), (wx, wy)
+                # The picker's hit point (on the relief surface when the
+                # relief view is on, else on the layer plane).
+                wx, wy = self._last_probe_3d_xy
+                return float(hit[0]), (wx, wy)
             stub_hit = self._probe_at_stub_3d(x_px, y_px)
             if stub_hit is not None and stub_hit[0] is not None:
                 phys = stub_hit[1].get("physical", "")
@@ -278,7 +355,7 @@ class _ProbeMixin:
         flood the CPU. Skipped during drag (the GLMeshViewer is panning,
         so probe values would be meaningless mid-drag anyway).
 
-        2D mode: the signal's (world_x, world_y) is the answer — walk the
+        2D mode: the signal's (world_x, world_y) is the answer - walk the
         cached probe list top-first and report the first layer whose
         copper covers it. 3D mode: a single screen pixel maps to a whole
         camera ray, so the same pixel hits different (x, y) at each
@@ -293,7 +370,7 @@ class _ProbeMixin:
             self._hide_cursor_tooltip()
             return
         now = time.monotonic()
-        # Use the tighter throttle while the cursor tooltip is on — it
+        # Use the tighter throttle while the cursor tooltip is on - it
         # visibly tracks the mouse, so any stutter is jarring. The bottom
         # probe label is more forgiving, so the default 30 Hz is fine.
         throttle = (CURSOR_TOOLTIP_THROTTLE_S
@@ -302,7 +379,7 @@ class _ProbeMixin:
         if now - self._last_probe_at < throttle:
             return
         self._last_probe_at = now
-        # Nothing to probe at all — no FEM rail and no visible physical
+        # Nothing to probe at all - no FEM rail and no visible physical
         # copper. Keep the initial-state hint rather than reporting
         # "(no copper)" over a blank viewport.
         has_visible_all_copper = (
@@ -319,10 +396,7 @@ class _ProbeMixin:
             px, py = self._gl_viewer.last_hover_pixel()
             hit = self._probe_at_point_3d(px, py)
             if hit is not None:
-                _, lp = hit
-                z = self._layer_z_for(lp.get("physical", ""))
-                world_x, world_y = self._gl_viewer.screen_to_world_at_z(
-                    px, py, z)
+                world_x, world_y = self._last_probe_3d_xy
         elif self._layer_probes:
             hit = self._probe_at_point(world_x, world_y)
         if hit is None:
@@ -335,14 +409,21 @@ class _ProbeMixin:
                 stub_hit = self._probe_at_stub_3d(px_, py_)
             else:
                 stub_hit = self._probe_at_stub(world_x, world_y)
-            via_row = self._pick_hovered_via(world_x, world_y)
-            via_part = (self._format_via_hover_text(via_row)
-                        if via_row is not None else "")
+            via_row, via_part = self._via_hover_part(world_x, world_y)
             marker_row = self._pick_hovered_marker(world_x, world_y)
             marker_part = (self._format_marker_hover_text(marker_row)
                            if marker_row is not None else "")
             if stub_hit is not None:
                 v_stub, stub_info = stub_hit
+                sx, sy = world_x, world_y
+                if is_3d and stub_info.get("physical"):
+                    # The stub was hit on its own layer's plane, not the
+                    # screen-plane point the signal reported.
+                    sx, sy = self._gl_viewer.screen_to_world_at_z(
+                        px_, py_, self._gl_viewer.relief_flat_z(
+                            self._layer_z_for(stub_info["physical"])))
+                stub_info = self._with_original_net(stub_info, sx, sy)
+                stub_hit = (v_stub, stub_info)
                 net_part = (f"   Net = {stub_info['net']}"
                             if stub_info.get("net") else "")
                 layer_part = (f"   Layer = {stub_info['physical']}"
@@ -375,13 +456,14 @@ class _ProbeMixin:
                 bare_hit["is_bare"] = True
                 # An unnamed copper polygon the user has renamed in
                 # editor mode reports the new name with a "[pending
-                # resolve]" suffix until the next Resolve actually
+                # solve]" suffix until the next Solve actually
                 # rebuilds the solution against the renamed net.
                 if bare_hit.get("net") == "(none)":
                     c = self._copper_name_at(
                         world_x, world_y, bare_hit.get("layer_id"))
                     if c is not None:
-                        bare_hit["net"] = f"{c.name}  [pending resolve]"
+                        bare_hit["net"] = f"{c.name}  [pending solve]"
+                bare_hit = self._with_original_net(bare_hit, world_x, world_y)
                 net_part = (f"   Net = {bare_hit['net']}"
                             if bare_hit.get("net") else "")
                 layer_part = (f"   Layer = {bare_hit['physical']}"
@@ -402,19 +484,19 @@ class _ProbeMixin:
                 world_x, world_y, None,
             )
             self.probe_label_widget.setText(
-                f"x = {world_x:>8.3f} mm   y = {world_y:>8.3f} mm   "
-                f"(no copper at this point){via_part}{marker_part}{diff_part}"
+                f"x = {world_x:>8.3f} mm   y = {world_y:>8.3f} mm"
+                f"{via_part}{marker_part}{diff_part}"
             )
             self._update_cursor_tooltip(None, via_row=via_row,
                                         marker_row=marker_row)
             return
         v_float, lp = hit
+        # A copy: ``lp`` is the cached layer probe and must keep its name.
+        lp = self._with_original_net(lp, world_x, world_y)
         net_part = f"   Net = {lp['net']}" if lp.get("net") else ""
         layer_part = (f"   Layer = {lp['physical']}"
                       if lp.get("physical") else "")
-        via_row = self._pick_hovered_via(world_x, world_y)
-        via_part = (self._format_via_hover_text(via_row)
-                    if via_row is not None else "")
+        via_row, via_part = self._via_hover_part(world_x, world_y)
         marker_row = self._pick_hovered_marker(world_x, world_y)
         marker_part = (self._format_marker_hover_text(marker_row)
                        if marker_row is not None else "")
@@ -428,6 +510,132 @@ class _ProbeMixin:
         )
         self._update_cursor_tooltip((v_float, lp), via_row=via_row,
                                     marker_row=marker_row)
+
+    # --- Original net of merged copper -------------------------------------
+    #
+    # The low-Ω merge folds a net into another before the solve (HS_SNS into
+    # +12V through R80, R1, R2), after which all its copper reports the
+    # surviving name. ``metadata["premerged_copper"]`` keeps that copper's
+    # outline under the original name; the hover uses it to say
+    # "Net = +12V (HS_SNS)" so a shorted rail is not mistaken for its own.
+
+    def _premerged_index(self):
+        """``({layer_id: (STRtree, [(polygon, CANONICAL, original)])},
+        {layer_id: [(CANONICAL, original)]})`` built once per metadata."""
+        recs = (self.metadata or {}).get("premerged_copper") or []
+        cache = getattr(self, "_premerged_cache", None)
+        if cache is not None and cache[0] is recs:
+            return cache[1]
+        import shapely
+        polys_by_layer: dict[int, list] = {}
+        whole: dict[int, list] = {}
+        for rec in recs:
+            lid = rec.get("layer_id")
+            canon = str(rec.get("canonical") or "").upper()
+            orig = rec.get("net")
+            if not orig:
+                continue
+            if rec.get("whole_layer"):
+                whole.setdefault(lid, []).append((canon, orig))
+                continue
+            for poly in rec.get("polygons") or []:
+                try:
+                    shp = _sg.Polygon(poly["exterior"],
+                                      list(poly.get("holes") or []))
+                except Exception:
+                    continue
+                if not shp.is_empty:
+                    polys_by_layer.setdefault(lid, []).append(
+                        (shp, canon, orig))
+        index = {lid: (shapely.STRtree([s for s, _c, _o in items]), items)
+                 for lid, items in polys_by_layer.items()}
+        result = (index, whole)
+        self._premerged_cache = (recs, result)
+        return result
+
+    def _original_net_at(self, net: str | None, physical: str | None,
+                         x: float, y: float,
+                         layer_id: int | None = None) -> str | None:
+        """Original name(s) of merged copper under (x, y) on this layer, or
+        ``None`` when the copper there always was ``net``."""
+        if not net or not (self.metadata or {}).get("premerged_copper"):
+            return None
+        if layer_id is None:
+            layer_id = getattr(self, "_phys_name_to_layer_id", {}).get(physical)
+        if layer_id is None:
+            return None
+        index, whole = self._premerged_index()
+        found: list[str] = []
+        entry = index.get(layer_id)
+        if entry is not None:
+            tree, items = entry
+            try:
+                hits = tree.query(_sg.Point(x, y), predicate="intersects")
+            except Exception:
+                hits = ()
+            for i in sorted(int(h) for h in hits):
+                orig = items[i][2]
+                if orig not in found:
+                    found.append(orig)
+        if not found:
+            # An internal plane flooded by a merged-away net: the whole
+            # sheet was that net, but only where the hover is on the plane's
+            # own (now canonical) net - not on another net's pad in it.
+            want = net.upper()
+            for canon, orig in whole.get(layer_id, ()):
+                if canon == want and orig not in found:
+                    found.append(orig)
+        found = [o for o in found if o != net]
+        return ", ".join(found) or None
+
+    def _with_original_net(self, info: dict, x: float, y: float) -> dict:
+        """``info`` with its net label annotated for what the bare net name
+        hides:
+
+        * "+12V (HS_SNS)" when the copper at (x, y) belonged to a net the
+          low-Ω merge folded away;
+        * "… joined to +12V via Q4 (unsolved)" when a part set up as SERIES
+          (e.g. a FET modelled as on) joins this net to another but no solve
+          has included it yet.
+
+        ``info`` itself is never modified (it may be a cached layer probe)."""
+        net = info.get("net")
+        try:
+            orig = self._original_net_at(
+                net, info.get("physical"), x, y, info.get("layer_id"))
+        except Exception:
+            orig = None
+        try:
+            joined = self._pending_join_note(net)
+        except Exception:
+            joined = ""
+        if not orig and not joined:
+            return info
+        label = f"{net} ({orig})" if orig else str(net)
+        out = dict(info)
+        out["net"] = label + joined
+        return out
+
+    def _pending_join_note(self, net: str | None) -> str:
+        """"   joined to +12V via Q4 (unsolved)" for every unsolved SERIES part
+        with a side on ``net`` (see ``_pending_series_directives``)."""
+        if not net:
+            return ""
+        pending = getattr(self, "_pending_series_directives", None)
+        if pending is None:
+            return ""
+        key = str(net).strip().upper()
+        notes = []
+        for d in pending():
+            p, n = d.p_net.strip().upper(), d.n_net.strip().upper()
+            if key == p:
+                other = d.n_net
+            elif key == n:
+                other = d.p_net
+            else:
+                continue
+            notes.append(f"joined to {other} via {d.designator} (unsolved)")
+        return ("   " + "; ".join(notes)) if notes else ""
 
     def _on_cursor_tooltip_toggled(self, checked: bool) -> None:
         """Hide the tooltip when turned off; immediately show it at the
@@ -457,7 +665,7 @@ class _ProbeMixin:
     #
     # Qt's QToolTip has built-in re-use / debouncing logic that makes
     # showText calls stutter when the content barely changes from one
-    # frame to the next — the tooltip "sticks" instead of tracking the
+    # frame to the next - the tooltip "sticks" instead of tracking the
     # cursor. We sidestep that entirely by drawing our own frameless
     # label that we move() ourselves every hover event.
 
@@ -489,13 +697,13 @@ class _ProbeMixin:
 
         ``via_row`` is the Vias-tab row dict for the via under the
         cursor, or ``None``. When non-None, the tooltip appends per-via
-        current / voltage lines — and stays visible even when ``hit`` is
+        current / voltage lines - and stays visible even when ``hit`` is
         ``None`` (e.g. in 3D when the user is hovering a via barrel
         between visible copper layers, where there is no per-pixel
         copper probe to drive the rest of the tooltip).
 
         ``marker_row`` is the SOURCE/SINK marker row under the cursor,
-        or ``None``. Same any-of-three rule applies — the tooltip stays
+        or ``None``. Same any-of-three rule applies - the tooltip stays
         visible while the user is parked on a marker, even when not
         over copper."""
         if not self.cursor_tooltip_box.isChecked() \
@@ -506,7 +714,7 @@ class _ProbeMixin:
         if hit is not None:
             v_float, lp = hit
             if lp.get("is_bare"):
-                # Non-rail copper from the all-copper overlay — no FEM
+                # Non-rail copper from the all-copper overlay - no FEM
                 # solve runs here, so just name the net / layer.
                 pass
             elif lp.get("is_stub"):
@@ -543,8 +751,8 @@ class _ProbeMixin:
 
         Built lazily on first cursor hover (not at render time) so a rail
         toggle never pays for it. :class:`_FastTriSampler` builds in
-        ~50–150 ms even on a 300k-triangle GND plane — its predecessor,
-        ``LinearTriInterpolator``, took 3–10 s and froze the GUI for
+        ~50-150 ms even on a 300k-triangle GND plane - its predecessor,
+        ``LinearTriInterpolator``, took 3-10 s and froze the GUI for
         several seconds the first time the cursor crossed a heavy plane.
         The result is written back to the ``_layer_cache`` entry (via
         ``_cache_key``) so subsequent renders of the same (layer, mode)
@@ -583,8 +791,17 @@ class _ProbeMixin:
                     continue
             except Exception:
                 continue
+            # Built (and cached) before the hidden-section test, which
+            # reuses it to find the triangle under the cursor.
             interp = self._ensure_interpolator(lp)
             if interp is None:
+                continue
+            if self._in_hidden_section(lp, x, y):
+                continue
+            # Editor net focus draws this rail at alpha 0 - it must not
+            # catch the click / hover meant for the focused net below.
+            if self._focus_blocks_pick(lp.get("net"), x, y,
+                                       lp.get("layer_id")):
                 continue
             sample = interp(x, y)
             try:
@@ -610,36 +827,181 @@ class _ProbeMixin:
         covers the intersection point. Compensates for perspective so the
         cursor lands on the copper the user is actually looking at,
         regardless of camera angle / vertical-exaggeration."""
+        self._last_probe_3d_xy = None
         if not self._layer_probes:
             return None
+        gl = self._gl_viewer
+        relief_span = gl.relief_z_span()
+        if relief_span <= 0.0:
+            # Flat layers: the top-first walk is also nearest-first.
+            for lp in self._layer_probes:
+                if lp.get("prepared_shape") is None:
+                    continue
+                z = self._layer_z_for(lp.get("physical", ""))
+                wx, wy = gl.screen_to_world_at_z(x_px, y_px, z)
+                v = self._sample_layer_probe(lp, wx, wy)
+                if v is None:
+                    continue
+                self._last_probe_3d_xy = (wx, wy)
+                return v, lp
+            return None
+        # Relief: a lower layer can be drawn above a higher one (always
+        # possible in the ignoring-layers relief, and where a lower layer's
+        # value is higher in the per-layer one), so stackup order no longer
+        # says what the cursor is on. Pick every layer's surface and keep
+        # the hit nearest the camera, compared in drawn (exaggerated) space.
+        cam_x, cam_y, cam_z = gl._camera_position()
+        exag = gl.vertical_exaggeration()
+        best = None
         for lp in self._layer_probes:
-            prepped = lp.get("prepared_shape")
-            if prepped is None:
+            if lp.get("prepared_shape") is None:
                 continue
-            phys = lp.get("physical", "")
-            z = self._layer_z_for(phys)
+            base = gl.relief_layer_z(self._layer_z_for(lp.get("physical", "")))
+            found = self._relief_ray_hit(lp, x_px, y_px, base, relief_span)
+            if found is None:
+                continue
+            v, wx, wy, wz = found
+            d2 = ((wx - cam_x) ** 2 + (wy - cam_y) ** 2
+                  + (wz * exag - cam_z) ** 2)
+            if best is None or d2 < best[0]:
+                best = (d2, v, lp, wx, wy)
+        if best is None:
+            return None
+        _, v, lp, wx, wy = best
+        self._last_probe_3d_xy = (wx, wy)
+        return v, lp
+
+    @staticmethod
+    def _in_hidden_section(lp: dict, x: float, y: float) -> bool:
+        """True when (x, y) is on a triangle of a shorted section that the
+        Rails control has switched off (see ``tri_keep`` in
+        ``_build_rail_arrays``) - the copper there is not drawn.
+
+        The triangle is found with the layer's :class:`_FastTriSampler`
+        (built by :meth:`_ensure_interpolator`, normally before this is
+        called), never ``Triangulation.get_trifinder()``: matplotlib's
+        trapezoid map takes seconds per large plane, and the first hover
+        after hiding part of a merged rail froze the GUI building one per
+        layer."""
+        keep = lp.get("tri_keep")
+        tri = lp.get("triangulation")
+        if keep is None or tri is None:
+            return False
+        try:
+            finder = lp.get("interpolator")
+            if not hasattr(finder, "locate"):
+                values = lp.get("values")
+                if values is None:
+                    # Location only - don't cache a zero field as the
+                    # layer's sampler.
+                    finder = _FastTriSampler(tri, np.zeros(len(tri.x)))
+                else:
+                    finder = lp["interpolator"] = _FastTriSampler(
+                        tri, values)
+            ti = int(finder.locate(x, y))
+        except Exception:
+            return False
+        return 0 <= ti < keep.size and not bool(keep[ti])
+
+    def _sample_layer_probe(self, lp: dict, x: float, y: float
+                            ) -> float | None:
+        """Heatmap value of one layer probe at (x, y) in display units (the
+        probe's stored Voltage-Drop / source-reference shift applied, as in
+        :meth:`_probe_at_point`), or ``None`` off its copper."""
+        prepped = lp.get("prepared_shape")
+        if prepped is None:
+            return None
+        try:
+            if not prepped.contains(_sg.Point(x, y)):
+                return None
+        except Exception:
+            return None
+        interp = self._ensure_interpolator(lp)
+        if interp is None:
+            return None
+        if self._in_hidden_section(lp, x, y):
+            return None
+        sample = interp(x, y)
+        try:
+            if hasattr(sample, "mask") and \
+                    bool(np.ma.getmaskarray(sample).item()):
+                return None
+            v = float(sample)
+        except (TypeError, ValueError):
+            return None
+        if not np.isfinite(v):
+            return None
+        return v - float(lp.get("value_offset", 0.0))
+
+    # Ray-march resolution for the relief-view hover pick: steps down the
+    # relief's z range, then bisection steps on the bracketing interval.
+    _RELIEF_PICK_STEPS: int = 32
+    _RELIEF_PICK_BISECT: int = 12
+    # Max sideways ray travel per march step, and the step cap that bounds
+    # the hover cost on extreme grazing views.
+    _RELIEF_PICK_MAX_XY_STEP_MM: float = 0.05
+    _RELIEF_PICK_MAX_STEPS: int = 600
+
+    def _relief_ray_hit(self, lp: dict, x_px: float, y_px: float,
+                        z_base: float, span: float
+                        ) -> tuple[float, float, float, float] | None:
+        """Intersect the cursor ray with one layer's relief surface
+        ``z = z_base + lift(value(x, y))``.
+
+        Parameterised by z (the ray's (x, y) at a given z comes from
+        :meth:`screen_to_world_at_z`): march from the top of the relief
+        range (``z_base + span``, which every surface point is at or
+        below) down to ``z_base`` and take the first step where the ray
+        is at or below the surface over copper, then bisect that bracket.
+        Marching from the top makes this the nearest crossing from the
+        camera, so a ridge in front correctly occludes the slope behind.
+        Returns ``(value, x, y, z)`` (z pre-exaggeration) or ``None`` if
+        the ray misses the copper.
+        """
+        def _gap(z: float):
             wx, wy = self._gl_viewer.screen_to_world_at_z(x_px, y_px, z)
-            try:
-                if not prepped.contains(_sg.Point(wx, wy)):
-                    continue
-            except Exception:
+            v = self._sample_layer_probe(lp, wx, wy)
+            if v is None:
+                return None, None, wx, wy
+            return z - (z_base + self._relief_lift_for_value(v)), v, wx, wy
+
+        # Step count: at least _RELIEF_PICK_STEPS, but also enough that the
+        # ray moves no more than _RELIEF_PICK_MAX_XY_STEP_MM sideways per
+        # step - on an oblique view a coarse march would hop clean over a
+        # narrow trace (or a needle-thin spike) and miss it entirely.
+        z_hi = z_base + span
+        x_top, y_top = self._gl_viewer.screen_to_world_at_z(x_px, y_px, z_hi)
+        x_bot, y_bot = self._gl_viewer.screen_to_world_at_z(x_px, y_px,
+                                                              z_base)
+        travel = math.hypot(x_top - x_bot, y_top - y_bot)
+        steps = self._RELIEF_PICK_STEPS
+        if math.isfinite(travel):
+            steps = max(steps, min(
+                self._RELIEF_PICK_MAX_STEPS,
+                int(math.ceil(travel / self._RELIEF_PICK_MAX_XY_STEP_MM))))
+        prev_z = z_hi
+        for i in range(steps + 1):
+            z = z_hi - span * i / steps
+            gap, v, wx, wy = _gap(z)
+            if gap is None:
+                prev_z = z
                 continue
-            interp = self._ensure_interpolator(lp)
-            if interp is None:
+            if gap > 0.0:
+                prev_z = z
                 continue
-            sample = interp(wx, wy)
-            try:
-                if hasattr(sample, "mask") and \
-                        bool(np.ma.getmaskarray(sample).item()):
-                    continue
-                v = float(sample)
-            except (TypeError, ValueError):
-                continue
-            if not np.isfinite(v):
-                continue
-            # Apply the probe's stored Voltage-Drop / source-reference shift so
-            # the hover readout matches the shifted heatmap (see _probe_at_point).
-            return v - float(lp.get("value_offset", 0.0)), lp
+            # Crossing between prev_z (above / off copper) and z (on or
+            # below the surface). Bisect, keeping the low end on copper.
+            lo_z, hi_z = z, prev_z
+            best = (v, wx, wy, z)
+            for _ in range(self._RELIEF_PICK_BISECT):
+                mid = 0.5 * (lo_z + hi_z)
+                g, mv, mx, my = _gap(mid)
+                if g is not None and g <= 0.0:
+                    lo_z = mid
+                    best = (mv, mx, my, mid)
+                else:
+                    hi_z = mid
+            return best
         return None
 
     # --- Via hover probe ----------------------------------------------------
@@ -655,7 +1017,7 @@ class _ProbeMixin:
 
         ``z_tops`` / ``z_bots`` come from the via's full ``layer_start``
         → ``layer_end`` metadata span, NOT the sampled-layer span in the
-        Vias-tab row — so when the user hovers a section of barrel that
+        Vias-tab row - so when the user hovers a section of barrel that
         crosses a layer without copper on this net, the 3D ray test
         still hits.
         """
@@ -756,15 +1118,42 @@ class _ProbeMixin:
         dict for the picked via (the same shape :meth:`_compute_via_report`
         produces), or ``None`` when the cursor isn't over any via."""
         if self.view_3d_box.isChecked():
+            # Relief view: barrels aren't drawn, except in Via Current mode,
+            # where each via carries a pole (_push_via_cylinders) - hover
+            # that. Nothing to hover otherwise.
+            if self._gl_viewer.relief_z_span() > 0.0:
+                return self._pick_via_pole()
             return self._pick_hovered_via_3d()
         return self._pick_hovered_via_2d(world_x, world_y)
 
     def _via_hover_info(self, world_x: float, world_y: float) -> str:
-        """Bottom-bar suffix for the picked via, or empty string."""
+        """Bottom-bar suffix for the via under the cursor, or ``""``."""
+        return self._via_hover_part(world_x, world_y)[1]
+
+    def _via_hover_part(self, world_x: float, world_y: float
+                        ) -> tuple[dict | None, str]:
+        """``(via_row, suffix)`` for the bottom bar - the hover handlers'
+        one entry point for vias. ``via_row`` is the board via picked (for
+        the cursor tooltip), else ``None``.
+
+        A What-If punched via isn't in the result on screen in the base
+        and Difference views, so it is checked too
+        (:meth:`_whatif_added_via_hover`): its size and span, and in the
+        Difference view its what-if current - reported when it sits closer
+        to the cursor than any board via."""
         row = self._pick_hovered_via(world_x, world_y)
+        added_hit = getattr(self, "_whatif_added_via_hover", None)
+        added = added_hit(world_x, world_y) if added_hit else None
+        if added is not None:
+            if row is None:
+                return None, added[1]
+            d2 = ((float(row["x_mm"]) - world_x) ** 2
+                  + (float(row["y_mm"]) - world_y) ** 2)
+            if added[0] < d2:
+                return None, added[1]
         if row is None:
-            return ""
-        return self._format_via_hover_text(row)
+            return None, ""
+        return row, self._format_via_hover_text(row)
 
     def _pick_hovered_via_2d(self, world_x: float,
                               world_y: float) -> dict | None:
@@ -790,7 +1179,7 @@ class _ProbeMixin:
 
         Why this is needed: a vertical via barrel viewed from an oblique
         camera lands well off the (x, y) you get by unprojecting the
-        cursor at any single z — the cursor on the side of the barrel
+        cursor at any single z - the cursor on the side of the barrel
         sits at one z while the via's footprint is at another. The
         2D-style ``(wx - vx)² + (wy - vy)² < r²`` check therefore misses.
         Instead we project each via's top and bottom endpoints to
@@ -799,14 +1188,54 @@ class _ProbeMixin:
         via's projected radius.
 
         Vectorised over all vias with one MVP build + a handful of
-        batched matrix multiplies per hover — cheap enough at 30 Hz
+        batched matrix multiplies per hover - cheap enough at 30 Hz
         even on a 3 000-via board."""
         idx = self._get_or_build_via_hover_index()
         if idx is None:
             return None
-        xs = idx["xs"]; ys = idx["ys"]
-        radii = idx["radii"]; rows = idx["rows"]
-        z_tops = idx["z_tops"]; z_bots = idx["z_bots"]
+        best = self._pick_vertical_segment_3d(
+            idx["xs"], idx["ys"], idx["z_tops"], idx["z_bots"], idx["radii"])
+        return None if best is None else idx["rows"][best]
+
+    # Hover slack (px) around a relief pole: far out, a pole is drawn as
+    # its 1 px centre line, which a strict radius test would never hit.
+    _VIA_POLE_PICK_MIN_PX: float = 4.0
+
+    def _pick_via_pole(self) -> dict | None:
+        """Relief-view (Via Current) probe: the via whose pole - or, in the
+        per-layer relief, the barrel under it - is under the cursor. Uses
+        the pole geometry the last :meth:`_push_via_cylinders` drew
+        (``_via_pole_pick``) and returns the via's Vias-tab row, as the
+        flat 3D pick does. ``None`` when no poles are drawn."""
+        poles = getattr(self, "_via_pole_pick", None)
+        if not poles or poles["xs"].size == 0:
+            return None
+        best = self._pick_vertical_segment_3d(
+            poles["xs"], poles["ys"], poles["z_tips"], poles["z_lows"],
+            poles["radii"], min_px=self._VIA_POLE_PICK_MIN_PX)
+        if best is None:
+            return None
+        idx = self._get_or_build_via_hover_index()
+        if idx is None:
+            return None
+        rows_by_key = idx.get("rows_by_key")
+        if rows_by_key is None:
+            rows_by_key = idx["rows_by_key"] = {
+                (r.get("net", ""), round(float(r["x_mm"]), 6),
+                 round(float(r["y_mm"]), 6)): r
+                for r in idx["rows"]}
+        net, x, y = poles["keys"][best]
+        return rows_by_key.get((net, round(x, 6), round(y, 6)))
+
+    def _pick_vertical_segment_3d(
+        self, xs: np.ndarray, ys: np.ndarray, z_tops: np.ndarray,
+        z_bots: np.ndarray, radii: np.ndarray, *, min_px: float = 0.0,
+    ) -> int | None:
+        """Index of the vertical cylinder (``xs``, ``ys`` from ``z_tops``
+        to ``z_bots``, pre-exaggeration z) under the last hover pixel, or
+        ``None``: the cursor's screen distance to each projected axis
+        against the projected radius, floored at ``min_px``. The closest
+        axis wins."""
         n = xs.size
         if n == 0:
             return None
@@ -854,6 +1283,8 @@ class _ProbeMixin:
             np.hypot(sx_rx - sx_c, sy_rx - sy_c),
             np.hypot(sx_ry - sx_c, sy_ry - sy_c),
         )
+        if min_px > 0.0:
+            screen_r = np.maximum(screen_r, min_px)
 
         # Cursor-to-segment distance for each via cylinder.
         dx_seg = sx_b - sx_t
@@ -872,21 +1303,20 @@ class _ProbeMixin:
         if not inside.any():
             return None
         candidates = np.where(inside)[0]
-        best = int(candidates[np.argmin(d2[candidates])])
-        return rows[best]
+        return int(candidates[np.argmin(d2[candidates])])
 
     # --- SOURCE / SINK marker hover ---------------------------------------
     #
     # When the cursor is over a SOURCE or SINK marker the bottom probe label
     # gets a suffix naming the directive and the current it sources/sinks.
     # SINK current = the prescribed load (directive value). SOURCE current
-    # has no prescribed value — derive it from steady-state KCL on the rail
+    # has no prescribed value - derive it from steady-state KCL on the rail
     # group as the sum of all SINK loads on the same rail.
 
     def _directive_current_for_hover(self, d: dict) -> float | None:
         """Current to report for a directive marker, or None if unknown.
         SINK: the prescribed load. SOURCE: sum of SINK loads on its rail
-        group (KCL — what the source must deliver under DC steady state)."""
+        group (KCL - what the source must deliver under DC steady state)."""
         role = d.get("role")
         if role == "SINK":
             try:
@@ -930,7 +1360,7 @@ class _ProbeMixin:
         return total if any_found else None
 
     def _rail_sink_load(self, rail_members: set[str]) -> tuple[float, bool]:
-        """Sum of every SINK load coupling into ``rail_members`` — solved
+        """Sum of every SINK load coupling into ``rail_members`` - solved
         schematic directives plus pending editor directives. A schematic
         SINK is dropped when an editor directive overrides its designator,
         and an editor-originated one is dropped from the solved side
@@ -951,7 +1381,7 @@ class _ProbeMixin:
             # directives, and the project still holds it as a live editor
             # directive. The editor loop below owns it, so counting it here
             # too doubles the reported rail load. Only skip when that loop
-            # will actually run — a solve bundle opened without a project
+            # will actually run - a solve bundle opened without a project
             # would otherwise lose its editor-placed sinks entirely.
             if (self._project is not None
                     and other.get("schdoc") == _EDITOR_SCHDOC):
@@ -990,7 +1420,7 @@ class _ProbeMixin:
                 if d.overrides_designator}
 
     def _editor_directive_current(self, d) -> float | None:
-        """Hover current for an :class:`EditorDirective` — the prescribed
+        """Hover current for an :class:`EditorDirective` - the prescribed
         load for a SINK, or the KCL rail-load sum for a SOURCE (same basis
         as :meth:`_directive_current_for_hover` uses for solved markers)."""
         if d.role == "SINK":
@@ -1013,7 +1443,7 @@ class _ProbeMixin:
             if d.role not in ("SOURCE", "SINK"):
                 continue
             if not self._directive_rail_visible(d):
-                continue   # marker's rail is hidden — keep hover in step
+                continue   # marker's rail is hidden - keep hover in step
             total = self._editor_directive_current(d)
             label = d.designator or d.id or ""
             size_px = int(self._ROLE_MARKER_STYLE[d.role]["size"]) + 4
@@ -1095,7 +1525,7 @@ class _ProbeMixin:
         if the cursor is inside its hit radius, else ``None``.
 
         Hit radius scales with the marker's pixel size at the current
-        zoom — a generous +2 px slack so the click target matches what
+        zoom - a generous +2 px slack so the click target matches what
         the eye sees and isn't a needle in the centre of the glyph."""
         idx = getattr(self, "_marker_hover_index_cache", None)
         if idx is None:
@@ -1117,6 +1547,29 @@ class _ProbeMixin:
         candidates = np.where(inside)[0]
         best = int(candidates[np.argmin(d2[candidates])])
         return rows[best]
+
+    def _pick_series_marker(self, world_x: float,
+                            world_y: float) -> str | None:
+        """Designator of the SERIES / BRIDGE square under the click,
+        or ``None``. Same hit radius as :meth:`_pick_hovered_marker`; the
+        nearest square wins. Covers the solved squares and, in editor
+        mode, the editor SERIES ones."""
+        mpp = self._mm_per_pixel
+        if mpp <= 0.0:
+            return None
+        rows = (list(getattr(self, "_solved_series_click_rows", None) or [])
+                + list(getattr(self, "_editor_series_click_rows", None)
+                       or []))
+        best: str | None = None
+        best_d2: float | None = None
+        for r in rows:
+            if not r.get("designator"):
+                continue
+            radius = (r["size_px"] * 0.5 + 2.0) * mpp
+            d2 = (r["x_mm"] - world_x) ** 2 + (r["y_mm"] - world_y) ** 2
+            if d2 <= radius * radius and (best_d2 is None or d2 < best_d2):
+                best, best_d2 = r["designator"], d2
+        return best
 
     def _marker_hover_info(self, world_x: float, world_y: float) -> str:
         """Bottom-bar suffix for the SOURCE/SINK marker under the cursor,
@@ -1143,7 +1596,7 @@ class _ProbeMixin:
         if per_pin is None or not np.isfinite(per_pin):
             lines.append("I: (n/a)")
             if pending:
-                lines.append("(pending — press Resolve)")
+                lines.append("(pending - press Solve)")
             return lines
         prefix = "I ≈" if role == "SOURCE" else "I ="
         lines.append(f"{prefix} {per_pin:.4g} A")
@@ -1153,7 +1606,7 @@ class _ProbeMixin:
         if role == "SOURCE":
             lines.append("(rail load)")
         if pending:
-            lines.append("(pending — press Resolve)")
+            lines.append("(pending - press Solve)")
         return lines
 
     def _format_marker_hover_text(self, row: dict) -> str:
@@ -1163,14 +1616,14 @@ class _ProbeMixin:
         report the whole load on each marker. SOURCE values are tagged
         ``≈ … (rail load)`` to flag they're derived from KCL rather than
         prescribed by the user. Editor edits not yet resolved get a
-        trailing ``[pending — Resolve]`` so the user knows the figure is
+        trailing ``[pending - Solve]`` so the user knows the figure is
         their unsolved input, not a solved value."""
         role = row.get("role", "")
         label = row.get("label", "") or "?"
         per_pin = row.get("current_a")
         total = row.get("directive_current_a")
         n_pins = int(row.get("terminal_pin_count") or 1)
-        pend = "  [pending — Resolve]" if row.get("pending") else ""
+        pend = "  [pending - Solve]" if row.get("pending") else ""
         if per_pin is None or not np.isfinite(per_pin):
             return f"   {role} {label}: I = (n/a){pend}"
         prefix = "I ≈" if role == "SOURCE" else "I ="
@@ -1204,8 +1657,8 @@ class _ProbeMixin:
     def _probe_at_stub(self, x: float, y: float
                        ) -> tuple[float | None, dict] | None:
         """Check whether (x, y) falls inside any visible stub (no-current
-        copper).  Returns ``(voltage, info)`` — voltage may be None if
-        un-estimable — or ``None`` if no stub covers the point.
+        copper).  Returns ``(voltage, info)`` - voltage may be None if
+        un-estimable - or ``None`` if no stub covers the point.
         ``info`` has keys ``physical``, ``net``, ``is_stub=True``."""
         if self.metadata is None:
             return None
@@ -1239,6 +1692,8 @@ class _ProbeMixin:
                 if not prepped.contains(pt):
                     continue
             except Exception:
+                continue
+            if self._focus_blocks_pick(net, x, y, lid):
                 continue
             voltage = self._sample_stub_voltage(stub, net)
             return voltage, {"physical": phys, "net": net, "is_stub": True}
@@ -1275,7 +1730,7 @@ class _ProbeMixin:
             prepped = self._stub_prepared_shape(stub)
             if prepped is None:
                 continue
-            z = self._layer_z_for(phys)
+            z = self._gl_viewer.relief_flat_z(self._layer_z_for(phys))
             wx, wy = self._gl_viewer.screen_to_world_at_z(x_px, y_px, z)
             try:
                 if not prepped.contains(_sg.Point(wx, wy)):
@@ -1292,7 +1747,7 @@ class _ProbeMixin:
     ) -> tuple[QWidget, QToolButton]:
         """Wrap ``body_widget`` in a click-to-expand QFrame with a header
         button matching the dark-theme styling of the other Settings
-        groups. Returns ``(wrapper, header)`` — keep a reference to the
+        groups. Returns ``(wrapper, header)`` - keep a reference to the
         header if you want to update its title later."""
         wrap = QFrame()
         wrap.setObjectName("collapsibleSection")
@@ -1315,7 +1770,7 @@ class _ProbeMixin:
         header.setAutoRaise(True)
         header.setCursor(Qt.PointingHandCursor)
         tail = "click to collapse" if expanded else "click to expand"
-        header.setText(f"{title} — {tail}")
+        header.setText(f"{title} - {tail}")
         header.setStyleSheet(
             f"QToolButton {{ border: none; padding: 2px 4px;"
             f"              color: {t['fg_strong']}; font-weight: 600;"
@@ -1332,9 +1787,9 @@ class _ProbeMixin:
             body_widget.setVisible(exp)
             header.setArrowType(Qt.DownArrow if exp else Qt.RightArrow)
             # Replace just the "click to …" tail, keep the count prefix.
-            head = header.text().rsplit(" — ", 1)[0]
+            head = header.text().rsplit(" - ", 1)[0]
             new_tail = "click to collapse" if exp else "click to expand"
-            header.setText(f"{head} — {new_tail}")
+            header.setText(f"{head} - {new_tail}")
         header.toggled.connect(_on_toggled)
         return wrap, header
 
@@ -1342,21 +1797,21 @@ class _ProbeMixin:
         """Re-apply the active theme to every widget that pinned its
         colours inline at construction time.
 
-        Re-styles the Heatmap-tab side panel in place (we can't rebuild
+        Re-styles the Board-tab side panel in place (we can't rebuild
         it because the OpenGL canvas can't be torn down without crashing
-        the process). The other tabs (Setup, Nodes, Vias, Settings,
-        Help) are removed and rebuilt via their builders — that's how
+        the process). The other tabs (Properties, Nodes, Vias, Settings,
+        Help) are removed and rebuilt via their builders - that's how
         the dozens of internal labels / tables / buttons inside them
         track the theme without needing individual references.
 
         Transient state inside the rebuilt tabs (filter selections,
         unsaved Settings form edits, scroll positions) is lost on
-        toggle. The tradeoff is the only one I see — chasing every
+        toggle. The tradeoff is the only one I see - chasing every
         nested QLabel by hand would be unmaintainable.
         """
         t = _T()
 
-        # --- Heatmap tab: re-style side panel widgets in place ---
+        # --- Board tab: re-style side panel widgets in place ---
         def _restyle_eye_list(lw) -> None:
             lw.setStyleSheet(
                 f"QListWidget {{ background-color: {t['bg']}; color: {t['fg']};"
@@ -1395,10 +1850,15 @@ class _ProbeMixin:
         if getattr(self, "overlay_list", None) is not None:
             _restyle_eye_list(self.overlay_list)
 
-        # Editor overlay buttons (edit toggle, free SOURCE/SINK, Resolve and
-        # their click-absorbing backdrop) pin their colours inline at build
+        # Editor overlay buttons (edit toggle, free SOURCE/SINK and their
+        # click-absorbing backdrop) and the tab row's Solve button pin
+        # their colours inline at build
         # time, so re-apply the active theme to them here.
         self._restyle_editor_overlay_buttons()
+        if getattr(self, "_design_changed_chip", None) is not None:
+            self._sync_design_changed_chip()
+        if getattr(self, "_issues_panel", None) is not None:
+            self._issues_panel.restyle()
         if getattr(self, "_sidebar_scroll", None) is not None:
             self._apply_sidebar_scroll_theme()
         self._apply_editor_panel_theme()
@@ -1422,19 +1882,22 @@ class _ProbeMixin:
                 _floating_tooltip_qss("Consolas, monospace"))
         if getattr(self, "scale_controller", None) is not None:
             self.scale_controller.apply_theme()
+        self._apply_view_mode_tag_theme()
         if getattr(self, "_sidebar_toggle_btn", None) is not None:
             self._sidebar_toggle_btn.update()
+        if getattr(self, "_editor_panel_toggle_btn", None) is not None:
+            self._editor_panel_toggle_btn.update()
 
         # --- Non-heatmap tabs: remove and rebuild ---
         heatmap_idx = self._heatmap_tab_index
         current_tab_text = self.tabs.tabText(self.tabs.currentIndex())
         # Drop the old Messages-tab buffer listener before its signaller
-        # QObject is destroyed below — leaving the listener in place
+        # QObject is destroyed below - leaving the listener in place
         # would fire on each new record, hit RuntimeError from the dead
         # QObject, and only then self-remove. Schedule the signaller for
         # deletion explicitly because it's parented to the viewer (so
         # it'd otherwise outlive the rebuild until the window itself
-        # closes — a small but unbounded leak on theme toggles).
+        # closes - a small but unbounded leak on theme toggles).
         old_msg_listener = getattr(self, "_messages_listener", None)
         if old_msg_listener is not None:
             log_buffer.remove_listener(old_msg_listener)
@@ -1451,50 +1914,16 @@ class _ProbeMixin:
             if w is not None:
                 w.setParent(None)
                 w.deleteLater()
-        # Re-add in the original order. _nodes_tab_index / _vias_tab_index
-        # need refreshing because both tabs are re-inserted after the others.
-        self.tabs.addTab(self._build_setup_tab(), "Setup")
-        self._topology_tab_index = self.tabs.addTab(
-            self._build_topology_tab(), "Topology",
-        )
-        self._topology_populated = False
-        self._nodes_tab_index = self.tabs.addTab(
-            self._build_nodes_tab(), "Nodes",
-        )
-        self._update_nodes_tab_title(getattr(self, "_nodes_warn_count", 0))
-        self._vias_tab_index = self.tabs.addTab(
-            self._build_vias_tab(), "Vias",
-        )
-        self._update_vias_tab_title(getattr(self, "_vias_warn_count", 0))
-        self._bridges_table_populated = False
-        self._bridges_tab_index = self.tabs.addTab(
-            self._build_bridges_tab(), "Bridges",
-        )
-        self._update_bridges_tab_title()
-        self._caps_tab_index = self.tabs.addTab(
-            self._build_capacitors_tab(), "Capacitors",
-        )
-        # Rebuilding replaced the table widget — force a fresh populate on
-        # next activation (rows cache is kept; only the Qt items are gone).
-        self._caps_table_populated = False
-        self._caps_click_handler_wired = False
-        self._update_caps_tab_title(getattr(self, "_caps_warn_count", 0))
-        self._impedance_tab_index = self.tabs.addTab(
-            self._build_impedance_tab(), "Impedance",
-        )
-        # The figure and its axes were destroyed with the old tab widget.
-        self._impedance_populated = False
-        # The previous Messages-tab listener is dropped on tab teardown
-        # below (the QObject signaller is destroyed with its parent);
-        # rebuilding here re-installs a fresh listener against the same
-        # global buffer so the new tab keeps receiving live records.
-        self._messages_signaller = None
-        self._messages_listener = None
-        self._messages_tab_index = self.tabs.addTab(
-            self._build_messages_tab(), "Messages",
-        )
-        self.tabs.addTab(self._build_settings_tab(), "Settings")
-        self.tabs.addTab(self._build_help_tab(), "Help")
+        # Re-add from the same table _build_ui uses (fypa.viewer.ui_build.
+        # _TAB_SPECS); every stored tab index is refreshed here. Rebuilding
+        # replaces each tab's widgets, so its populate flags reset - the row
+        # caches behind them are kept.
+        from fypa.viewer.ui_build import _TAB_SPECS
+        for spec in _TAB_SPECS:
+            self._add_spec_tab(spec, rebuild=True)
+        self._rebuild_tab_strip()
+        # New tab widgets (and theme colours): re-apply Global Focus to them.
+        self._sync_global_focus()
         # Restore tab selection. "Nodes" and "Vias" both get a warning
         # suffix appended on failures, so match by prefix.
         for i in range(self.tabs.count()):
@@ -1511,6 +1940,9 @@ class _ProbeMixin:
             ) or (
                 current_tab_text.startswith("Impedance")
                 and label.startswith("Impedance")
+            ) or (
+                current_tab_text.startswith("Cap Models")
+                and label.startswith("Cap Models")
             ):
                 self.tabs.setCurrentIndex(i)
                 break
@@ -1523,7 +1955,7 @@ class _ProbeMixin:
                 "</span>"
             )
 
-    def _build_stackup_settings_box(self) -> QWidget:
+    def _build_stackup_settings_box(self, *, expanded: bool = False) -> QWidget:
         """List every enabled copper layer with an editable thickness
         field (µm). Edits apply on the next press of Re-run Solver and
         feed the per-layer sheet conductance (G = thickness × σ) as well
@@ -1531,13 +1963,34 @@ class _ProbeMixin:
 
         Override map is keyed by layer_id (int) since enabled copper
         layer ids are unique within a project. Plane layers are listed
-        but greyed-out — plane geometry isn't supported in v1, so their
+        but greyed-out - plane geometry isn't supported in v1, so their
         thickness has no effect on the FEM today.
         """
         # ``self._stackup_thickness_edits`` maps layer_id →
-        # (QLineEdit, original_thickness_mm).
+        # (QLineEdit, extracted_thickness_mm): the thickness the DESIGN
+        # states, which is what decides whether a field is an override.
+        # ``self._stackup_thickness_solved_mm`` holds what the current
+        # solution was solved with - the baseline a field is dirty against.
+        # The two differ whenever an override is in effect.
         self._stackup_thickness_edits: dict[int,
                                              tuple[QLineEdit, float]] = {}
+        self._stackup_thickness_solved_mm: dict[int, float] = {}
+        # Overrides saved in the .fypa (kept in step with every solve, see
+        # _sync_project_stackup_overrides) - they take the field's value so
+        # a reopened project shows, and re-solves with, what was saved.
+        _proj_overrides = dict(getattr(
+            getattr(self, "_project", None), "stackup_overrides", None)
+            or {})
+        # layer_id → resistivity QLineEdit (µΩ·cm at 20 °C). Blank = the
+        # board-wide copper resistivity; baseline is the current
+        # SolveSettings' per-layer map.
+        self._stackup_resistivity_edits: dict[int, QLineEdit] = {}
+        _cur_settings = getattr(self, "_solve_settings", None)
+        _layer_rho = dict(getattr(
+            _cur_settings, "layer_copper_resistivity_20c_microohm_cm",
+            None) or {})
+        _board_rho = float(getattr(
+            _cur_settings, "copper_resistivity_20c_microohm_cm", 1.68))
 
         rows: list[dict] = []
         if self.metadata:
@@ -1552,7 +2005,7 @@ class _ProbeMixin:
         count_text = ("no copper layers" if layer_count == 0
                        else f"{layer_count} copper layer"
                             + ("s" if layer_count != 1 else ""))
-        title = f"Stackup — copper thicknesses ({count_text})"
+        title = f"Stackup - copper thickness & resistivity ({count_text})"
 
         if not rows:
             info = QLabel(
@@ -1561,9 +2014,11 @@ class _ProbeMixin:
             )
             info.setWordWrap(True)
             body_layout.addWidget(info)
-            wrap, _header = self._make_collapsible_section(
+            wrap, header = self._make_collapsible_section(
                 title, body, expanded=True,
             )
+            self._stackup_collapse_btn = header
+            self._stackup_settings_box = wrap
             return wrap
 
         intro = QLabel(
@@ -1571,6 +2026,12 @@ class _ProbeMixin:
             "thickness. Empty (or unchanged) fields keep the existing "
             "value. Thickness drives sheet conductance "
             "(G = thickness × σ) and via-barrel hop length. The "
+            "<b>ρ</b> field sets that layer's own resistivity in "
+            "<b>µΩ·cm at 20 °C</b> (for a plated, alloy or non-copper "
+            "layer); leave it blank to use the board-wide copper "
+            "resistivity. It is temperature-corrected with the same "
+            "coefficient, and changes only that layer's sheet conductance "
+            "- via barrels stay copper. The "
             "<i>dielectric</i> rows interleaved below show the core / "
             "prepreg thickness between adjacent copper layers (read-only)."
         )
@@ -1587,13 +2048,23 @@ class _ProbeMixin:
         for row_index, row in enumerate(rows):
             lid = int(row.get("layer_id", -1))
             name = str(row.get("name", "?"))
-            thk_mm = float(row.get("copper_thickness_mm", 0.0) or 0.0)
+            solved_mm = float(row.get("copper_thickness_mm", 0.0) or 0.0)
+            _entry = _proj_overrides.get(lid) or {}
+            extracted_mm = row.get("extracted_copper_thickness_mm")
+            if extracted_mm is None:
+                # Solve pickle from before this was recorded: fall back to
+                # the project's note of it, then to the solved value.
+                extracted_mm = _entry.get("extracted_thickness_mm")
+            if extracted_mm is None:
+                extracted_mm = solved_mm
+            thk_mm = float(extracted_mm or 0.0)
+            shown_mm = float(_entry.get("thickness_mm", solved_mm))
             thk_um = thk_mm * 1000.0
             thk_mil = thk_mm / 0.0254 if thk_mm else 0.0
             thk_oz = thk_mm / 0.0348 if thk_mm else 0.0
             is_plane = bool(row.get("is_plane"))
 
-            edit = QLineEdit(self._fmt_settings_value(thk_um))
+            edit = QLineEdit(self._fmt_settings_value(shown_mm * 1000.0))
             edit.setValidator(_numeric_validator(self))
             edit.setMinimumWidth(110)
             edit.setMaximumWidth(160)
@@ -1611,6 +2082,7 @@ class _ProbeMixin:
             edit.textChanged.connect(self._on_settings_field_changed)
 
             self._stackup_thickness_edits[lid] = (edit, thk_mm)
+            self._stackup_thickness_solved_mm[lid] = solved_mm
 
             _t = _T()
             row_layout = QHBoxLayout()
@@ -1619,14 +2091,40 @@ class _ProbeMixin:
             unit_lbl = QLabel("µm")
             unit_lbl.setStyleSheet(f"QLabel {{ color: {_t['fg_muted']}; }}")
             row_layout.addWidget(unit_lbl)
+            row_layout.addSpacing(12)
+
+            rho_lbl = QLabel("ρ")
+            rho_lbl.setStyleSheet(f"QLabel {{ color: {_t['fg_label']}; }}")
+            row_layout.addWidget(rho_lbl)
+            rho_val = _layer_rho.get(lid)
+            rho_edit = QLineEdit(
+                self._fmt_settings_value(rho_val) if rho_val else "")
+            rho_edit.setValidator(_numeric_validator(self))
+            rho_edit.setPlaceholderText(f"{_board_rho:g} (board)")
+            rho_edit.setMinimumWidth(100)
+            rho_edit.setMaximumWidth(130)
+            rho_edit.setToolTip(
+                f"Resistivity of layer {lid} ({name}) at 20 °C, in µΩ·cm. "
+                "Blank = the board-wide copper resistivity "
+                f"({_board_rho:g} µΩ·cm). Temperature-corrected with the "
+                "board's coefficient. Affects this layer's sheet conductance "
+                "and current density only, not via barrels. Press Re-run "
+                "Solver to commit."
+            )
+            rho_edit.textChanged.connect(self._on_settings_field_changed)
+            self._stackup_resistivity_edits[lid] = rho_edit
+            row_layout.addWidget(rho_edit)
+            rho_unit = QLabel("µΩ·cm")
+            rho_unit.setStyleSheet(f"QLabel {{ color: {_t['fg_muted']}; }}")
+            row_layout.addWidget(rho_unit)
             row_layout.addSpacing(8)
-            hint_bits = [f"was {thk_um:g} µm",
+            hint_bits = [f"design {thk_um:g} µm",
                          f"{thk_mil:.3f} mil",
                          f"{thk_oz:.3f} oz"]
             if is_plane:
                 hint_bits.append(
                     f"<span style='color:{_t['warn']};'>PLANE (not yet "
-                    "modelled — override is informational)</span>"
+                    "modelled - override is informational)</span>"
                 )
             hint = QLabel(
                 f"<span style='color:{_t['fg_hint']};'>({' · '.join(hint_bits)})</span>"
@@ -1644,7 +2142,7 @@ class _ProbeMixin:
             form.addRow(label_widget, row_widget)
 
             # Dielectric below this copper layer (between this layer and
-            # the next one in the stack). Read-only — purely informational
+            # the next one in the stack). Read-only - purely informational
             # so the user can see how far apart the copper layers sit and
             # judge expected via-cylinder lengths in the 3D view.
             if row_index + 1 < len(rows):
@@ -1666,7 +2164,7 @@ class _ProbeMixin:
                 diel_value.setToolTip(
                     "Dielectric (core or prepreg) between this copper "
                     "layer and the one below. Drives via-barrel hop "
-                    "length in the 3D view. Read-only — edit the .PcbDoc "
+                    "length in the 3D view. Read-only - edit the .PcbDoc "
                     "stackup to change."
                 )
                 diel_label = QLabel(
@@ -1680,10 +2178,86 @@ class _ProbeMixin:
         body_layout.addWidget(form_wrap)
 
         wrap, header = self._make_collapsible_section(
-            title, body, expanded=False,
+            title, body, expanded=expanded,
         )
         self._stackup_collapse_btn = header
+        self._stackup_settings_box = wrap
         return wrap
+
+    def _rebuild_stackup_settings_box(self) -> None:
+        """Replace the Stackup box with one built from the current
+        ``metadata`` / project, keeping its expanded state.
+
+        The Settings tab is built once per window, so without this a solve
+        or an in-place File > Open Project left the box showing the previous
+        solve's (or the previous board's) layers and baselines."""
+        old = getattr(self, "_stackup_settings_box", None)
+        if old is None:
+            return
+        parent = old.parentWidget()
+        layout = parent.layout() if parent is not None else None
+        if layout is None:
+            return
+        idx = layout.indexOf(old)
+        if idx < 0:
+            return
+        btn = getattr(self, "_stackup_collapse_btn", None)
+        expanded = bool(btn is not None and btn.isChecked())
+        new = self._build_stackup_settings_box(expanded=expanded)
+        layout.insertWidget(idx, new)
+        layout.removeWidget(old)
+        old.hide()
+        old.deleteLater()
+        # Updates _settings_dirty too, so a saved override the opened
+        # solution was not solved with raises the Solve prompt.
+        self._on_settings_field_changed()
+
+    def _stackup_override_entries(
+            self, overrides: dict[int, float]) -> dict[int, dict]:
+        """``{layer_id: thickness_mm}`` → the ProjectFile entry form, with
+        the design's own thickness alongside each override."""
+        extracted = {
+            lid: original_mm for lid, (_edit, original_mm)
+            in getattr(self, "_stackup_thickness_edits", {}).items()
+        }
+        for row in (self.metadata or {}).get("stackup") or []:
+            try:
+                lid = int(row.get("layer_id"))
+            except (TypeError, ValueError):
+                continue
+            val = row.get("extracted_copper_thickness_mm")
+            if val is not None:
+                extracted.setdefault(lid, float(val))
+        return {
+            int(lid): {"thickness_mm": float(mm),
+                       "extracted_thickness_mm": extracted.get(int(lid))}
+            for lid, mm in overrides.items()
+        }
+
+    def _sync_project_stackup_overrides(self) -> None:
+        """After a solve, make the bound project's overrides the ones the
+        solve used (recorded by the worker as
+        ``metadata["stackup_overrides"]``), so Save writes them and a
+        rebuilt Stackup box doesn't resurrect a stale one."""
+        proj = getattr(self, "_project", None)
+        md = self.metadata or {}
+        if proj is None or "stackup_overrides" not in md:
+            return
+        proj.stackup_overrides = self._stackup_override_entries(
+            {int(k): float(v)
+             for k, v in (md.get("stackup_overrides") or {}).items()})
+
+    def _project_stackup_overrides_for_save(self) -> dict[int, dict] | None:
+        """The Stackup fields as they stand, in ProjectFile form - what the
+        user sees is what is saved, even before a Re-run. ``None`` when a
+        field doesn't parse (the project's existing entries are kept)."""
+        if not getattr(self, "_stackup_thickness_edits", None):
+            return None
+        try:
+            overrides = self._gather_stackup_overrides()
+        except ValueError:
+            return None
+        return self._stackup_override_entries(overrides)
 
     def _update_via_check_btn_visibility(self) -> None:
         """Show the Re-run Via Check button only when the field value
@@ -1699,9 +2273,15 @@ class _ProbeMixin:
             return
         btn.setVisible(abs(val - self._via_current_warn_a) > 1e-12)
 
+    def _via_check_status_label(self):
+        """The Settings tab's status line (where the via warning level
+        lives); the Properties tab's as a fallback."""
+        return (getattr(self, "_prefs_status_label", None)
+                or self._settings_status_label)
+
     def _on_rerun_via_check(self) -> None:
         """Apply the new Via current warning level to the Vias tab in
-        place — no FEM re-solve. Updates the warning count in the tab
+        place - no FEM re-solve. Updates the warning count in the tab
         title, refreshes the filter checkbox label and summary line,
         and re-styles the table cells against the new threshold."""
         edit = getattr(self, "settings_edit_via_current_warn_a", None)
@@ -1711,13 +2291,13 @@ class _ProbeMixin:
         try:
             new_warn = float(text)
         except ValueError:
-            self._settings_status_label.setText(
+            self._via_check_status_label().setText(
                 f"<span style='color:{_T()['warn_fg']};'>Via current warning "
                 f"level: not a number ({text!r})</span>"
             )
             return
         if new_warn < 0:
-            self._settings_status_label.setText(
+            self._via_check_status_label().setText(
                 f"<span style='color:{_T()['warn_fg']};'>Via current warning "
                 f"level must be ≥ 0</span>"
             )
@@ -1744,7 +2324,7 @@ class _ProbeMixin:
             self._update_vias_tab_title(warn_count)
         self._update_via_check_btn_visibility()
         self._on_settings_field_changed()
-        self._settings_status_label.setText(
+        self._via_check_status_label().setText(
             f"<span style='color:{_T()['accent']};'>Via check re-run "
             f"against |I| ≥ {self._via_current_warn_a:g} A.</span>"
         )
@@ -1778,6 +2358,37 @@ class _ProbeMixin:
                 overrides[lid] = new_mm
         return overrides
 
+    def _gather_layer_resistivities(self) -> dict[int, float]:
+        """Collect the per-layer resistivity overrides from the Stackup box.
+
+        Returns ``{layer_id: resistivity_20c_microohm_cm}`` for every
+        non-blank field. When the box was never built (no design stackup),
+        the current solve's map is kept so a re-run doesn't silently drop
+        it. Raises ``ValueError`` on un-parseable or non-positive input.
+        """
+        edits = getattr(self, "_stackup_resistivity_edits", None)
+        if edits is None:
+            return dict(getattr(
+                getattr(self, "_solve_settings", None),
+                "layer_copper_resistivity_20c_microohm_cm", None) or {})
+        out: dict[int, float] = {}
+        for lid, edit in edits.items():
+            text = edit.text().strip()
+            if not text:
+                continue
+            try:
+                rho = self._parse_settings_value(text)
+            except ValueError:
+                raise ValueError(
+                    f"layer {lid} resistivity: not a number ({text!r})"
+                )
+            if rho <= 0.0:
+                raise ValueError(
+                    f"layer {lid} resistivity must be > 0 µΩ·cm"
+                )
+            out[int(lid)] = float(rho)
+        return out
+
     def _gather_settings_from_form(self) -> tuple[object, float, float,
                                                    dict[int, float]]:
         """Read the current text in every Settings-tab QLineEdit and return
@@ -1804,17 +2415,22 @@ class _ProbeMixin:
         et = getattr(self, "_settings_electrothermal_check", None)
         if et is not None:
             kwargs["electrothermal"] = et.isChecked()
+        ts = getattr(self, "_settings_thermal_spreading_check", None)
+        if ts is not None:
+            kwargs["thermal_spreading"] = ts.isChecked()
         mode_combo = getattr(self, "_fill_mode_combo", None)
         if mode_combo is not None:
             data = mode_combo.currentData()
             if isinstance(data, str):
                 kwargs["conductive_fill_mode"] = data
+        kwargs["layer_copper_resistivity_20c_microohm_cm"] = (
+            self._gather_layer_resistivities())
         new_settings = _SolveSettings(**kwargs)
 
         def _read_display(key: str, label: str) -> float:
             edit = getattr(self, f"settings_edit_{key}", None)
             if edit is None:
-                # Should not happen — field is always built. Be safe.
+                # Should not happen - field is always built. Be safe.
                 return getattr(self, f"_{key}")
             text = edit.text().strip()
             try:

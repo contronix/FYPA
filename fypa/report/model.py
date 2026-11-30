@@ -55,8 +55,8 @@ class ReportSettings:
     margin_warn_pct: float = 1.0
     # Optional: the most drop, as a share of nominal, any load may see.
     drop_budget_pct: float | None = None
-    # Optional: current-density limit for copper (A per mm of width).
-    j_limit_a_per_mm: float | None = None
+    # Optional: current-density limit for copper (A per mm² of cross-section).
+    j_limit_a_per_mm2: float | None = None
     detail: str = "failing"
     sections: list[str] = field(
         default_factory=lambda: [k for k, _ in SECTIONS])
@@ -110,6 +110,36 @@ class LoadResult:
     worst_pin: str = ""
     worst_layer: str = ""
     worst_xy: tuple[float, float] | None = None
+    # What ``min_v`` / ``max_v`` are, for the findings: a sink's PDN_MIN_V /
+    # PDN_MAX_V, or a regulator's input limits (``min_basis`` says how the
+    # minimum was arrived at: "3.3 V output + 300 mV dropout").
+    min_name: str = "PDN_MIN_V"
+    max_name: str = "PDN_MAX_V"
+    min_basis: str = ""
+    max_v: float | None = None
+    # Worst case, from the range of the rail's supply (fypa.worst_case).
+    # ``v_low``: the supply at its minimum - set only when the supply gave a
+    # range below nominal. ``v_high``: the rail lightly loaded with the supply
+    # at its maximum - set when there is a ``max_v`` to compare with or a
+    # range above nominal.
+    v_low: float | None = None
+    margin_low_v: float | None = None    # v_low - min_v
+    v_high: float | None = None
+    margin_high_v: float | None = None   # max_v - v_high
+    regulator_type: str = ""             # regulator inputs: "LDO" / "SMPS"
+    # "SINK:U5" / "REGULATOR:U6#1": the directive's role and its label, before
+    # ``label`` gains the regulator's "→ rail". The Topology tab's voltage
+    # gauges find their load by it.
+    key: str = ""
+
+    @property
+    def limiting_margin_v(self) -> float | None:
+        """The smallest margin to any limit, worst case included; ``None``
+        when the load has no limit."""
+        low = self.margin_low_v if self.margin_low_v is not None \
+            else self.margin_v
+        both = [m for m in (low, self.margin_high_v) if m is not None]
+        return min(both) if both else None
 
 
 @dataclass
@@ -118,7 +148,7 @@ class LayerResult:
     nets: list[str]
     copper: str                   # "1 oz"
     drop_across_v: float          # max V - min V on this layer's rail copper
-    peak_j_a_per_mm: float
+    peak_j_a_per_mm2: float
     peak_j_xy: tuple[float, float] | None
     loss_w: float
     share: float                  # of the rail's total copper loss
@@ -173,7 +203,7 @@ class DecouplingResult:
     analysed: bool
     reason: str = ""
     # True when the capacitor analysis ran but found nothing usable for this
-    # rail — worth an UNCHECKED finding. False when it never ran at all.
+    # rail - worth an UNCHECKED finding. False when it never ran at all.
     flag_missing: bool = False
     target_ohm: float | None = None
     f_max_hz: float | None = None
@@ -201,6 +231,9 @@ class RailReport:
     nominal_v: float | None
     source_label: str             # "U4 (SMPS buck, from 5V0)"
     load_a: float | None
+    # The supply's range when it gave one (PDN_V_TOL / PDN_V_MIN / _MAX).
+    source_min_v: float | None = None
+    source_max_v: float | None = None
     loads: list[LoadResult] = field(default_factory=list)
     lowest_v: float | None = None
     worst_drop_v: float | None = None
@@ -209,7 +242,7 @@ class RailReport:
     ground_rise_v: float | None = None   # return rails only
     layers: list[LayerResult] = field(default_factory=list)
     loss_w: float | None = None
-    peak_j_a_per_mm: float | None = None
+    peak_j_a_per_mm2: float | None = None
     worst_point: tuple[str, float, float] | None = None  # layer, x, y
     vias_total: int = 0
     vias: list[ViaResult] = field(default_factory=list)   # top N by current
@@ -248,7 +281,7 @@ class Report:
     rails: list[RailReport]
     design_findings: list[Finding]
     solve_stale: bool = False
-    source_kind: str = "altium"
+    source_kind: str = "altium"   # "altium" | "kicad" | "gerber"
     analyses: str = ""            # "DC IR drop, via current, …"
     # Appendix
     setup_rows: list[tuple[str, str]] = field(default_factory=list)
@@ -328,7 +361,7 @@ def worst_severity(severities) -> str:
 
 
 def report_to_json(report: Report) -> str:
-    """The report's numbers as JSON — figures and the topology SVG left out."""
+    """The report's numbers as JSON - figures and the topology SVG left out."""
     def strip(obj):
         if isinstance(obj, bytes):
             return None
@@ -347,3 +380,21 @@ def report_to_json(report: Report) -> str:
     data["verdict"] = {"severity": sev, "headline": head, "explanation": why}
     data["format_version"] = 1
     return json.dumps(data, indent=2, ensure_ascii=False)
+
+
+def design_rows(r: Report) -> list[tuple[str, str]]:
+    """The report header's design rows: the project, the board when it is a
+    separate file (an Altium PcbDoc; a KiCad board, or a PcbDoc imported
+    without its project, *is* the project path) and, for a design not read
+    from an Altium project, where it came from."""
+    rows = [("Project", r.prjpcb_path or r.project_name)]
+    if r.pcbdoc_path and r.pcbdoc_path != r.prjpcb_path:
+        rows.append(("PCB", r.pcbdoc_path))
+    source = {"kicad": "KiCad (beta)", "gerber": "Gerber files"}.get(r.source_kind)
+    from fypa.design_source import is_board_only_path
+    if not source and is_board_only_path(r.prjpcb_path):
+        source = ("Altium PcbDoc without its project (no schematic PDN "
+                  "parameters or variants)")
+    if source:
+        rows.append(("Source", source))
+    return rows

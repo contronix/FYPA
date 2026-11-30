@@ -25,11 +25,11 @@ _SSAA_QS_KEY = "ui/supersampling"
 
 # When enabled, File > Import Altium Design (non-clean) runs extract + FEM
 # solve (with solve-cache fast path). When disabled, only design info loads
-# and the user presses ↻ Solve in the viewer.
+# and the user presses Solve in the viewer.
 _AUTO_SOLVE_IMPORT_QS_KEY = "import/auto_solve_on_altium"
 
 
-# Opacity (0..1) of via-barrel sections that carry no rail current — the 3D
+# Opacity (0..1) of via-barrel sections that carry no rail current - the 3D
 # cylinder fade. Persisted so the choice survives a relaunch; defaults to 0.4.
 _VIA_NO_CURRENT_OPACITY_QS_KEY = "ui/via_no_current_opacity"
 
@@ -59,17 +59,50 @@ _MESH_WORKERS_QS_KEY = "perf/mesh_max_workers"
 _MINRES_BUDGET_QS_KEY = "perf/minres_budget_s"
 
 
-# Recent File > Recent Projects list (``.fypa`` and ``.PrjPcb`` imports).
+# Recent-projects list shown in the launcher's Recent panel.
+# Entry kinds: ``altium`` (.PrjPcb import), ``gerber`` (Gerber file set + the
+# layer mapping / stackup confirmed in the import dialogs, so it can be
+# re-imported without them), ``fypa`` (project file) and ``solution``
+# (a manually loaded solution ``.pkl``). Older builds skip kinds they don't
+# know, so adding one is backward compatible.
 _RECENT_PROJECTS_QS_KEY = "projects/recent"
 
 
 _MAX_RECENT_PROJECTS = 10
 
 
-# Whether re-opening an Altium entry from Recent Projects ignores the design
-# and solve caches (a "clean" import). Off by default — recents are the fast
-# path, so reuse the caches like File > Import Altium Design does.
-_RECENT_OPEN_CLEAN_QS_KEY = "projects/recent_open_clean"
+# Whether the launcher's Recent side panel was left expanded. Collapsed until
+# the user first opens it; remembered across launches after that.
+_RECENT_PANEL_EXPANDED_QS_KEY = "ui/launcher_recent_panel_expanded"
+
+
+# Whether the "Unannotated net bridges" notice pops up after a solve. On by
+# default; the Bridges tab and the Messages tab list the parts either way.
+_BRIDGE_NOTICE_QS_KEY = "ui/show_bridge_notice"
+
+
+# Whether a design's errors and warnings are announced in a pop-up that has
+# to be dismissed (on, the default) or in a toast. The Design issues panel
+# lists them either way.
+_ISSUES_POPUP_QS_KEY = "ui/show_design_issues_popup"
+
+
+# Whether the "Set up sources and sinks" chooser opens by itself when a
+# design loads with no PDN setup. On by default; Help > Set up sources and
+# sinks… opens it either way.
+_SETUP_CHOOSER_QS_KEY = "ui/show_setup_chooser"
+
+
+# Whether importing a board without its schematic warns about what that
+# leaves out: an Altium .PcbDoc with no .PrjPcb found for it, or a KiCad board
+# with no .kicad_sch beside it. On by default. The prompt offering the
+# Altium project FYPA found beside a board is always shown.
+_BOARD_ONLY_WARNING_QS_KEY = "ui/show_board_only_warning"
+
+# Parameter names a capacitor's manufacturer part number is read from, in
+# priority order, stored as a JSON list. Unset = the built-in default
+# (fypa.caploop.identify.DEFAULT_PART_NUMBER_KEYS).
+_PART_NUMBER_KEYS_QS_KEY = "caps/part_number_keys"
 
 
 
@@ -91,19 +124,83 @@ def _normalize_recent_path(path: str | None) -> str | None:
         return str(Path(path).resolve())
     except (OSError, ValueError):
         # ValueError: malformed path from corrupt settings (e.g. embedded
-        # NUL) — keep the raw string rather than crash menu population.
+        # NUL) - keep the raw string rather than crash menu population.
         return path
+
+
+
+
+def _normalize_recent_gerber_entry(entry: dict) -> dict | None:
+    """Validate a ``gerber`` recent entry. Any malformed field rejects the
+    whole entry - a half-valid file set can't be re-imported anyway."""
+    folder = _normalize_recent_path(entry.get("folder"))
+    copper_raw = entry.get("copper")
+    if not folder or not isinstance(copper_raw, list) or not copper_raw:
+        return None
+    copper: list[list] = []
+    for item in copper_raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            return None
+        try:
+            lid = int(item[0])
+        except (TypeError, ValueError):
+            return None
+        p = _normalize_recent_path(item[1])
+        if not p:
+            return None
+        copper.append([lid, p])
+    drill_raw = entry.get("drill") or []
+    if not isinstance(drill_raw, list):
+        return None
+    drill: list[str] = []
+    for d in drill_raw:
+        p = _normalize_recent_path(d)
+        if not p:
+            return None
+        drill.append(p)
+    stackup_raw = entry.get("stackup")
+    if not isinstance(stackup_raw, list) or not stackup_raw:
+        return None
+    stackup: list[dict] = []
+    for row in stackup_raw:
+        if not isinstance(row, dict):
+            return None
+        try:
+            lid = int(row["layer_id"])
+            cu = float(row["copper_thickness_mm"])
+            diel = float(row["dielectric_thickness_mm"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not (math.isfinite(cu) and math.isfinite(diel)):
+            return None
+        stackup.append({
+            "layer_id": lid,
+            "name": str(row.get("name") or f"Layer {lid}"),
+            "copper_thickness_mm": cu,
+            "dielectric_thickness_mm": diel,
+        })
+    out: dict = {
+        "kind": "gerber", "folder": folder,
+        "copper": copper, "drill": drill, "stackup": stackup,
+    }
+    for key in ("outline", "silk_top", "silk_bot"):
+        p = _normalize_recent_path(entry.get(key))
+        if p:
+            out[key] = p
+    return out
 
 
 
 
 def _normalize_recent_entry(entry: dict) -> dict | None:
     kind = entry.get("kind")
-    if kind == "fypa":
+    if kind in ("fypa", "solution"):
         path = _normalize_recent_path(entry.get("path"))
         if not path:
             return None
-        return {"kind": "fypa", "path": path}
+        return {"kind": kind, "path": path}
+    if kind == "gerber":
+        return _normalize_recent_gerber_entry(entry)
     if kind == "altium":
         prjpcb = _normalize_recent_path(entry.get("prjpcb_path"))
         if not prjpcb:
@@ -120,11 +217,53 @@ def _normalize_recent_entry(entry: dict) -> dict | None:
 
 def _recent_entry_key(entry: dict) -> tuple:
     kind = entry.get("kind")
-    if kind == "fypa":
-        return ("fypa", entry.get("path"))
+    if kind in ("fypa", "solution"):
+        return (kind, entry.get("path"))
     if kind == "altium":
         return ("altium", entry.get("prjpcb_path"))
+    if kind == "gerber":
+        # One entry per folder: the import's pseudo-PrjPcb (and so its cache
+        # key) is derived from the folder, so a re-pick there replaces it.
+        return ("gerber", entry.get("folder"))
     return (kind,)
+
+
+
+
+# Callbacks run after every write to the recent list, so live views (the
+# launcher's Recent panel) follow records, removals and Clear from any path.
+_RECENT_LISTENERS: list = []
+
+
+
+
+def add_recent_projects_listener(callback) -> None:
+    if callback not in _RECENT_LISTENERS:
+        _RECENT_LISTENERS.append(callback)
+
+
+
+
+def remove_recent_projects_listener(callback) -> None:
+    try:
+        _RECENT_LISTENERS.remove(callback)
+    except ValueError:
+        pass
+
+
+
+
+def _notify_recent_listeners() -> None:
+    for cb in list(_RECENT_LISTENERS):
+        try:
+            cb()
+        except RuntimeError:
+            # The listening widget's C++ side is gone - forget it.
+            remove_recent_projects_listener(cb)
+        except Exception as e:
+            logging.getLogger(__name__).debug(
+                "Recent-projects listener failed (%s); ignoring.", e,
+            )
 
 
 
@@ -138,6 +277,7 @@ def _save_recent_projects(entries: list[dict]) -> None:
         logging.getLogger(__name__).debug(
             "Could not persist recent projects (%s); ignoring.", e,
         )
+    _notify_recent_listeners()
 
 
 
@@ -192,11 +332,25 @@ def clear_recent_projects() -> None:
 
 def _recent_entry_exists(entry: dict) -> bool:
     kind = entry.get("kind")
-    if kind == "fypa":
+    if kind in ("fypa", "solution"):
         return Path(entry["path"]).exists()
     if kind == "altium":
         return Path(entry["prjpcb_path"]).exists()
+    if kind == "gerber":
+        return not recent_gerber_missing_files(entry)
     return False
+
+
+
+
+def recent_gerber_missing_files(entry: dict) -> list[str]:
+    """Files a ``gerber`` entry needs for a re-import that no longer exist.
+    Silk layers are optional to the import, so they don't count."""
+    needed = [p for _lid, p in entry.get("copper", [])]
+    needed += list(entry.get("drill", []))
+    if entry.get("outline"):
+        needed.append(entry["outline"])
+    return [p for p in needed if not Path(p).exists()]
 
 
 
@@ -225,15 +379,32 @@ def _remove_recent_project_entry(entry: dict) -> None:
 
 def recent_project_label(entry: dict) -> str:
     kind = entry.get("kind")
-    if kind == "fypa":
+    if kind in ("fypa", "solution"):
         p = Path(entry["path"])
         parent = p.parent.name
-        return f"{p.name} — {parent}" if parent else p.name
+        return f"{p.name} - {parent}" if parent else p.name
+    if kind == "gerber":
+        folder = Path(entry["folder"])
+        parent = folder.parent.name
+        label = f"{folder.name} - {parent}" if parent else folder.name
+        n = len(entry.get("copper", []))
+        return f"{label} [Gerber, {n} layer{'s' if n != 1 else ''}]"
     if kind == "altium":
         p = Path(entry["prjpcb_path"])
         parent = p.parent.name
-        label = f"{p.name} — {parent}" if parent else p.name
+        label = f"{p.name} - {parent}" if parent else p.name
         pcbdoc = entry.get("pcbdoc_path")
+        from fypa.design_source import is_board_only_path
+        from fypa.kicad import is_kicad_path
+        if is_kicad_path(p):
+            # One board per KiCad project, and it is the path itself.
+            from fypa.design_source import is_kicad_without_schematic
+            if is_kicad_without_schematic(p) and p.exists():
+                return f"{label} [KiCad, no schematic]"
+            return f"{label} [KiCad]"
+        if is_board_only_path(p):
+            # A PcbDoc imported without its .PrjPcb: the path is the board.
+            return f"{label} [board only]"
         if pcbdoc:
             label += f" [{Path(pcbdoc).name}]"
         return label
@@ -244,13 +415,25 @@ def recent_project_label(entry: dict) -> str:
 
 def recent_project_tooltip(entry: dict) -> str:
     kind = entry.get("kind")
-    if kind == "fypa":
+    if kind in ("fypa", "solution"):
         return entry["path"]
     if kind == "altium":
         parts = [entry["prjpcb_path"]]
+        from fypa.design_source import is_board_only_path
+        if is_board_only_path(entry["prjpcb_path"]):
+            parts.append("Board only - imported without its .PrjPcb, so no "
+                         "schematic PDN parameters or variants.")
+            return "\n".join(parts)
         pcbdoc = entry.get("pcbdoc_path")
         if pcbdoc:
             parts.append(pcbdoc)
+        return "\n".join(parts)
+    if kind == "gerber":
+        parts = [entry["folder"]]
+        parts += [Path(p).name for _lid, p in entry.get("copper", [])]
+        parts += [Path(p).name for p in entry.get("drill", [])]
+        if entry.get("outline"):
+            parts.append(Path(entry["outline"]).name)
         return "\n".join(parts)
     return ""
 
@@ -272,10 +455,77 @@ def _record_recent_altium_from_metadata(metadata: dict | None) -> None:
 
 
 
+def recent_gerber_entry_from_result(result, pseudo_prjpcb: Path) -> dict:
+    """Build a ``gerber`` recent entry from a ``GerberImportResult`` (duck-
+    typed so this module stays free of the Gerber/Qt-dialog imports)."""
+    def _opt(p) -> str | None:
+        return str(p) if p else None
+    entry: dict = {
+        "kind": "gerber",
+        "folder": str(Path(pseudo_prjpcb).parent),
+        "copper": [[int(lid), str(p)] for lid, p in result.copper_files.items()],
+        "drill": [str(p) for p in result.drill_files],
+        "stackup": [
+            {
+                "layer_id": int(s.layer_id),
+                "name": s.name,
+                "copper_thickness_mm": float(s.copper_thickness_mm),
+                "dielectric_thickness_mm": float(s.dielectric_thickness_mm),
+            }
+            for s in result.stackup
+        ],
+    }
+    for key, val in (("outline", result.outline_file),
+                     ("silk_top", result.silk_top_file),
+                     ("silk_bot", result.silk_bot_file)):
+        if _opt(val):
+            entry[key] = _opt(val)
+    return entry
+
+
+
+
+def record_recent_gerber(result, pseudo_prjpcb: Path) -> None:
+    """Record a finished Gerber import so it can be re-run from Recent."""
+    try:
+        record_recent_project(recent_gerber_entry_from_result(result, pseudo_prjpcb))
+    except Exception as e:
+        # Never let bookkeeping break a successful import.
+        logging.getLogger(__name__).debug(
+            "Could not record recent Gerber import (%s); ignoring.", e,
+        )
+
+
+
+
+def load_recent_panel_expanded() -> bool:
+    """Whether the launcher's Recent side panel was left expanded."""
+    try:
+        val = _recent_settings().value(_RECENT_PANEL_EXPANDED_QS_KEY, False)
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(val)
+    except Exception:
+        return False
+
+
+
+
+def save_recent_panel_expanded(expanded: bool) -> None:
+    try:
+        _recent_settings().setValue(_RECENT_PANEL_EXPANDED_QS_KEY, bool(expanded))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist recent-panel state (%s); ignoring.", e,
+        )
+
+
+
+
 def load_supersampling_enabled() -> bool:
     """Read the persisted high-quality-zoom (SSAA) preference.
 
-    Defaults to ``True`` — the supersampled canvas is the better
+    Defaults to ``True`` - the supersampled canvas is the better
     experience and its cost is only paid while a viewer window is open.
     QSettings round-trips a bool as a native string on some backends, so
     accept ``"true"`` / ``1`` etc. as well as a real bool."""
@@ -315,7 +565,7 @@ def save_supersampling_enabled(enabled: bool) -> None:
 def load_auto_solve_on_import() -> bool:
     """Read whether Import Altium Design should run the solver automatically.
 
-    Defaults to ``True`` — classic extract + solve (with solve-cache fast path).
+    Defaults to ``True`` - classic extract + solve (with solve-cache fast path).
     """
     try:
         from PySide6.QtCore import QSettings
@@ -351,15 +601,13 @@ def save_auto_solve_on_import(enabled: bool) -> None:
 
 
 
-def load_recent_open_clean() -> bool:
-    """Read whether Recent Projects re-imports Altium entries clean.
-
-    Defaults to ``False`` — reuse the design / solve caches so a recent
-    project opens as fast as File > Import Altium Design would."""
+def load_show_bridge_notice() -> bool:
+    """Read whether the unannotated-bridges notice pops up. Defaults to
+    ``True``."""
     try:
         from PySide6.QtCore import QSettings
         qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
-        val = qs.value(_RECENT_OPEN_CLEAN_QS_KEY, False)
+        val = qs.value(_BRIDGE_NOTICE_QS_KEY, True)
         if isinstance(val, bool):
             return val
         if isinstance(val, str):
@@ -367,26 +615,470 @@ def load_recent_open_clean() -> bool:
         return bool(int(val))
     except Exception as e:
         logging.getLogger(__name__).debug(
-            "Could not read recent-open-clean preference (%s); using "
+            "Could not read bridge-notice preference (%s); using default.", e,
+        )
+    return True
+
+
+
+
+def save_show_bridge_notice(enabled: bool) -> None:
+    """Persist whether the unannotated-bridges notice pops up."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_BRIDGE_NOTICE_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist bridge-notice preference (%s); ignoring.", e,
+        )
+
+
+def load_show_issues_popup() -> bool:
+    """Read whether a design's errors and warnings are announced in a pop-up
+    (``True``, the default) or in a toast that needs no click."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_ISSUES_POPUP_QS_KEY, True)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read design-issues-popup preference (%s); using "
             "default.", e,
+        )
+    return True
+
+
+def save_show_issues_popup(enabled: bool) -> None:
+    """Persist whether design issues are announced in a pop-up."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_ISSUES_POPUP_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist design-issues-popup preference (%s); "
+            "ignoring.", e,
+        )
+
+
+def load_show_board_only_warning() -> bool:
+    """Read whether a board-only Altium import (a .PcbDoc with no .PrjPcb
+    found for it) shows its warning first. Defaults to ``True``."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_BOARD_ONLY_WARNING_QS_KEY, True)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read board-only-warning preference (%s); using "
+            "default.", e,
+        )
+    return True
+
+
+def save_show_board_only_warning(enabled: bool) -> None:
+    """Persist whether a board-only Altium import shows its warning."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_BOARD_ONLY_WARNING_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist board-only-warning preference (%s); ignoring.",
+            e,
+        )
+
+
+def _clean_part_number_keys(keys) -> list[str]:
+    """Trimmed, non-empty names with case-insensitive duplicates dropped
+    (the first spelling wins), order kept."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for k in keys or ():
+        text = str(k).strip()
+        if text and text.lower() not in seen:
+            seen.add(text.lower())
+            out.append(text)
+    return out
+
+
+def load_part_number_keys() -> list[str]:
+    """Read the parameter names a capacitor part number is taken from, in
+    priority order. Defaults to the built-in list. An empty saved list is
+    honoured (the user removed every name: no part numbers are read)."""
+    from fypa.caploop.identify import DEFAULT_PART_NUMBER_KEYS
+    try:
+        import json
+
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        raw = qs.value(_PART_NUMBER_KEYS_QS_KEY, None)
+        if raw is not None:
+            val = json.loads(str(raw))
+            if isinstance(val, list):
+                return _clean_part_number_keys(val)
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read part-number-keys preference (%s); using "
+            "default.", e)
+    return list(DEFAULT_PART_NUMBER_KEYS)
+
+
+def save_part_number_keys(keys) -> None:
+    """Persist the part-number parameter names (``None`` = forget the saved
+    list, so the built-in default applies again)."""
+    try:
+        import json
+
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        if keys is None:
+            qs.remove(_PART_NUMBER_KEYS_QS_KEY)
+        else:
+            qs.setValue(_PART_NUMBER_KEYS_QS_KEY,
+                        json.dumps(_clean_part_number_keys(keys)))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist part-number-keys preference (%s); ignoring.",
+            e)
+
+
+# Whether a table's "Export table" menu writes numbers as plain values (the
+# value behind the cell, unrounded, no ~ / ≥ / ✎ marks) rather than as shown.
+_TABLE_EXPORT_PLAIN_QS_KEY = "ui/table_export_plain_numbers"
+
+
+def load_table_export_plain_numbers() -> bool:
+    """Read whether table exports write plain numbers. Defaults to
+    ``False`` (numbers as shown)."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_TABLE_EXPORT_PLAIN_QS_KEY, False)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read table-export preference (%s); using default.", e)
+    return False
+
+
+def save_table_export_plain_numbers(enabled: bool) -> None:
+    """Persist whether table exports write plain numbers."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_TABLE_EXPORT_PLAIN_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist table-export preference (%s); ignoring.", e)
+
+
+# Whether a table export writes a cell Excel would mangle (+3V3 read as a
+# formula, 0603 as 603, 1-4 as a date) as ="+3V3" so Excel keeps the text.
+_TABLE_EXPORT_EXCEL_QS_KEY = "ui/table_export_excel_text"
+
+
+def load_table_export_excel_text() -> bool:
+    """Read whether table exports protect text from Excel. Defaults to
+    ``True``."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_TABLE_EXPORT_EXCEL_QS_KEY, True)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read table-export Excel preference (%s); using "
+            "default.", e)
+    return True
+
+
+def save_table_export_excel_text(enabled: bool) -> None:
+    """Persist whether table exports protect text from Excel."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_TABLE_EXPORT_EXCEL_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist table-export Excel preference (%s); "
+            "ignoring.", e)
+
+
+def load_show_setup_chooser() -> bool:
+    """Read whether the setup chooser opens when a design loads with no PDN
+    setup. Defaults to ``True``."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_SETUP_CHOOSER_QS_KEY, True)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read setup-chooser preference (%s); using default.", e,
+        )
+    return True
+
+
+def save_show_setup_chooser(enabled: bool) -> None:
+    """Persist whether the setup chooser opens on an unconfigured load."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_SETUP_CHOOSER_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist setup-chooser preference (%s); ignoring.", e,
+        )
+
+
+# Topology tab: whether the rows layout lists auto-bridges that sit off the
+# power tree.
+_TOPOLOGY_BRIDGES_QS_KEY = "ui/topology_show_bridges"
+
+
+def load_topology_show_bridges() -> bool:
+    """Read whether the rows layout lists off-tree auto-bridges. Defaults to ``False``."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_TOPOLOGY_BRIDGES_QS_KEY, False)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read topology bridges preference (%s); using default.", e,
         )
     return False
 
 
-
-
-def save_recent_open_clean(enabled: bool) -> None:
-    """Persist the recent-projects-open-clean preference for next launch."""
+def save_topology_show_bridges(enabled: bool) -> None:
+    """Persist whether the rows layout lists off-tree auto-bridges."""
     try:
         from PySide6.QtCore import QSettings
         qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
-        qs.setValue(_RECENT_OPEN_CLEAN_QS_KEY, bool(enabled))
+        qs.setValue(_TOPOLOGY_BRIDGES_QS_KEY, bool(enabled))
     except Exception as e:
         logging.getLogger(__name__).debug(
-            "Could not persist recent-open-clean preference (%s); ignoring.",
-            e,
+            "Could not persist topology bridges preference (%s); ignoring.", e,
         )
 
+
+_TOPOLOGY_ADD_HANDLES_QS_KEY = "ui/topology_show_add_handles"
+
+
+def load_topology_show_add_handles() -> bool:
+    """Read whether the rows layout draws "+ SINK" handles. Defaults to ``True``."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_TOPOLOGY_ADD_HANDLES_QS_KEY, True)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read topology add-handles preference (%s); using default.", e,
+        )
+    return True
+
+
+def save_topology_show_add_handles(enabled: bool) -> None:
+    """Persist whether the rows layout draws "+ SINK" handles."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_TOPOLOGY_ADD_HANDLES_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist topology add-handles preference (%s); ignoring.", e,
+        )
+
+
+_TOPOLOGY_GAUGES_QS_KEY = "ui/topology_show_gauges"
+
+
+def load_topology_show_gauges() -> bool:
+    """Read whether load blocks show voltage gauges. Defaults to ``True``."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_TOPOLOGY_GAUGES_QS_KEY, True)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read topology gauges preference (%s); using default.", e,
+        )
+    return True
+
+
+def save_topology_show_gauges(enabled: bool) -> None:
+    """Persist whether load blocks show voltage gauges."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_TOPOLOGY_GAUGES_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist topology gauges preference (%s); ignoring.", e,
+        )
+
+
+_TOPOLOGY_PORT_V_QS_KEY = "ui/topology_port_voltages"
+
+
+def load_topology_port_voltages() -> bool:
+    """Read whether ports show their solved voltage. Defaults to ``True``."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_TOPOLOGY_PORT_V_QS_KEY, True)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read topology port-voltage preference (%s); using "
+            "default.", e,
+        )
+    return True
+
+
+def save_topology_port_voltages(enabled: bool) -> None:
+    """Persist whether ports show their solved voltage."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_TOPOLOGY_PORT_V_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist topology port-voltage preference (%s); "
+            "ignoring.", e,
+        )
+
+
+_TOPOLOGY_GAUGE_STYLE_QS_KEY = "ui/topology_gauge_style"
+
+
+def load_topology_gauge_style() -> str:
+    """Read how load blocks show their voltage: ``"bar"`` (default) or
+    ``"text"``."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = str(qs.value(_TOPOLOGY_GAUGE_STYLE_QS_KEY, "bar")).strip().lower()
+        if val in ("bar", "text"):
+            return val
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read topology gauge style (%s); using default.", e,
+        )
+    return "bar"
+
+
+def save_topology_gauge_style(style: str) -> None:
+    """Persist how load blocks show their voltage (``"bar"`` / ``"text"``)."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_TOPOLOGY_GAUGE_STYLE_QS_KEY,
+                    "text" if style == "text" else "bar")
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist topology gauge style (%s); ignoring.", e,
+        )
+
+
+_TOPOLOGY_CASCADE_QS_KEY = "ui/topology_cascade"
+
+
+def load_topology_cascade() -> bool:
+    """Read whether the rows layout draws regulators inline. Defaults to ``False``."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_TOPOLOGY_CASCADE_QS_KEY, False)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read topology cascade preference (%s); using default.", e,
+        )
+    return False
+
+
+def save_topology_cascade(enabled: bool) -> None:
+    """Persist whether the rows layout draws regulators inline."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_TOPOLOGY_CASCADE_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist topology cascade preference (%s); ignoring.", e,
+        )
+
+
+_AUTOSETUP_DIR_QS_KEY = "autosetup/datasheet_dir"
+
+
+def load_autosetup_datasheet_dir() -> str:
+    """Last datasheet folder used by the Topology tab's Auto setup ("" if none)."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        return str(qs.value(_AUTOSETUP_DIR_QS_KEY, "") or "")
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read auto-setup datasheet folder (%s); using none.", e)
+    return ""
+
+
+def save_autosetup_datasheet_dir(path: str) -> None:
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_AUTOSETUP_DIR_QS_KEY, path or "")
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist auto-setup datasheet folder (%s); ignoring.", e)
 
 
 
@@ -428,6 +1120,115 @@ def save_via_no_current_opacity(opacity: float) -> None:
         )
 
 
+
+
+_MARKERS_ALWAYS_ON_TOP_QS_KEY = "ui/markers_always_on_top"
+
+
+def load_markers_always_on_top() -> bool:
+    """Read whether viewport markers (sources, sinks, series parts, vias…)
+    paint over every layer. ``True`` (the default); ``False`` hides a
+    marker where copper drawn above its layer covers it, in 2D and 3D."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_MARKERS_ALWAYS_ON_TOP_QS_KEY, True)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read markers-always-on-top preference (%s); using "
+            "default.", e,
+        )
+    return True
+
+
+def save_markers_always_on_top(enabled: bool) -> None:
+    """Persist the markers-always-on-top preference for next launch."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_MARKERS_ALWAYS_ON_TOP_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist markers-always-on-top preference (%s); "
+            "ignoring.", e,
+        )
+
+
+_SHOW_BOARD_ORIGIN_QS_KEY = "ui/show_board_origin"
+
+
+def load_show_board_origin() -> bool:
+    """Read whether the board view shows the origin glyph at
+    (0 mm, 0 mm). ``False`` (the default)."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_SHOW_BOARD_ORIGIN_QS_KEY, False)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read show-board-origin preference (%s); using "
+            "default.", e,
+        )
+    return False
+
+
+def save_show_board_origin(enabled: bool) -> None:
+    """Persist the show-board-origin preference for next launch."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_SHOW_BOARD_ORIGIN_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist show-board-origin preference (%s); "
+            "ignoring.", e,
+        )
+
+
+_SHOW_RELIEF_AXIS_QS_KEY = "ui/show_relief_axis"
+
+
+def load_show_relief_axis() -> bool:
+    """Read whether the ignoring-layers relief view shows its axis (the
+    vertical ruler beside the copper). ``False`` (the default)."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_SHOW_RELIEF_AXIS_QS_KEY, False)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read show-relief-axis preference (%s); using "
+            "default.", e,
+        )
+    return False
+
+
+def save_show_relief_axis(enabled: bool) -> None:
+    """Persist the show-relief-axis preference for next launch."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_SHOW_RELIEF_AXIS_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist show-relief-axis preference (%s); "
+            "ignoring.", e,
+        )
 
 
 def load_adaptive_regulator_gain() -> bool:
@@ -511,7 +1312,7 @@ _FUSE_BACKENDS = ("clipper", "shapely", "verify")
 
 # Subset offered in the Settings dialog. "verify" stays a valid backend for the
 # env var / tools/bench_fuse.py qualification path, but is not a user-facing
-# runtime choice (it runs both engines every bucket — a validation mode, not a
+# runtime choice (it runs both engines every bucket - a validation mode, not a
 # setting to leave on).
 _FUSE_BACKENDS_UI = ("clipper", "shapely")
 
@@ -632,10 +1433,10 @@ def save_minres_budget_s(seconds: int) -> None:
 def _apply_performance_prefs() -> None:
     """Apply the persisted Performance preferences to both execution paths:
 
-    * ``os.environ`` — so a spawned subprocess solve (which reads these at
+    * ``os.environ`` - so a spawned subprocess solve (which reads these at
       import) inherits them; and, for the fuse backend, so ``_clipper_fuse``
       picks it up per call.
-    * pdnsolver module globals via its setters — for the in-process solve.
+    * pdnsolver module globals via its setters - for the in-process solve.
 
     Called once at startup and again whenever a Performance control changes."""
     fb = load_fuse_backend()

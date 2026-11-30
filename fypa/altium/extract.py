@@ -15,7 +15,7 @@ Conventions
   the sentinel returned by altium_monkey on tracks that are not part of a
   polygon outline.
 - A primitive owned by a polygon pour inherits that polygon's net when it
-  carries none of its own — Altium keeps the net on the `Polygons6` record for
+  carries none of its own - Altium keeps the net on the `Polygons6` record for
   poured copper (regions for a solid fill, tracks/arcs for a hatched one).
   Tracks and arcs also record whether that parent pour is hatched, because a
   hatched pour's perimeter is real copper rather than boundary artwork.
@@ -24,6 +24,8 @@ Public entry: :func:`extract_project`.
 """
 from __future__ import annotations
 
+import contextlib
+import gc
 import logging
 import math
 import re
@@ -91,8 +93,8 @@ class RawTrack:
     component_index: int      # -1 if not part of a component
     is_keepout: bool
     # True when the parent polygon pour is *not* solid-filled (any hatch
-    # style, or "outlines only"). A hatched pour's copper IS its tracks —
-    # including the perimeter — so `is_polygon_outline` must not exclude
+    # style, or "outlines only"). A hatched pour's copper IS its tracks -
+    # including the perimeter - so `is_polygon_outline` must not exclude
     # them the way it does for a solid pour. See `_polygon_lookup`.
     polygon_hatched: bool = False
 
@@ -108,7 +110,7 @@ class RawArc:
     net_index: int
     is_keepout: bool
     # An arc that forms part of a *solid* polygon-pour outline (flags1 & 0x02)
-    # is boundary artwork, not copper — the poured copper is the region/fill.
+    # is boundary artwork, not copper - the poured copper is the region/fill.
     # Like is_polygon_outline tracks, these must be excluded from the copper
     # geometry or a rounded-corner pour gains a spurious band of copper along
     # its outline. A hatched pour is the exception: see `polygon_hatched`.
@@ -126,7 +128,7 @@ class RawVia:
     layer_end: int            # Altium layer_id of via bottom layer
     net_index: int
     # IPC-4761 fill / protection metadata. ``ipc4761_via_type`` is the raw
-    # Altium enum integer (0 = NONE / unprotected, 9–12 = fill variants).
+    # Altium enum integer (0 = NONE / unprotected, 9-12 = fill variants).
     # ``fill_material`` is the free-text material string from the FILLING
     # IPC-4761 feature row (e.g. "", "Copper", "Silver Epoxy", "Polymer");
     # empty when no fill row exists. FYPA's via-barrel resistance model
@@ -134,11 +136,29 @@ class RawVia:
     # in parallel with the plated wall.
     ipc4761_via_type: int = 0
     fill_material: str = ""
+    # Layers inside the barrel's span that the hole does NOT connect to: no
+    # copper reaches the drill wall there (the layer's copper is cleared
+    # back from the hole). Set by the Gerber importer, whose drill hits carry
+    # no pad data; the Altium path leaves it empty. Such a layer gets no pad
+    # disc and no barrel coupling - see :func:`via_connected_layers`.
+    unconnected_layer_ids: tuple[int, ...] = ()
+
+
+def via_connected_layers(v, span) -> list[int]:
+    """``span`` (layer ids the via barrel passes through) minus the layers
+    the via doesn't connect to (``RawVia.unconnected_layer_ids``, or the
+    ``"unconnected_layer_ids"`` key of a metadata via dict)."""
+    skip = (v.get("unconnected_layer_ids") if isinstance(v, dict)
+            else getattr(v, "unconnected_layer_ids", None))
+    if not skip:
+        return list(span)
+    skip = {int(i) for i in skip}
+    return [lid for lid in span if int(lid) not in skip]
 
 
 @dataclass(frozen=True, slots=True)
 class RawHole:
-    """A non-plated through hole (NPTH) — a mechanical / mounting hole with
+    """A non-plated through hole (NPTH) - a mechanical / mounting hole with
     no copper barrel, no net and no layer span. It carries no electrical
     role, so it is never meshed; it is surfaced purely so the viewer can
     draw it as the "Non Plated TH" Board Features overlay. ``diameter_mm``
@@ -168,7 +188,7 @@ class RawPad:
     # short axis), length = ``slot_length_mm`` (long axis), rotated by
     # ``slot_rotation_deg`` *relative to* the pad's own ``rotation_deg``.
     # A slot is only "real" when ``hole_shape == 2`` and the slot is longer
-    # than the bore (``slot_length_mm > hole_mm``) — see :func:`is_slot_hole`.
+    # than the bore (``slot_length_mm > hole_mm``) - see :func:`is_slot_hole`.
     hole_shape: int = 0
     slot_length_mm: float = 0.0
     slot_rotation_deg: float = 0.0
@@ -180,6 +200,10 @@ class RawPad:
     # Empty for ordinary uniform pads (the top-level fields then apply on every
     # copper layer the pad touches).
     layer_variations: tuple[tuple[int, int, float, float, int], ...] = ()
+    # The schematic pin's name ("VIN", "SW") when the board file carries it
+    # (KiCad's ``pinfunction``). Altium pin names come from the compiled
+    # netlist instead, so this stays empty there.
+    pin_name: str = ""
 
 
 def slot_hole_geometry(pad) -> tuple[str, float, float, float] | None:
@@ -190,10 +214,10 @@ def slot_hole_geometry(pad) -> tuple[str, float, float, float] | None:
     ``rotation_deg`` is absolute (the slot rotation composed with the pad's
     own rotation). ``kind`` is:
 
-    * ``"rect"`` — Altium ``hole_shape == 1``: a rectangular / square-cornered
+    * ``"rect"`` - Altium ``hole_shape == 1``: a rectangular / square-cornered
       hole (a rectangular slot when ``slot_size`` adds length, a plain square
       when it does not).
-    * ``"obround"`` — Altium ``hole_shape == 2``: a rounded-end slot. Only
+    * ``"obround"`` - Altium ``hole_shape == 2``: a rounded-end slot. Only
       counts when genuinely longer than the bore; a zero-length obround is
       just a round hole, so this returns ``None`` (matching altium_monkey).
 
@@ -277,7 +301,7 @@ class RawShapeBasedRegion:
     """A filled copper region from Altium's ``ShapeBasedRegions6`` stream.
 
     Same role as :class:`RawRegion` but the outline can contain circular-arc
-    segments — these come from manually-placed "Place > Region" objects with
+    segments - these come from manually-placed "Place > Region" objects with
     arc edges and from polygon pours rendered with thermal-relief spokes /
     rounded clearances. Holes remain simple polylines (Altium stores them as
     double-precision vertices with no arc info).
@@ -318,6 +342,24 @@ class RawFill:
 
 
 @dataclass(frozen=True, slots=True)
+class RawSplitPlane:
+    """One region of a split internal plane (a ``Polygons6`` record with
+    ``POLYGONTYPE=Split Plane``).
+
+    A plane layer split between several nets has ``(Multiple Nets)`` as its
+    plane net name; each region's copper and net come from these records.
+    ``outline`` is the region's boundary in mm, origin-corrected, arcs
+    discretised. Altium draws the split line's width as the gap between
+    neighbouring outlines; a region drawn inside another (an island) is cut
+    out of the larger one, so a point belongs to the smallest region that
+    contains it."""
+    layer_id: int
+    net_index: int
+    outline: tuple[Pt2D, ...]
+    holes: tuple[tuple[Pt2D, ...], ...] = ()  # the polygon's cutouts
+
+
+@dataclass(frozen=True, slots=True)
 class RawText:
     """A PCB text string (from Altium's ``Texts6`` stream).
 
@@ -348,6 +390,12 @@ class RawText:
     font_name: str = ""
     is_bold: bool = False
     is_italic: bool = False
+    # Altium's text-box placement (AD19+, ``is_justification_valid``): when
+    # True, ``center`` is the bottom-left corner of the drawn glyphs' box in
+    # the text's own (rotated) frame - whatever the justification - rather
+    # than a baseline origin. Verified on TrueType text, whose ink extents
+    # match ``textbox_rect`` to 0.2 %.
+    box_anchor: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,8 +418,8 @@ class RawPcbComponent:
     # Altium ``ComponentKind`` as stored on the PCB record (COMPONENTKIND /
     # VERSION2 / VERSION3). Same encoding as
     # :attr:`RawSchComponent.component_kind`. Captured on both sides because a
-    # Net Tie can exist only on the PCB — added by ECO, or a board opened
-    # without its schematics — and the auto-bridge has to see it there too.
+    # Net Tie can exist only on the PCB - added by ECO, or a board opened
+    # without its schematics - and the auto-bridge has to see it there too.
     component_kind: int = 0
     # Hierarchy path of UniqueIDs from root sheet symbol(s) down to the
     # schematic component (PCB ``SOURCEUNIQUEID``, e.g. ``\XOZXOXGE\QJGQOCLZ``).
@@ -414,7 +462,7 @@ class RawStackupLayer:
     # Relative permittivity (Dk) and loss tangent (Df) of the dielectric
     # BELOW this copper layer (the same gap ``dielectric_thickness_mm``
     # measures). A multi-ply gap (core + prepreg) is thickness-weighted.
-    # ``None`` when the .PcbDoc doesn't store a value — consumers fall back
+    # ``None`` when the .PcbDoc doesn't store a value - consumers fall back
     # to their own default. Not used by the DC solve (conductance is
     # Dk-independent); carried for the PDN inductance/impedance analyses.
     dielectric_dk: float | None = None
@@ -469,6 +517,42 @@ class RawSchSheetSymbol:
     parameters: dict[str, str] = field(default_factory=dict)
 
 
+def _pickle_by_constructor(cls):
+    """Pickle ``cls`` as ``cls(*field_values)``.
+
+    ``dataclass(slots=True)`` pickles through generated ``__getstate__`` /
+    ``__setstate__`` that call ``dataclasses.fields()`` on every object -
+    the bulk of reading or writing a big board's millions of records from the
+    extract caches. Reconstructing through the constructor stores the same
+    values and is ~2-4x faster both ways. Only for record classes with no
+    ``__post_init__`` and no ``init=False`` fields, so the constructor
+    rebuilds exactly what was saved; pickles written before this still load
+    through the generated ``__setstate__``.
+    """
+    from dataclasses import fields
+    from operator import attrgetter
+
+    names = [f.name for f in fields(cls)]
+    assert all(f.init for f in fields(cls)) and not hasattr(cls, "__post_init__")
+    get = attrgetter(*names)
+    if len(names) == 1:
+        def __reduce__(self):
+            return (cls, (get(self),))
+    else:
+        def __reduce__(self):
+            return (cls, get(self))
+    cls.__reduce__ = __reduce__
+    return cls
+
+
+for _record_cls in (Pt2D, RawTrack, RawArc, RawVia, RawHole, RawPad, RawRegion,
+                    RawRegionVertex, RawShapeBasedRegion, RawFill,
+                    RawSplitPlane, RawText, RawPcbComponent, RawNet,
+                    RawStackupLayer, RawSchComponent, RawSchSheetSymbol):
+    _pickle_by_constructor(_record_cls)
+del _record_cls
+
+
 @dataclass(frozen=True, slots=True)
 class ExtractedProject:
     prjpcb_path: Path
@@ -498,7 +582,7 @@ class ExtractedProject:
     # Lazily filled single-sheet netlists, keyed like :attr:`schdoc_paths`.
     # Empty until a child-sheet local-net fallback needs a sheet, and dropped
     # by ``__getstate__`` so it never reaches the design-info pickle (see
-    # there) — it is a rebuildable cache, not project data.
+    # there) - it is a rebuildable cache, not project data.
     sheet_netlists: dict[str, Any] = field(default_factory=dict)
     # altium_monkey ≥ 2026.7 maps netlist ``source_sheets`` to physical page
     # ids (``physical:0:logical:0:main.SchDoc:child:…``). This tuple maps each
@@ -522,6 +606,9 @@ class ExtractedProject:
     # Non-plated through holes (mounting / mechanical holes). Empty default
     # so older callers that build ExtractedProject without them keep working.
     npth_holes: tuple[RawHole, ...] = ()
+    # Regions of split internal planes (``(Multiple Nets)`` plane layers),
+    # each with its own net. Empty when no plane is split.
+    split_planes: tuple[RawSplitPlane, ...] = ()
     # Internal-plane modelling rules, sourced from the Altium design rules.
     # ``plane_clearance_mm`` is the anti-pad gap punched around a foreign-net
     # through feature (PlaneClearance). The ``plane_relief_*`` fields describe
@@ -533,6 +620,17 @@ class ExtractedProject:
     plane_relief_air_gap_mm: float = 0.0
     plane_relief_conductor_width_mm: float = 0.0
     plane_relief_entries: int = 4
+    # Warnings the reader raised about the design file itself (e.g. a KiCad
+    # board format FYPA was not checked against). ``load_project`` adds them
+    # to the annotation warnings so they reach the Design issues panel.
+    load_notes: tuple[str, ...] = ()
+    # Designators the design file itself marks as not placed (KiCad's Do not
+    # populate). ``load_project`` leaves them out like an assembly variant's
+    # Not Fitted parts. Altium's equivalent lives in its variants instead.
+    not_fitted_designators: tuple[str, ...] = ()
+    # Net names the schematic puts a power symbol on (KiCad's ``power:``
+    # symbols). Altium's come from the compiled netlist and the SchDocs.
+    power_port_nets: tuple[str, ...] = ()
 
     def __getstate__(self) -> dict:
         """Drop :attr:`sheet_netlists` from the pickle.
@@ -555,7 +653,7 @@ class ExtractedProject:
 
     def __setstate__(self, state: dict) -> None:
         # frozen=True blocks setattr, and slots=True means there is no
-        # __dict__ to update — set each slot directly.
+        # __dict__ to update - set each slot directly.
         for name, value in state.items():
             object.__setattr__(self, name, value)
 
@@ -574,7 +672,7 @@ class ExtractedProject:
             seen.add(cur)
             cur = by_id[cur].next_layer_id
         # A well-formed chain terminates with next_layer_id == 0. A single-layer
-        # flex board is a legitimate 1-long chain (Top → 0) — trust it. Only
+        # flex board is a legitimate 1-long chain (Top → 0) - trust it. Only
         # fall back to the artwork scan when the linkage is actually broken:
         # empty (id=1 absent), a dangling next_layer_id, or a cycle (cur != 0).
         if not ordered or cur != 0:
@@ -625,7 +723,7 @@ def _polygon_net_of(poly) -> int | None:
     missing ``NET`` field as ``int(record.get('NET', 0))``, so a net-less
     polygon is indistinguishable from one genuinely on net index 0. Inheriting
     that would silently attach pour copper to whichever net happens to sit at
-    index 0 — 27 of Corvette's 134 polygons carry no ``NET`` field at all, and
+    index 0 - 27 of Corvette's 134 polygons carry no ``NET`` field at all, and
     were landing on ``PWR_I2C.SDA``. The raw record is consulted so "absent"
     stays absent; a polygon built programmatically has no raw record, and there
     ``poly.net`` is all we have.
@@ -644,7 +742,7 @@ def _polygon_is_hatched(poly) -> bool:
     """True when a pour is not solid-filled, so its copper is tracks and arcs.
 
     Note the two distinct "None"s: a *missing* ``hatch_style`` attribute
-    (Python ``None``) means solid — that is altium_monkey's own default —
+    (Python ``None``) means solid - that is altium_monkey's own default -
     whereas the *string* ``'None'`` is Altium's "outlines only" fill, whose
     copper really is just the perimeter tracks.
     """
@@ -656,7 +754,7 @@ def _polygon_lookup(pcb):
     """Return ``(net_of, hatched_of)`` resolvers mapping a primitive's
     ``polygon_index`` to facts about its parent ``Polygons6`` record.
 
-    Both are resolved once per polygon up front — a board has a hundred or so
+    Both are resolved once per polygon up front - a board has a hundred or so
     pours but tens of thousands of primitives asking about them.
     """
     polygons = list(getattr(pcb, "polygons", None) or ())
@@ -693,7 +791,7 @@ def _extract_tracks(pcb, ox_mm: float, oy_mm: float) -> tuple[RawTrack, ...]:
 
     A hatched (or outlines-only) pour renders its copper as tracks, and Altium
     leaves those tracks' own ``net_index`` unlinked (0xFFFF) because the net
-    assignment lives on the parent ``Polygons6`` record — the same split
+    assignment lives on the parent ``Polygons6`` record - the same split
     :func:`_extract_regions` already handles for solid pours. Without this the
     hatch lines arrive as NO_NET and drop out of the per-net pipeline.
     """
@@ -721,7 +819,7 @@ def _extract_tracks(pcb, ox_mm: float, oy_mm: float) -> tuple[RawTrack, ...]:
 
 def _extract_arcs(pcb, ox_mm: float, oy_mm: float) -> tuple[RawArc, ...]:
     """Extract ``Arcs6`` records, inheriting the parent polygon's net exactly
-    as :func:`_extract_tracks` does — a hatched pour's rounded corners and
+    as :func:`_extract_tracks` does - a hatched pour's rounded corners and
     curved perimeter arrive as polygon-owned arcs with no net of their own."""
     poly_net, poly_hatched = _polygon_lookup(pcb)
     out: list[RawArc] = []
@@ -784,6 +882,7 @@ def _extract_texts(pcb, ox_mm: float, oy_mm: float) -> tuple[RawText, ...]:
             font_name=str(getattr(t, "font_name", "") or ""),
             is_bold=bool(getattr(t, "is_bold", False)),
             is_italic=bool(getattr(t, "is_italic", False)),
+            box_anchor=bool(getattr(t, "is_justification_valid", False)),
         ))
     return tuple(out)
 
@@ -806,7 +905,7 @@ def _extract_vias(pcb, ox_mm: float, oy_mm: float) -> tuple[RawVia, ...]:
 
 # IPC-4761 FILLING feature type enum value (PcbViaStructureFeatureType.FILLING).
 # Repeated here so fypa.altium.extract has no hard import dependency on
-# altium_monkey enums — the value is part of the on-disk Altium format.
+# altium_monkey enums - the value is part of the on-disk Altium format.
 _IPC4761_FEATURE_FILLING: int = 3
 
 
@@ -816,8 +915,8 @@ def _via_fill_material(v) -> str:
     Altium stores per-feature material strings on the via_structure side-table
     record (see ``altium_pcb_via_structure.AltiumPcbViaStructure``). A via
     with no structure attached (most commonly because it has IPC-4761 type
-    NONE) returns the empty string. The material text is free-form — Altium
-    surfaces it verbatim in the Via dialog — and downstream code is expected
+    NONE) returns the empty string. The material text is free-form - Altium
+    surfaces it verbatim in the Via dialog - and downstream code is expected
     to do case-insensitive substring matching ("copper", "silver", etc.) to
     classify it.
     """
@@ -871,7 +970,7 @@ def _pad_layer_variations(
         except Exception:
             continue
         l_cr = int(corner_list[lid - 1]) if lid - 1 < len(corner_list) else corner_pct
-        # Skip layers identical to the top-level (uniform) values — the
+        # Skip layers identical to the top-level (uniform) values - the
         # geometry builder falls back to those, so storing them is redundant.
         if (l_shape == shape and l_cr == corner_pct
                 and abs(l_w - width_mm) < 1e-6 and abs(l_h - height_mm) < 1e-6):
@@ -904,7 +1003,7 @@ def _extract_pads(pcb, ox_mm: float, oy_mm: float) -> tuple[RawPad, ...]:
             is_plated=bool(getattr(p, 'is_plated', True)),
             hole_shape=int(getattr(p, 'hole_shape', 0) or 0),
             # slot_size is in Altium internal units (10000/mil), like region
-            # vertices — reuse region_raw_to_mm for the conversion.
+            # vertices - reuse region_raw_to_mm for the conversion.
             slot_length_mm=region_raw_to_mm(
                 float(getattr(p, 'slot_size', 0) or 0)),
             slot_rotation_deg=float(getattr(p, 'slot_rotation', 0.0) or 0.0),
@@ -959,7 +1058,7 @@ def _split_holes(hole_vertices, hole_count: int,
             for ring in rings
         )
 
-    # Closure split disagreed with hole_count — fall back to equal division if
+    # Closure split disagreed with hole_count - fall back to equal division if
     # it divides evenly, else dump as a single ring. Either way, warn: the
     # flat-list shape is not what we expected and the result may be wrong.
     total = len(hole_vertices)
@@ -984,7 +1083,7 @@ def _extract_regions(pcb, ox_mm: float, oy_mm: float) -> tuple[RawRegion, ...]:
     Altium's Regions6 records (the filled output of polygon pours) often have
     ``net_index = None`` because the net assignment lives on the parent
     Polygons6 record. Without this inheritance, the largest copper pours on
-    the board come out unassigned — wreaking havoc on per-net-aware FEM.
+    the board come out unassigned - wreaking havoc on per-net-aware FEM.
     """
     _polygon_net, _ = _polygon_lookup(pcb)
 
@@ -1014,7 +1113,7 @@ def _shape_based_vertex(v, ox_mm: float, oy_mm: float) -> RawRegionVertex:
     """Convert one ``PcbExtendedVertex`` to a :class:`RawRegionVertex`.
 
     Extended vertices store position and (optional) arc-centre + radius in
-    Altium's internal integer unit (10000 per mil) — same scaling as
+    Altium's internal integer unit (10000 per mil) - same scaling as
     Regions6 vertices. Arc start/end angles are in degrees.
     """
     is_arc = bool(getattr(v, "is_round", False)) and float(getattr(v, "radius", 0) or 0) > 0
@@ -1052,7 +1151,7 @@ def _extract_shape_based_regions(pcb, ox_mm: float, oy_mm: float,
     Polygon pours are rendered into this stream by Altium (with thermal
     reliefs / clearance gaps already applied), and manually-placed regions
     with arc edges land here too. Net inheritance from the parent polygon
-    follows the same rule as :func:`_extract_regions` — if the region
+    follows the same rule as :func:`_extract_regions` - if the region
     record itself has no net but is owned by a polygon, take the polygon's
     net so polygon-pour copper isn't silently dropped from the per-net
     pipeline.
@@ -1083,7 +1182,7 @@ def _extract_shape_based_regions(pcb, ox_mm: float, oy_mm: float,
             raw_net = _polygon_net(poly_idx)
         # A standalone unassigned SBR (0xFFFF with no parent polygon, or a
         # polygon that is itself unassigned) must become NO_NET, not the phantom
-        # net 65535 — otherwise the editor-mode path treats 0xFFFF as a real
+        # net 65535 - otherwise the editor-mode path treats 0xFFFF as a real
         # active net. Regions6 already maps its sentinel to None; do the same.
         if raw_net == 0xFFFF:
             raw_net = None
@@ -1149,7 +1248,7 @@ def _extract_pcb_components(pcb, ox_mm: float, oy_mm: float,
     out: list[RawPcbComponent] = []
     for c in pcb.components:
         # One corrupt/hand-edited component record (bad mil string, malformed
-        # rotation, etc.) must not abort the entire project load — warn and
+        # rotation, etc.) must not abort the entire project load - warn and
         # skip it. A dropped component only loses its designator overlay /
         # any PDN annotations it carried; the copper geometry is unaffected.
         try:
@@ -1227,6 +1326,70 @@ def _extract_board_outline(pcb, ox_mm: float, oy_mm: float) -> tuple[Pt2D, ...]:
     return tuple(pts)
 
 
+def _polygon_ring_mm(verts, ox_mm: float, oy_mm: float) -> tuple[Pt2D, ...]:
+    """A ``Polygons6`` vertex ring as a closed polyline in mm. A vertex of
+    ``kind == 1`` begins an arc to the next vertex; it is discretised the way
+    :func:`_extract_board_outline` discretises the board outline."""
+    from altium_monkey.altium_board import resolve_outline_arc_segment
+    n = len(verts)
+    pts: list[Pt2D] = []
+    for i, v in enumerate(verts):
+        x0 = mils_to_mm(v.x_mils) - ox_mm
+        y0 = mils_to_mm(v.y_mils) - oy_mm
+        pts.append(Pt2D(x0, y0))
+        r_mm = mils_to_mm(getattr(v, "radius_mils", 0.0) or 0.0)
+        if int(getattr(v, "kind", 0) or 0) != 1 or r_mm <= 0.0:
+            continue
+        clockwise, sweep_deg = resolve_outline_arc_segment(v, verts[(i + 1) % n])
+        if sweep_deg <= 0.0:
+            continue
+        cx = mils_to_mm(v.center_x_mils) - ox_mm
+        cy = mils_to_mm(v.center_y_mils) - oy_mm
+        start_ang = math.atan2(y0 - cy, x0 - cx)
+        sweep_rad = math.radians(sweep_deg) * (-1.0 if clockwise else 1.0)
+        steps = max(4, int(abs(sweep_rad) * r_mm / 0.1))
+        for k in range(1, steps):
+            ang = start_ang + sweep_rad * (k / steps)
+            pts.append(Pt2D(cx + r_mm * math.cos(ang), cy + r_mm * math.sin(ang)))
+    return tuple(pts)
+
+
+# Altium's ``Polygons6`` layer token for internal plane n is ``PLANE<n>``.
+_PLANE_LAYER_TOKEN = re.compile(r"^PLANE(\d+)$", re.IGNORECASE)
+
+
+def _extract_split_planes(pcb, ox_mm: float, oy_mm: float
+                          ) -> tuple[RawSplitPlane, ...]:
+    """Every split-plane region (``POLYGONTYPE=Split Plane``) with its net.
+
+    A plane layer whose net is ``(Multiple Nets)`` is divided between nets by
+    these records; without them the layer has no copper at all, and every via
+    that reaches a net only through the plane is an island."""
+    from altium_monkey.altium_record_types import PcbLayer
+    internal_plane_1 = int(PcbLayer.INTERNAL_PLANE_1.value)
+    out: list[RawSplitPlane] = []
+    for poly in list(getattr(pcb, "polygons", None) or ()):
+        if str(getattr(poly, "polygon_type", "")).strip().lower() != "split plane":
+            continue
+        m = _PLANE_LAYER_TOKEN.match(str(getattr(poly, "layer", "")).strip())
+        net = _polygon_net_of(poly)
+        verts = list(getattr(poly, "outline", None) or ())
+        if m is None or net is None or len(verts) < 3:
+            log.warning("Split-plane region on layer %r (net %r, %d vertices) "
+                        "skipped: no plane layer, net or outline",
+                        getattr(poly, "layer", None), net, len(verts))
+            continue
+        out.append(RawSplitPlane(
+            layer_id=internal_plane_1 + int(m.group(1)) - 1,
+            net_index=net,
+            outline=_polygon_ring_mm(verts, ox_mm, oy_mm),
+            holes=tuple(_polygon_ring_mm(list(c), ox_mm, oy_mm)
+                        for c in (getattr(poly, "cutouts", None) or ())
+                        if len(c) >= 3),
+        ))
+    return tuple(out)
+
+
 def _v9_dielectric_gaps(pcb) -> dict[str, tuple[float | None, float | None]]:
     """Per-copper-layer (Dk, Df) of the dielectric gap below it, keyed by the
     copper layer's lower-cased display name.
@@ -1274,7 +1437,7 @@ def _extract_stackup(pcb) -> tuple[RawStackupLayer, ...]:
     # (1..16, parsed from the ``PLANE<n>NETNAME`` board records), NOT by the
     # stackup ``layer_id``. Looking it up directly with a stackup layer_id
     # (Top=1, Mid=2..31, Bottom=32) mis-flags signal layers whose id happens
-    # to collide with a plane index as planes — see issue #4. Map each plane
+    # to collide with a plane index as planes - see issue #4. Map each plane
     # index into the legacy internal-plane layer-id space (Internal Plane 1 ==
     # PcbLayer.INTERNAL_PLANE_1 == 39) so it only matches a stackup entry that
     # is genuinely an internal plane.
@@ -1310,7 +1473,7 @@ def _extract_stackup(pcb) -> tuple[RawStackupLayer, ...]:
         ))
 
     # Internal-plane layers (legacy ids 39-54) are never present in the legacy
-    # ``LAYER1..32`` stackup above — they live only in the resolved physical
+    # ``LAYER1..32`` stackup above - they live only in the resolved physical
     # stack. When the board assigns planes to nets, splice them in so the
     # enabled-copper walk (which follows ``next_layer_id``, already pointing at
     # the plane ids) traverses them and downstream geometry can model them.
@@ -1546,7 +1709,7 @@ def _sheet_ignored_pins_by_component(
     SchDoc layout): ``pin.pin_parameters`` when the library attached them, and
     sheet ``all_objects`` parameters whose ``owner_index`` equals the pin's
     ``_record_index``. Component-owned parameters (owner → component record)
-    are ignored here — use ``PDN_IGNORE_PINS`` on the part when pin-level
+    are ignored here - use ``PDN_IGNORE_PINS`` on the part when pin-level
     ownership cannot be resolved.
     """
     ignored: list[set[str]] = [set() for _ in components]
@@ -1608,7 +1771,7 @@ def _extract_sch_component(
     """Extract one component's designator + parameters + pin list from its children.
 
     Returns None if the component has no AltiumSchDesignator child (rare; usually
-    means a non-instantiated symbol — safe to skip for PDN purposes).
+    means a non-instantiated symbol - safe to skip for PDN purposes).
 
     ``ignored_pins`` comes from the sheet-level batch in
     :func:`_extract_sch_components`; when omitted, pin-owned ignores are not
@@ -1708,7 +1871,7 @@ def _parameters_owned_by_index(schdoc, owner_index: int) -> dict[str, str]:
 
     altium_monkey attaches sheet-symbol parameters this way (OwnerIndex →
     sheet symbol ``index_in_sheet``). They are *not* placed on
-    ``symbol.children`` — that list only holds entries / name / filename.
+    ``symbol.children`` - that list only holds entries / name / filename.
     """
     parameters: dict[str, str] = {}
     for param in getattr(schdoc, "parameters", ()) or ():
@@ -1813,12 +1976,12 @@ def list_pcbdoc_paths(prjpcb_path: str | Path) -> list[Path]:
     Cheap: just opens the .PrjPcb to enumerate document paths; does not
     parse the PCB binary OR any SchDoc. Used by the GUI launcher / CLI to
     pick a board when the project contains more than one, and on the
-    cache-hit fast path before the solve cache lookup — so it must not
+    cache-hit fast path before the solve cache lookup - so it must not
     trigger AltiumDesign.from_prjpcb, which eagerly parses every SchDoc.
     """
     # AltiumPrjPcb is not exposed at altium_monkey's top level (its
     # __getattr__ lazy-loader only handles AltiumDesign / AltiumSchDoc /
-    # AltiumPcbDoc / etc.) — import from the submodule directly.
+    # AltiumPcbDoc / etc.) - import from the submodule directly.
     from altium_monkey.altium_prjpcb import AltiumPrjPcb
     prjpcb_path = Path(prjpcb_path)
     if not prjpcb_path.exists():
@@ -1933,51 +2096,241 @@ def _collect_schdoc_paths(
 
 def extract_project(prjpcb_path: str | Path,
                     pcbdoc_selector: str | Path | None = None,
+                    cache_dir: str | Path | None = None,
+                    read_cache: bool = True,
                     ) -> ExtractedProject:
     """Parse a `.PrjPcb` and return an :class:`ExtractedProject` snapshot.
 
-    The project's PCB document is loaded via :meth:`AltiumDesign.load_pcbdoc`;
-    all schematic documents found in the project are scanned for component
-    parameters (the source of ADNE_* annotations in the next pipeline stage).
+    The project's PCB document is parsed with altium_monkey's
+    ``AltiumPcbDoc.from_file`` (what ``AltiumDesign.load_pcbdoc`` calls); all
+    schematic documents in the project are scanned for component parameters
+    (the source of PDN_* annotations in the next pipeline stage) and compiled
+    into the project netlist.
 
     ``pcbdoc_selector`` chooses among multiple ``.PcbDoc`` files in the
-    project (forwarded to ``AltiumDesign.load_pcbdoc``). Accepts an
-    absolute path, a project-relative path, a filename, or a stem.
+    project, resolved exactly as ``AltiumDesign.load_pcbdoc`` would. Accepts
+    an absolute path, a project-relative path, a filename, or a stem.
     ``None`` keeps altium_monkey's default (first PcbDoc).
-    """
-    prjpcb_path = Path(prjpcb_path)
-    if not prjpcb_path.exists():
-        raise FileNotFoundError(f"PrjPcb not found: {prjpcb_path}")
 
-    log.info("Loading Altium project: %s", prjpcb_path)
+    ``cache_dir`` enables two independent extract caches in that folder:
+    :data:`PCB_EXTRACT_CACHE_NAME` (the board's Raw* records, keyed on the
+    PcbDoc file) and :data:`SCH_EXTRACT_CACHE_NAME` (components, sheet
+    symbols and the compiled netlist, keyed on every schematic-side file the
+    design read). Editing only the board or only the schematics re-does only
+    that half; a half that is re-extracted is written back.
+    ``read_cache=False`` forces both halves to be re-extracted (a clean load)
+    but still refreshes the caches. ``None`` disables caching.
+
+    A KiCad ``.kicad_pcb`` / ``.kicad_pro`` path is read by
+    :func:`fypa.kicad.extract.extract_kicad_project` instead (one board per
+    project, so ``pcbdoc_selector`` is ignored; the read is fast enough that
+    it is not cached).
+
+    A ``.PcbDoc`` path is an Altium board imported without its project
+    (:func:`fypa.design_source.is_board_only_path`): only the board is read
+    (``pcbdoc_selector`` is ignored) and the schematic fields are empty.
+    """
+    from fypa.design_source import is_board_only_path
+    from fypa.kicad import is_kicad_path
+    if is_kicad_path(prjpcb_path):
+        from fypa.kicad.extract import extract_kicad_project
+        return extract_kicad_project(prjpcb_path)
+    prjpcb_path = Path(prjpcb_path)
+    board_only = is_board_only_path(prjpcb_path)
+    if not prjpcb_path.exists():
+        raise FileNotFoundError(
+            f"{'PcbDoc' if board_only else 'PrjPcb'} not found: {prjpcb_path}")
+
+    if board_only:
+        log.info("Loading Altium board without its project: %s", prjpcb_path)
+    else:
+        log.info("Loading Altium project: %s", prjpcb_path)
     # Drop annotation memoization from any previous project so a reload of the
     # same path cannot reuse stale child-sheet / resolver state.
     from fypa.altium.annotations import clear_annotation_caches
     clear_annotation_caches()
 
-    design = AltiumDesign.from_prjpcb(str(prjpcb_path))
-    pcb = design.load_pcbdoc(selector=pcbdoc_selector)
-    if pcb is None:
-        raise RuntimeError(
-            f"Project {prjpcb_path.name} does not reference a PcbDoc; "
-            "FYPA needs a PCB document for power analysis."
+    # Parsing builds tens of millions of small objects that are never garbage
+    # (a big board's vertices alone are ~45M). The cyclic GC would rescan the
+    # whole growing heap again and again for nothing - measured ~40% of the
+    # PcbDoc parse - so it is paused for the extract. No data is affected.
+    with paused_gc():
+        return _extract_project(prjpcb_path, pcbdoc_selector,
+                                cache_dir, read_cache)
+
+
+def _extract_project(prjpcb_path: Path, pcbdoc_selector, cache_dir,
+                     read_cache: bool) -> ExtractedProject:
+    design = None
+
+    def get_design():
+        # Parses every SchDoc; deferred so a schematic-cache hit skips it.
+        nonlocal design
+        if design is None:
+            design = AltiumDesign.from_prjpcb(str(prjpcb_path))
+        return design
+
+    cache_dir = Path(cache_dir) if cache_dir is not None else None
+    # A .PcbDoc imported on its own (fypa.design_source.is_board_only_path):
+    # the board half only, and an empty schematic half.
+    from fypa.design_source import is_board_only_path
+    board_only = is_board_only_path(prjpcb_path)
+
+    # --- board half ----------------------------------------------------------
+    if board_only:
+        target = prjpcb_path.resolve()
+    else:
+        target = _target_pcbdoc_path_from_project(prjpcb_path, pcbdoc_selector)
+        if target is None:
+            target = _target_pcbdoc_path(get_design(), pcbdoc_selector)
+    pcb_fields = None
+    pcb_fp = pcb_extract_fingerprint(target) if (
+        cache_dir is not None and target is not None) else None
+    if read_cache and pcb_fp is not None:
+        pcb_fields = _load_two_part_cache(
+            cache_dir / PCB_EXTRACT_CACHE_NAME, pcb_fp, "PCB extract")
+    if pcb_fields is None:
+        if target is not None:
+            from altium_monkey.altium_pcbdoc import AltiumPcbDoc
+            pcb = AltiumPcbDoc.from_file(target)
+        else:
+            pcb = get_design().load_pcbdoc(selector=pcbdoc_selector)
+        if pcb is None:
+            raise RuntimeError(
+                f"Project {prjpcb_path.name} does not reference a PcbDoc; "
+                "FYPA needs a PCB document for power analysis."
+            )
+        pcb_fields = _extract_pcb_fields(pcb, prjpcb_path)
+        del pcb
+        if pcb_fp is not None:
+            _save_two_part_cache(cache_dir / PCB_EXTRACT_CACHE_NAME, pcb_fp,
+                                 pcb_fields, "PCB extract")
+
+    # --- schematic half ------------------------------------------------------
+    if board_only:
+        return ExtractedProject(
+            prjpcb_path=prjpcb_path,
+            sheet_netlists={},
+            **{**BOARD_ONLY_SCH_FIELDS, "schdoc_paths": {}},
+            **pcb_fields,
         )
+    sch_fields = None
+    sch_path = cache_dir / SCH_EXTRACT_CACHE_NAME if cache_dir is not None else None
+    if read_cache and sch_path is not None:
+        sch_fields = _load_sch_extract_cache(sch_path, prjpcb_path)
+    if sch_fields is None:
+        sch_fields = _extract_sch_fields(get_design(), prjpcb_path)
+        if sch_path is not None:
+            _save_sch_extract_cache(sch_path, prjpcb_path, get_design(),
+                                    sch_fields)
+
+    return ExtractedProject(
+        prjpcb_path=prjpcb_path,
+        sheet_netlists={},
+        **sch_fields,
+        **pcb_fields,
+    )
+
+
+# The schematic half of a board imported without its project: nothing.
+BOARD_ONLY_SCH_FIELDS: dict[str, Any] = {
+    "sch_components": (),
+    "sch_sheet_symbols": (),
+    "compiled_netlist": None,
+    "schdoc_paths": {},
+    "physical_sheet_names": (),
+}
+
+
+def _extract_sch_fields(design, prjpcb_path: Path) -> dict[str, Any]:
+    """Every :class:`ExtractedProject` field that comes from the schematic
+    side (SchDocs, harnesses, the project file) - nothing board-side, which is
+    what lets :data:`SCH_EXTRACT_CACHE_NAME` ignore the PcbDoc."""
+    with _memoized_component_designators():
+        compiled_netlist, physical_sheet_names = _compile_schematic_netlist(design)
+    return {
+        "sch_components": _extract_sch_components(design, prjpcb_path),
+        "sch_sheet_symbols": _extract_sch_sheet_symbols(design),
+        "compiled_netlist": compiled_netlist,
+        "schdoc_paths": _collect_schdoc_paths(design, prjpcb_path),
+        "physical_sheet_names": physical_sheet_names,
+    }
+
+
+@contextlib.contextmanager
+def paused_gc():
+    """Pause Python's cyclic garbage collector for the duration of the block.
+
+    For bulk construction (parsing, unpickling) of millions of long-lived
+    objects: the collector would otherwise repeatedly rescan the whole heap
+    while it grows, finding nothing. Reference counting still frees ordinary
+    garbage; only reference cycles wait until the block ends. Nested and
+    concurrent use is safe - the worst case is the collector coming back on
+    early."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+@contextlib.contextmanager
+def _memoized_component_designators():
+    """Resolve each schematic component's designator once while compiling.
+
+    altium_monkey's ``SchComponentInfo.designator`` walks the component's
+    whole child tree (pins and their children first) on every read, and the
+    netlist compiler reads it for every pin of the component - quadratic in
+    symbol size: ~75% of compiling a 24-sheet project with a 9000-child
+    connector symbol. Read-only extraction never edits records, so the first
+    answer per record is the answer. Each entry also holds the record itself,
+    so a recycled ``id()`` can never return another record's designator.
+    Verified to leave the compiled netlist byte-identical on 13 projects.
+    """
+    try:
+        from altium_monkey import altium_schdoc_info as info
+        prop = info.SchComponentInfo.__dict__.get("designator")
+    except Exception:  # noqa: BLE001 - no such API on this altium_monkey
+        prop = None
+    if not isinstance(prop, property) or prop.fget is None:
+        yield
+        return
+    fget = prop.fget
+    cache: dict[int, tuple[Any, str]] = {}
+
+    def designator(self):
+        record = self.record
+        hit = cache.get(id(record))
+        if hit is None or hit[0] is not record:
+            hit = (record, fget(self))
+            cache[id(record)] = hit
+        return hit[1]
+
+    info.SchComponentInfo.designator = property(designator, doc=prop.__doc__)
+    try:
+        yield
+    finally:
+        info.SchComponentInfo.designator = prop
+
+
+def _extract_pcb_fields(pcb, prjpcb_path: Path) -> dict[str, Any]:
+    """Every :class:`ExtractedProject` field that comes from the PcbDoc alone,
+    as keyword arguments. Depends on nothing schematic-side, which is what
+    lets :data:`PCB_EXTRACT_CACHE_NAME` be keyed on the PcbDoc file only."""
     pcbdoc_path = Path(pcb.filepath).resolve() if pcb.filepath else prjpcb_path
 
     # Altium PCB editor displays coordinates relative to the user-defined
     # origin (Board6/ORIGINX,ORIGINY, stored in mils). Subtracting it here
-    # means every Pt2D — and therefore the viewer's cursor readout, the
-    # Nodes/Vias tables, and the saved metadata — matches what Altium shows.
+    # means every Pt2D - and therefore the viewer's cursor readout, the
+    # Nodes/Vias tables, and the saved metadata - matches what Altium shows.
     origin_x_mils = float(getattr(pcb.board, "origin_x", 0.0) or 0.0)
     origin_y_mils = float(getattr(pcb.board, "origin_y", 0.0) or 0.0)
     ox_mm = mils_to_mm(origin_x_mils)
     oy_mm = mils_to_mm(origin_y_mils)
 
-    compiled_netlist, physical_sheet_names = _compile_schematic_netlist(design)
-    schdoc_paths = _collect_schdoc_paths(design, prjpcb_path)
-
-    return ExtractedProject(
-        prjpcb_path=prjpcb_path,
+    return dict(
         pcbdoc_path=pcbdoc_path,
         tracks=_extract_tracks(pcb, ox_mm, oy_mm),
         arcs=_extract_arcs(pcb, ox_mm, oy_mm),
@@ -1990,16 +2343,233 @@ def extract_project(prjpcb_path: str | Path,
         pcb_components=_extract_pcb_components(pcb, ox_mm, oy_mm),
         nets=_extract_nets(pcb),
         stackup=_extract_stackup(pcb),
-        sch_components=_extract_sch_components(design, prjpcb_path),
-        sch_sheet_symbols=_extract_sch_sheet_symbols(design),
-        compiled_netlist=compiled_netlist,
-        schdoc_paths=schdoc_paths,
-        sheet_netlists={},
-        physical_sheet_names=physical_sheet_names,
         board_origin_mm=Pt2D(ox_mm, oy_mm),
         board_outline=_extract_board_outline(pcb, ox_mm, oy_mm),
+        split_planes=_extract_split_planes(pcb, ox_mm, oy_mm),
         **_plane_rule_kwargs(pcb),
     )
+
+
+# --- extract caches -----------------------------------------------------------
+
+#: File name of the PCB-side extract cache inside a project's cache folder.
+PCB_EXTRACT_CACHE_NAME = "pcb-extract.pkl"
+#: File name of the schematic-side extract cache (same folder).
+SCH_EXTRACT_CACHE_NAME = "sch-extract.pkl"
+
+# Bump to invalidate every extract cache when its layout changes in a way the
+# extract.py content hash below would not catch.
+_EXTRACT_CACHE_SCHEMA = 2
+
+# Project documents the schematic side reads (the compiler reads harness
+# definitions as well as sheets). Anything else listed in the .PrjPcb - the
+# board, libraries, OutJobs - does not change the schematic extract.
+_SCH_SOURCE_SUFFIXES = frozenset({".schdoc", ".harness"})
+
+
+def _target_pcbdoc_path(design, pcbdoc_selector) -> Path | None:
+    """The PcbDoc ``design.load_pcbdoc(selector)`` would parse, resolved the
+    same way but without parsing it. ``None`` if it can't be determined."""
+    try:
+        paths = design.get_pcbdoc_paths(selector=pcbdoc_selector)
+    except Exception as e:  # noqa: BLE001
+        log.debug("PcbDoc path lookup failed: %s", e)
+        return None
+    return Path(paths[0]).resolve() if paths else None
+
+
+def _target_pcbdoc_path_from_project(prjpcb_path: Path,
+                                     pcbdoc_selector) -> Path | None:
+    """As :func:`_target_pcbdoc_path`, from the .PrjPcb alone - without
+    ``AltiumDesign.from_prjpcb``, which parses every SchDoc. Uses the same two
+    steps ``AltiumDesign.get_pcbdoc_paths`` does (the project's PcbDoc list,
+    then altium_monkey's own selector filter). ``None`` if either is
+    unavailable, and the caller falls back to the design."""
+    try:
+        paths = list_pcbdoc_paths(prjpcb_path)
+        if pcbdoc_selector is not None:
+            paths = AltiumDesign._filter_pcbdoc_paths(
+                paths, pcbdoc_selector, project_dir=Path(prjpcb_path).parent)
+    except Exception as e:  # noqa: BLE001
+        log.debug("PcbDoc path lookup from the project failed: %s", e)
+        return None
+    return Path(paths[0]).resolve() if paths else None
+
+
+def _code_identity() -> dict:
+    """The code that turns Altium files into these records: this file (which
+    also defines them) and the package versions."""
+    import hashlib
+    from importlib.metadata import version
+
+    try:
+        src_hash = hashlib.sha1(Path(__file__).read_bytes()).hexdigest()
+    except OSError:
+        src_hash = None   # frozen build: covered by the package versions
+    versions = {}
+    for dist in ("altium-monkey", "fypa"):
+        try:
+            versions[dist] = version(dist)
+        except Exception:  # noqa: BLE001
+            versions[dist] = None
+    return {"schema": _EXTRACT_CACHE_SCHEMA, "extract_src": src_hash,
+            "versions": versions}
+
+
+def _stat(path: Path) -> tuple[float, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime, st.st_size)
+
+
+def pcb_extract_fingerprint(pcbdoc_path: Path) -> dict | None:
+    """Identity of a PCB-side extract: the PcbDoc's path + (mtime, size) and
+    the extracting code. ``None`` if the PcbDoc can't be stat'ed."""
+    st = _stat(pcbdoc_path)
+    if st is None:
+        return None
+    return {**_code_identity(), "pcbdoc": str(pcbdoc_path.resolve()),
+            "stat": st}
+
+
+def _schematic_source_files(prjpcb_path: Path, design=None) -> set[Path]:
+    """Every file the schematic extract depends on: the project file, the
+    .PrjPcbStructure and .Annotation files altium_monkey reads beside it, the
+    project's SchDoc / Harness documents, and - when ``design`` is given -
+    every SchDoc it actually loaded (device sheets can live outside the
+    project folder)."""
+    prj = Path(prjpcb_path).resolve()
+    files = {prj, prj.with_suffix(".PrjPcbStructure"),
+             prj.with_suffix(".Annotation")}
+    try:
+        text = prj.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        text = ""
+    for m in re.finditer(r"^\s*DocumentPath\s*=\s*(.+?)\s*$", text, re.MULTILINE):
+        doc = (prj.parent / m.group(1)).resolve()
+        if doc.suffix.lower() in _SCH_SOURCE_SUFFIXES:
+            files.add(doc)
+    if design is not None:
+        for sd in getattr(design, "schdocs", ()) or ():
+            fp = getattr(sd, "filepath", None)
+            if fp:
+                files.add(Path(fp).resolve())
+    return files
+
+
+def _load_sch_extract_cache(path: Path, prjpcb_path: Path) -> dict | None:
+    """Cached schematic fields, if no file they were built from has changed.
+
+    The header records the (mtime, size) of every file the extract read -
+    including files a fresh scan of the project would not list - so all of
+    them are re-checked, plus any document the project lists now that it did
+    not then (a sheet added since)."""
+    import pickle
+
+    if not path.exists():
+        return None
+    try:
+        with open(path, "rb") as f:
+            header = pickle.load(f)
+            if (not isinstance(header, dict)
+                    or header.get("code") != _code_identity()):
+                log.info("Schematic extract cache: extractor changed - "
+                         "re-extracting the schematics.")
+                return None
+            recorded: dict[str, tuple | None] = header.get("files", {})
+            current = _schematic_source_files(prjpcb_path)
+            if not {str(f) for f in current} <= set(recorded):
+                log.info("Schematic extract cache: project documents "
+                         "changed - re-extracting the schematics.")
+                return None
+            changed = [f for f, st in recorded.items() if _stat(Path(f)) != st]
+            if changed:
+                log.info("Schematic extract cache: %d file(s) changed (%s) "
+                         "- re-extracting the schematics.", len(changed),
+                         ", ".join(Path(f).name for f in changed[:5]))
+                return None
+            return _load_payload(f, path, "Schematic extract")
+    except Exception as e:  # noqa: BLE001
+        log.warning("Schematic extract cache at %s couldn't be read (%s); "
+                    "re-extracting the schematics.", path, e)
+        return None
+
+
+def _save_sch_extract_cache(path: Path, prjpcb_path: Path, design,
+                            fields: dict) -> None:
+    files = _schematic_source_files(prjpcb_path, design)
+    header = {"code": _code_identity(),
+              "files": {str(f): _stat(f) for f in sorted(files)}}
+    _save_two_part_cache(path, header, fields, "Schematic extract")
+
+
+def _load_payload(f, path: Path, label: str):
+    import pickle
+    import time
+
+    t0 = time.monotonic()
+    with paused_gc():
+        payload = pickle.load(f)
+    if not isinstance(payload, dict):
+        return None
+    log.info("%s cache hit (%.1f MB read in %.2fs).", label,
+             path.stat().st_size / 1e6, time.monotonic() - t0)
+    return payload
+
+
+def _load_two_part_cache(path: Path, fingerprint: dict,
+                         label: str) -> dict | None:
+    """The cached payload if ``path`` holds an entry for ``fingerprint``.
+    The file is two pickles back to back (fingerprint, then payload), so a
+    stale entry costs one tiny read, not unpickling the whole payload."""
+    import pickle
+
+    if not path.exists():
+        return None
+    try:
+        with open(path, "rb") as f:
+            if pickle.load(f) != fingerprint:
+                log.info("%s cache: source or extractor changed - "
+                         "re-extracting.", label)
+                return None
+            return _load_payload(f, path, label)
+    except Exception as e:  # noqa: BLE001
+        log.warning("%s cache at %s couldn't be read (%s); re-extracting.",
+                    label, path, e)
+        return None
+
+
+def _save_two_part_cache(path: Path, fingerprint, payload, label: str) -> None:
+    """Write ``payload`` under ``fingerprint``. Atomic (temp + replace) so a
+    crash mid-write can't leave a truncated pickle behind; failures are
+    logged and ignored."""
+    import os
+    import pickle
+    import time
+
+    from fypa.cli import _GilYieldingWriter
+
+    t0 = time.monotonic()
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "wb") as f, paused_gc():
+            w = _GilYieldingWriter(f)
+            pickle.dump(fingerprint, w, protocol=pickle.HIGHEST_PROTOCOL)
+            pickle.dump(payload, w, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Couldn't write %s cache at %s (%s); ignoring.",
+                    label, path, e)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return
+    log.info("%s cache: wrote %.1f MB in %.2fs.", label,
+             path.stat().st_size / 1e6, time.monotonic() - t0)
 
 
 def _plane_rule_kwargs(pcb) -> dict[str, float | int]:

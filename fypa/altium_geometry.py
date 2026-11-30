@@ -4,7 +4,8 @@ Consumes an :class:`fypa.altium.extract.ExtractedProject` and produces one
 :class:`GeometryLayer` per enabled copper layer. Each layer carries:
 
 * a Shapely ``MultiPolygon`` of all filled copper on that layer
-  (tracks ∪ arcs ∪ regions ∪ pads ∪ via barrels), with drill holes subtracted;
+  (tracks ∪ arcs ∪ regions ∪ pads ∪ via barrels). Plated holes stay solid
+  copper (see ``_pad_polygon``); only non-plated holes are cut out;
 * a ``conductance`` in Siemens computed as
   ``copper_thickness_mm × COPPER_CONDUCTIVITY_S_PER_MM``, matching padne's
   surface-conductivity convention so the geometry can be handed straight to a
@@ -16,7 +17,7 @@ Geometry rules
 --------------
 * **Tracks** with ``is_keepout`` are skipped, as are ``is_polygon_outline``
   tracks belonging to a *solid* pour (boundary artwork over the region fill).
-  A hatched or outlines-only pour keeps its perimeter — there the tracks are
+  A hatched or outlines-only pour keeps its perimeter - there the tracks are
   the copper. The remaining tracks are buffered LineStrings of half-width
   with round caps.
   Tracks on layer id ``MULTI_LAYER_PAD_LAYER_ID`` (74) with an assigned net
@@ -31,13 +32,17 @@ Geometry rules
   layer (internal planes excluded).
 * **Pads** on layer id ``MULTI_LAYER_PAD_LAYER_ID`` (74) are through-hole and
   appear on every copper layer; SMT pads appear only on their assigned layer.
-  Drill holes are subtracted from the pad shape.
+  A plated pad is a solid disc: its hole is not cut out (see
+  ``_pad_polygon``).
 * **Vias** span the inclusive range ``[layer_start, layer_end]`` along the
-  enabled copper stack; the barrel is the outer disc minus the drill hole.
+  enabled copper stack as a solid disc; the barrel itself is the
+  inter-layer resistor the loader adds, landing on the drill circle.
 * **Plane layers** (``stackup.is_plane``) are flooded with their net's copper
   over the board outline (see :func:`_plane_sheet_polygon`). Anti-pad and
   thermal-relief detail around foreign-net through features is a deferred
-  fidelity refinement; it does not affect per-net connectivity.
+  fidelity refinement; it does not affect per-net connectivity. A **split**
+  plane (``(Multiple Nets)``) is flooded region by region, each region on its
+  own net (see :func:`_plane_net_sheets`).
 """
 from __future__ import annotations
 
@@ -46,6 +51,7 @@ import logging
 import math
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -78,10 +84,25 @@ log = logging.getLogger(__name__)
 #   surface_conductance [S] = thickness [mm] × conductivity [S/mm]
 COPPER_CONDUCTIVITY_S_PER_MM: float = 5.95e4
 
+# Per-layer conductivity overrides (S/mm), keyed by Altium layer id. A layer
+# missing from the map uses COPPER_CONDUCTIVITY_S_PER_MM. Patched in by
+# SolveSettings.apply_to_modules from the Settings tab's per-layer
+# resistivity fields; empty means every layer is the same copper.
+LAYER_CONDUCTIVITY_S_PER_MM: dict[int, float] = {}
+
+
+def layer_copper_conductivity(layer_id) -> float:
+    """Conductivity (S/mm) the next solve uses for copper layer ``layer_id``."""
+    try:
+        sigma = float(LAYER_CONDUCTIVITY_S_PER_MM.get(layer_id, 0.0) or 0.0)
+    except (TypeError, ValueError):
+        sigma = 0.0
+    return sigma if sigma > 0.0 else COPPER_CONDUCTIVITY_S_PER_MM
+
 # Copper weight assumed when the Altium stackup carries no thickness for a
 # layer. altium_monkey initialises ``copper_thickness`` to 0 mils when the
 # .PcbDoc has no COPTHICK field, and a zero thickness means zero sheet
-# conductance — an infinitely resistive layer, which shows up downstream as a
+# conductance - an infinitely resistive layer, which shows up downstream as a
 # nonsense solve or a ZeroDivisionError building the metadata rather than as
 # an obvious "your stackup is missing" error. 35 µm (1 oz) is the overwhelming
 # default for signal layers, so substituting it and saying so loudly is far
@@ -114,7 +135,57 @@ def _layer_conductance(stackup) -> float:
                 DEFAULT_COPPER_THICKNESS_MM * 1000.0,
             )
         t_mm = DEFAULT_COPPER_THICKNESS_MM
-    return t_mm * COPPER_CONDUCTIVITY_S_PER_MM
+    return t_mm * layer_copper_conductivity(getattr(stackup, "layer_id", None))
+
+
+def stackup_layer_name(fem_layer_name: str) -> str:
+    """Stackup layer name of a FEM layer. Per-net FEM layers are named
+    ``"<stackup name>|<net name>"``; plane / legacy layers carry the stackup
+    name alone."""
+    return str(fem_layer_name or "").split("|", 1)[0]
+
+
+def solve_copper_conductivity(metadata: dict | None,
+                              layer_name: str | None = None) -> float:
+    """Copper conductivity (S/mm) the solve behind ``metadata`` used.
+
+    Read from ``physics_constants`` (written at solve time, so it carries any
+    Settings-tab temperature / resistivity override); falls back to the
+    current module value for metadata that doesn't record it (Gerber
+    imports, old pickles).
+
+    With ``layer_name`` (a stackup or FEM layer name), a per-layer
+    resistivity override recorded for that layer wins over the board-wide
+    value.
+    """
+    phys = (metadata or {}).get("physics_constants") or {}
+    if layer_name is not None:
+        per_layer = phys.get("layer_copper_conductivity_S_per_mm") or {}
+        try:
+            sigma = float(per_layer.get(stackup_layer_name(layer_name)) or 0.0)
+        except (TypeError, ValueError, AttributeError):
+            sigma = 0.0
+        if sigma > 0.0:
+            return sigma
+    try:
+        sigma = float(phys.get("copper_conductivity_S_per_mm") or 0.0)
+    except (TypeError, ValueError):
+        sigma = 0.0
+    return sigma if sigma > 0.0 else COPPER_CONDUCTIVITY_S_PER_MM
+
+
+def volume_current_density(sheet_j, conductance: float, sigma: float):
+    """Convert sheet current density (A/mm of width) to volume current
+    density (A/mm² of cross-section) by dividing by the copper thickness.
+
+    The layer's thickness is ``conductance / sigma`` - exact, since the sheet
+    conductance was built as thickness × sigma (including the 1 oz default
+    substituted for a stackup with no thickness). Works on scalars and numpy
+    arrays; a non-positive conductance gives zero.
+    """
+    if conductance <= 0.0 or sigma <= 0.0:
+        return sheet_j * 0.0
+    return sheet_j * (sigma / conductance)
 
 # Altium layer-id sentinels.
 MULTI_LAYER_PAD_LAYER_ID: int = 74
@@ -127,7 +198,7 @@ PAD_SHAPE_ROUNDED_RECTANGLE: int = 4
 PAD_SHAPE_CUSTOM: int = 10
 
 # Discretisation tolerances (mm).
-ARC_CHORD_TOLERANCE_MM: float = 0.025  # ≈ 1 mil — keeps mesh-quality artifacts below copper width
+ARC_CHORD_TOLERANCE_MM: float = 0.025  # ≈ 1 mil - keeps mesh-quality artifacts below copper width
 CIRCLE_RESOLUTION: int = 32             # segments per full circle for round buffers
 # ``Geometry.buffer(d)`` defaults to quad_segs=16 (per quarter circle), whereas
 # the top-level ``shapely.buffer(array, d)`` defaults to 8. Pin 16 when batching
@@ -142,10 +213,10 @@ class GeometryLayer:
 
     A GeometryLayer can represent either:
 
-    * **a full physical layer with all nets merged** (``net_index == NO_NET``) —
+    * **a full physical layer with all nets merged** (``net_index == NO_NET``) -
       legacy single-union geometry, used for quicklook PNGs and as a fallback
       shape lookup; or
-    * **one net's copper on one physical layer** (``net_index >= 0``) — used by
+    * **one net's copper on one physical layer** (``net_index >= 0``) - used by
       the FEM-facing pipeline so each net is its own electrical conductor and
       cross-net unioning artefacts cannot bleed voltage between rails.
 
@@ -166,7 +237,7 @@ class GeometryLayer:
 
 def _track_polygon(t: RawTrack) -> shapely.geometry.Polygon:
     # A zero-length track (a == b) buffers to an EMPTY polygon via LineString,
-    # but Altium renders it as a filled copper dot of the track width — and
+    # but Altium renders it as a filled copper dot of the track width - and
     # such dots are used to hand-stitch features together, so dropping them
     # loses a connection. Buffer the endpoint as a disc instead.
     if t.a.x == t.b.x and t.a.y == t.b.y:
@@ -183,13 +254,13 @@ def _arc_polyline_points(a: RawArc) -> list[tuple[float, float]]:
     sweep = (a.end_angle_deg - a.start_angle_deg) % 360.0
     if sweep == 0.0:
         # Altium repour circles arrive as a 360°-multiple sweep and are meant
-        # to be a full disc — but a genuinely degenerate standalone arc
+        # to be a full disc - but a genuinely degenerate standalone arc
         # (collapsed edit, buggy exporter) also lands here and becomes a full
         # annulus of copper that can short across a clearance. We can't tell
         # the two apart from sweep alone, so keep the (usually-correct) full-
         # circle promotion but log it so the annulus case is diagnosable.
         log.debug(
-            "Arc at (%.3f, %.3f) r=%.3f has zero net sweep — promoting to a "
+            "Arc at (%.3f, %.3f) r=%.3f has zero net sweep - promoting to a "
             "full circle (repour convention); verify if unexpected.",
             a.center.x, a.center.y, a.radius_mm,
         )
@@ -205,7 +276,7 @@ def _arc_polyline_points(a: RawArc) -> list[tuple[float, float]]:
         n = max(8, int(math.ceil(math.radians(sweep) / max_step_rad)))
     angles = np.linspace(math.radians(a.start_angle_deg),
                          math.radians(a.start_angle_deg + sweep), n + 1)
-    # Vectorised trig over the whole angle array — iterating numpy scalars with
+    # Vectorised trig over the whole angle array - iterating numpy scalars with
     # math.cos/sin in a list comp is ~10× slower for the same float64 values.
     xs = a.center.x + a.radius_mm * np.cos(angles)
     ys = a.center.y + a.radius_mm * np.sin(angles)
@@ -224,7 +295,7 @@ def _arc_polygon(a: RawArc) -> shapely.geometry.Polygon:
 def _shape_based_polygon_indices(proj: ExtractedProject) -> frozenset[int]:
     """Polygon indices already covered by ``ShapeBasedRegions6`` for this
     project. Used to dedupe legacy ``Regions6`` records that modern Altium
-    dual-stores in both streams — see :class:`RawRegion.polygon_index`.
+    dual-stores in both streams - see :class:`RawRegion.polygon_index`.
 
     Recomputed per call; ``ExtractedProject`` is a frozen+slots dataclass
     so attribute caching is awkward, and the set is small (one entry per
@@ -238,7 +309,7 @@ def _shape_based_polygon_indices(proj: ExtractedProject) -> frozenset[int]:
 def _skip_region_as_duplicate(r: RawRegion,
                               sbr_polygon_indices: frozenset[int]) -> bool:
     """Whether ``r`` is the legacy ``Regions6`` copy of a polygon-pour
-    region that's also stored — with truer geometry — in
+    region that's also stored - with truer geometry - in
     ``ShapeBasedRegions6``. Drop the legacy copy to avoid double-counting
     copper and to skip the degenerate zero-width sliver records that
     modern Altium tends to emit there."""
@@ -251,7 +322,7 @@ def _region_polygon(
 ) -> shapely.geometry.base.BaseGeometry:
     """Build a Shapely (Multi)Polygon from a Regions6 record.
 
-    Same sanitisation flow as :func:`_shape_based_region_polygon` — an
+    Same sanitisation flow as :func:`_shape_based_region_polygon` - an
     invalid outline goes through :func:`shapely.make_valid` and only the
     polygonal fragments are kept. Returns an empty polygon for fully
     degenerate input so the caller can drop it. ``make_valid`` is more
@@ -261,7 +332,7 @@ def _region_polygon(
     outline = [(p.x, p.y) for p in r.outline]
     holes = [[(p.x, p.y) for p in ring] for ring in r.holes]
     if _shoelace_area(outline) <= 0.0:
-        # Zero-area input — Altium emits these as vestigial slivers when a
+        # Zero-area input - Altium emits these as vestigial slivers when a
         # polygon repour encounters near-zero-width clearances. They aren't
         # copper. Skip silently at DEBUG; otherwise every repour pollutes
         # the log with a dozen identical warnings.
@@ -328,7 +399,7 @@ def _summarise_region_input(
 ) -> str:
     """One-line summary of a region's raw outline for the drop warning.
 
-    Includes vertex count, raw signed area (shoelace, ignores holes — tells
+    Includes vertex count, raw signed area (shoelace, ignores holes - tells
     us if the polygon is collinear or self-cancelling), bbox dimensions,
     a handful of leading vertices, and hole / arc counts when relevant.
     Used by :func:`_region_polygon` and :func:`_shape_based_region_polygon`
@@ -375,12 +446,12 @@ def _shape_based_outline_points(
     straight edges only the start vertex's position is emitted (the next
     iteration emits the end). For arc edges, intermediate samples are
     inserted between the two endpoints; the number of samples is chosen
-    so the chord error stays below :data:`ARC_CHORD_TOLERANCE_MM` — same
+    so the chord error stays below :data:`ARC_CHORD_TOLERANCE_MM` - same
     bound the arc primitive uses, so the meshed geometry matches.
 
     Altium stores the arc's start/end angles in degrees, measured CCW from
-    +x about ``vertex.center``, and — like the standalone ``Arcs6`` primitive
-    (:func:`_arc_polyline_points`) — the sweep is always CCW: normalise
+    +x about ``vertex.center``, and - like the standalone ``Arcs6`` primitive
+    (:func:`_arc_polyline_points`) - the sweep is always CCW: normalise
     ``(end - start) % 360`` into ``[0, 360)``. The previous code took the raw
     signed difference and treated a negative value as a CW sweep, which traced a
     wrap-around corner the long way (e.g. a ``360° → 90°`` rounded corner became
@@ -412,7 +483,7 @@ def _shape_based_outline_points(
             steps = max(2, int(math.ceil(abs(sweep_rad) / max_step_rad)))
         # Emit ``steps - 1`` intermediate points; the arc's endpoint is
         # contributed as the next vertex's start position so we don't
-        # duplicate it here. Vectorised over k — same float64 values as the
+        # duplicate it here. Vectorised over k - same float64 values as the
         # per-point math.cos/sin loop, ~10× faster on arc-dense pours.
         ks = np.arange(1, steps)
         rads = np.radians(cur.start_angle_deg + sweep_deg * (ks / steps))
@@ -557,7 +628,7 @@ def _keep_polygonal(
         if len(polys) == 1:
             return polys[0]
         return shapely.ops.unary_union(polys)
-    # LineString, Point, MultiLineString, MultiPoint — all non-areal.
+    # LineString, Point, MultiLineString, MultiPoint - all non-areal.
     return shapely.geometry.Polygon()
 
 
@@ -591,7 +662,7 @@ def _pad_outer_shape(p: RawPad, layer_id: int | None = None
         # Altium's "Round" pad is a circle only when width == height. With
         # unequal dimensions it is an oblong / obround (a stadium: a rectangle
         # with fully-rounded semicircular ends of radius min(w, h) / 2). Build
-        # it as the core box buffered by that radius — when w == h the box
+        # it as the core box buffered by that radius - when w == h the box
         # collapses to a point and the buffer yields the plain circle.
         r = min(w, h) / 2.0
         s = shapely.geometry.box(cx - w / 2.0 + r, cy - h / 2.0 + r,
@@ -650,12 +721,12 @@ def _pad_outer_shape(p: RawPad, layer_id: int | None = None
     if shape == PAD_SHAPE_CUSTOM:
         log.warning(
             "Custom-shape pad %r at (%.3f, %.3f) approximated by its %.3f×%.3f "
-            "mm bounding rectangle — copper may be overstated.",
+            "mm bounding rectangle - copper may be overstated.",
             designator, cx, cy, w, h,
         )
     else:
         log.warning(
-            "Unhandled pad shape code %d (pad %r) at (%.3f, %.3f) — falling "
+            "Unhandled pad shape code %d (pad %r) at (%.3f, %.3f) - falling "
             "back to bounding rectangle", shape, designator, cx, cy,
         )
     if w <= 0 or h <= 0:
@@ -675,7 +746,7 @@ def _pad_polygon(p: RawPad, layer_id: int | None = None
     # 2.5D PDN-FEM purposes the pad is one solid copper disc on each layer
     # it touches; the hole becomes a separate inter-layer coupling element
     # injected by fypa.altium.loader.build_problem(). Subtracting the hole would
-    # leave a no-copper point at the pad centre — making the FEM unable to
+    # leave a no-copper point at the pad centre - making the FEM unable to
     # attach via-coupling Connections at the via location.
     #
     # ``layer_id`` selects the copper layer so a pad with a per-layer pad stack
@@ -689,7 +760,7 @@ def _via_polygon(v: RawVia) -> shapely.geometry.Polygon | None:
     # Same reasoning as `_pad_polygon`: do not subtract the drill hole. The
     # plated barrel makes the via a solid copper disc on each layer for the
     # purposes of in-plane FEM; the inter-layer coupling is added separately
-    # as a small Resistor network at the via centre.
+    # as a small Resistor network whose ends are drill-circle patches.
     return shapely.geometry.Point(v.center.x, v.center.y).buffer(
         v.diameter_mm / 2.0, resolution=CIRCLE_RESOLUTION // 4)
 
@@ -741,7 +812,7 @@ def _pour_outline_is_artwork(prim: RawTrack | RawArc) -> bool:
     For a *solid* pour it is: the poured copper lives in the region fill, and
     including the outline would give a rounded-corner pour a spurious band of
     copper along its border. A hatched (or outlines-only) pour is the opposite
-    case — its copper *is* tracks and arcs, and the perimeter Altium flags as
+    case - its copper *is* tracks and arcs, and the perimeter Altium flags as
     the polygon outline is the pour's outer conductor. Excluding it dropped
     the border of every hatched pour from the mesh (GitHub issue #41).
     """
@@ -788,10 +859,11 @@ def _fill_is_copper(f: RawFill, plane_layer_ids: set[int]) -> bool:
 
 def _via_on_layer(v: RawVia, layer_id: int, enabled: list[int],
                   pos: dict[int, int] | None = None) -> bool:
-    """Whether via ``v``'s barrel spans ``layer_id`` in the enabled stack.
+    """Whether via ``v``'s barrel spans ``layer_id`` in the enabled stack
+    and connects to it (``layer_id`` not in ``v.unconnected_layer_ids``).
 
     ``pos`` is an optional ``{layer_id: position}`` map; pass it (built once by
-    the caller) to avoid three O(L) ``enabled.index(...)`` scans per via — this
+    the caller) to avoid three O(L) ``enabled.index(...)`` scans per via - this
     function is called per via × per layer, so the scans were O(vias × L²)."""
     if pos is None:
         pos = {lid: i for i, lid in enumerate(enabled)}
@@ -801,7 +873,11 @@ def _via_on_layer(v: RawVia, layer_id: int, enabled: list[int],
     if i_layer is None or i_a is None or i_b is None:
         return False
     lo, hi = (i_a, i_b) if i_a <= i_b else (i_b, i_a)
-    return lo <= i_layer <= hi
+    if not lo <= i_layer <= hi:
+        return False
+    # A layer whose copper is cleared back from the hole (Gerber import:
+    # no copper at the drill wall) isn't connected - no pad disc there.
+    return layer_id not in getattr(v, "unconnected_layer_ids", ())
 
 
 def _ensure_multipolygon(geom) -> shapely.geometry.MultiPolygon:
@@ -811,7 +887,7 @@ def _ensure_multipolygon(geom) -> shapely.geometry.MultiPolygon:
         return shapely.geometry.MultiPolygon([geom])
     if geom.geom_type == "MultiPolygon":
         return geom
-    # GeometryCollection — keep only the polygonal pieces.
+    # GeometryCollection - keep only the polygonal pieces.
     polys = [g for g in getattr(geom, "geoms", []) if g.geom_type == "Polygon"]
     return shapely.geometry.MultiPolygon(polys)
 
@@ -857,10 +933,10 @@ class _ThroughFeatureCache:
     across every plane layer (``_plane_sheet_polygon`` is called per plane, and
     all through features span the whole stack). A through-hole pad's footprint
     is layer-independent unless it carries a per-layer pad stack
-    (``layer_variations`` — rare), and a via disc never depends on the layer;
+    (``layer_variations`` - rare), and a via disc never depends on the layer;
     only via *membership* (``_via_on_layer``) is per-layer. So we cache the disc
     geometry and the non-variation pad footprints, and recompute only the rare
-    variation pads per layer. Read-only after construction — safe to share
+    variation pads per layer. Read-only after construction - safe to share
     across the per-layer thread pool in :func:`build_layer_geometries`."""
 
     __slots__ = ("pad_footprint_by_id", "via_feats")
@@ -874,11 +950,11 @@ class _ThroughFeatureCache:
             if not (p.is_through_hole or p.layer_id == MULTI_LAYER_PAD_LAYER_ID):
                 continue
             if getattr(p, "layer_variations", ()):
-                continue  # per-layer stack — recompute per layer
+                continue  # per-layer stack - recompute per layer
             poly = _pad_polygon(p, None)
             if poly is not None and not poly.is_empty:
                 self.pad_footprint_by_id[id(p)] = _drop_holes(poly)
-        # (via, hole-dropped disc, net) — disc reused; membership per layer.
+        # (via, hole-dropped disc, net) - disc reused; membership per layer.
         self.via_feats: list[tuple[RawVia, shapely.geometry.base.BaseGeometry, int]] = []
         for v, disc in _batch_via_polygons(proj.vias):
             if not disc.is_empty:
@@ -996,7 +1072,7 @@ def _thermal_spokes(
     feat_radius = 0.5 * math.hypot(maxx - minx, maxy - miny)
     reach = feat_radius + air_gap_mm + conductor_mm
     spokes: list[shapely.geometry.base.BaseGeometry] = []
-    start = math.pi / 4.0  # 45° — Altium's default relief orientation
+    start = math.pi / 4.0  # 45° - Altium's default relief orientation
     for i in range(entries):
         ang = start + i * (2.0 * math.pi / entries)
         tip = (c.x + reach * math.cos(ang), c.y + reach * math.sin(ang))
@@ -1011,8 +1087,15 @@ def _plane_sheet_polygon(
     stackup,
     enabled_layers: list[int],
     through_cache: _ThroughFeatureCache | None = None,
+    net_index: int | None = None,
+    region: shapely.geometry.base.BaseGeometry | None = None,
 ) -> shapely.geometry.base.BaseGeometry | None:
     """Negative-copper sheet for one internal plane.
+
+    ``region`` / ``net_index`` build one region of a split plane: the sheet is
+    confined to ``region`` (relief spokes too, so none crosses a split line)
+    and ``net_index`` decides which through features are same-net. Without
+    them the whole plane is flooded on the stackup's plane net.
 
     Built as: the board outline inset by the plane's pullback, minus an
     anti-pad (footprint + ``plane_clearance``) around every foreign-net through
@@ -1030,7 +1113,7 @@ def _plane_sheet_polygon(
     try:
         base: shapely.geometry.base.BaseGeometry = shapely.geometry.Polygon(
             [(p.x, p.y) for p in pts])
-    except Exception as e:  # pragma: no cover — defensive
+    except Exception as e:  # pragma: no cover - defensive
         log.warning("Plane sheet skipped: board-outline Polygon ctor failed (%s)", e)
         return None
     if not base.is_empty and not base.is_valid:
@@ -1039,17 +1122,20 @@ def _plane_sheet_polygon(
     pullback = float(getattr(stackup, "plane_pullback_mm", 0.0) or 0.0)
     if pullback > 0.0:
         base = base.buffer(-pullback, join_style="mitre")
+    if region is not None:
+        base = base.intersection(region)
     if base.is_empty:
         return None
 
-    net_index = _net_index_by_name(proj, stackup.plane_net_name)
+    if net_index is None:
+        net_index = _net_index_by_name(proj, stackup.plane_net_name)
     clearance = float(proj.plane_clearance_mm)
     air_gap = float(proj.plane_relief_air_gap_mm)
     conductor = float(proj.plane_relief_conductor_width_mm)
     entries = int(proj.plane_relief_entries)
 
     # Buffer every anti-pad in ONE array-form shapely.buffer with a per-feature
-    # distance (air-gap for same-net, clearance for foreign) — far fewer
+    # distance (air-gap for same-net, clearance for foreign) - far fewer
     # Python↔C round trips than a per-feature .buffer(). Feature ORDER is
     # preserved (the anti-pad union below is order-sensitive), and quad_segs is
     # pinned to the value Geometry.buffer() uses by default so the buffered
@@ -1058,8 +1144,16 @@ def _plane_sheet_polygon(
     footprints: list[shapely.geometry.base.BaseGeometry] = []
     distances: list[float] = []
     spokes: list[shapely.geometry.base.BaseGeometry] = []
-    for footprint, fnet in _through_features_on_layer(
-            proj, stackup.layer_id, enabled_layers, through_cache):
+    feats = _through_features_on_layer(
+        proj, stackup.layer_id, enabled_layers, through_cache)
+    if region is not None and feats:
+        # One region of a split plane: a feature whose anti-pad cannot reach
+        # the region changes nothing in it, so skip the rest of the board.
+        reach = max(clearance, air_gap + conductor) + 1e-3
+        near = shapely.intersects(
+            np.array([f for f, _n in feats], dtype=object), base.buffer(reach))
+        feats = [ft for ft, keep in zip(feats, near) if keep]
+    for footprint, fnet in feats:
         footprints.append(footprint)
         if net_index != NO_NET and fnet == net_index:
             distances.append(air_gap)
@@ -1102,10 +1196,10 @@ def _plane_sheet_polygon(
 
     # Split-plane detection: a plane layer carrying *copper* regions on a net
     # other than its own means the artwork splits the layer between multiple
-    # nets — which this single-net flood model can't represent (the other
+    # nets - which this single-net flood model can't represent (the other
     # net's copper is missing). Altium stores split-plane copper as filled
     # Regions6 (`proj.regions`, net inherited from the parent Polygons6),
-    # NOT only as ShapeBasedRegions — the previous check looked at the SBR
+    # NOT only as ShapeBasedRegions - the previous check looked at the SBR
     # stream alone and so never fired on the common case. Scan BOTH streams
     # and name the foreign nets so the warning is actionable.
     #
@@ -1115,7 +1209,8 @@ def _plane_sheet_polygon(
     # corpus split-plane board to validate the region→net mapping and the
     # flood subtraction; it is deliberately deferred rather than shipped blind.
     foreign_net_names: set[str] = set()
-    for stream in (proj.regions, proj.shape_based_regions):
+    for stream in ((proj.regions, proj.shape_based_regions)
+                   if region is None else ()):
         for r in stream:
             if (r.layer_id == plane_lid and r.kind == 0 and not r.is_keepout
                     and not getattr(r, "is_polygon_outline", False)
@@ -1127,7 +1222,7 @@ def _plane_sheet_polygon(
                     foreign_net_names.add(f"#{r.net_index}")
     if foreign_net_names:
         log.warning(
-            "Plane layer %d (net %r) carries copper on other net(s) %s — this "
+            "Plane layer %d (net %r) carries copper on other net(s) %s - this "
             "is a SPLIT plane. FYPA models it as a single %r flood, so the "
             "other net(s)' copper on this layer is NOT represented and their "
             "return-path resistance will be overstated. Split the plane into "
@@ -1149,6 +1244,97 @@ def _plane_sheet_polygon(
     return mp if not mp.is_empty else None
 
 
+def _split_plane_records(proj: ExtractedProject, stackup) -> list:
+    """The split-plane regions of a plane layer that is really split: its
+    regions carry another net than the plane's own, or the plane's net name
+    is no net (``(Multiple Nets)``). A plane whose only region is its own
+    net is flooded whole, as before."""
+    recs = [sp for sp in getattr(proj, "split_planes", ())
+            if sp.layer_id == stackup.layer_id]
+    own = _net_index_by_name(proj, stackup.plane_net_name)
+    if not recs or {sp.net_index for sp in recs} == {own}:
+        return []
+    return recs
+
+
+def _split_plane_regions(
+    proj: ExtractedProject, stackup,
+) -> dict[int, shapely.geometry.base.BaseGeometry]:
+    """Per-net copper area of a split plane layer, before anti-pads; empty
+    when the layer is not split.
+
+    A point belongs to the smallest split-plane polygon that contains it (an
+    island drawn inside a larger region is cut out of it, as Altium pours
+    it), so the polygons are claimed smallest first. The split lines are
+    already the gaps between neighbouring outlines."""
+    recs = _split_plane_records(proj, stackup)
+    if not recs:
+        return {}
+    polys: list[tuple[float, int, shapely.geometry.base.BaseGeometry]] = []
+    for sp in recs:
+        if len(sp.outline) < 3:
+            continue
+        poly = shapely.geometry.Polygon(
+            [(p.x, p.y) for p in sp.outline],
+            [[(p.x, p.y) for p in h] for h in sp.holes if len(h) >= 3])
+        if not poly.is_valid:
+            poly = shapely.make_valid(poly)
+        if not poly.is_empty:
+            polys.append((poly.area, sp.net_index, poly))
+    polys.sort(key=lambda t: t[0])
+    pieces: dict[int, list[shapely.geometry.base.BaseGeometry]] = {}
+    claimed: shapely.geometry.base.BaseGeometry | None = None
+    for _area, net, poly in polys:
+        piece = poly if claimed is None else poly.difference(claimed)
+        claimed = poly if claimed is None else claimed.union(poly)
+        if not piece.is_empty:
+            pieces.setdefault(net, []).append(piece)
+    return {net: shapely.ops.unary_union(p) for net, p in pieces.items()}
+
+
+def _plane_nets(proj: ExtractedProject, stackup) -> set[int]:
+    """The nets a plane layer carries: its split regions' nets, or the one
+    net its plane net name resolves to."""
+    split = {sp.net_index for sp in _split_plane_records(proj, stackup)}
+    if split:
+        return split
+    net = _net_index_by_name(proj, stackup.plane_net_name)
+    return set() if net == NO_NET else {net}
+
+
+def _plane_net_sheets(
+    proj: ExtractedProject,
+    stackup,
+    enabled_layers: list[int],
+    through_cache: _ThroughFeatureCache | None = None,
+    wanted=None,
+) -> dict[int, shapely.geometry.base.BaseGeometry]:
+    """``{net_index: sheet}`` for one plane layer: the whole layer on its plane
+    net, or, for a split plane (``(Multiple Nets)``), one sheet per net from
+    its split-plane regions. ``wanted(net)`` (optional) skips nets the caller
+    has no use for before any sheet is built.
+
+    Read as one net, a split plane is no copper at all (``(Multiple Nets)`` is
+    not a net), and every via that reaches its net only through the plane is
+    an island: one board's GND on P1-GND / P2-GND solved as 35 islands."""
+    regions = _split_plane_regions(proj, stackup)
+    if not regions:
+        net = _net_index_by_name(proj, stackup.plane_net_name)
+        if net == NO_NET or (wanted is not None and not wanted(net)):
+            return {}
+        sheet = _plane_sheet_polygon(proj, stackup, enabled_layers, through_cache)
+        return {} if sheet is None else {net: sheet}
+    out: dict[int, shapely.geometry.base.BaseGeometry] = {}
+    for net, region in regions.items():
+        if net == NO_NET or (wanted is not None and not wanted(net)):
+            continue
+        sheet = _plane_sheet_polygon(proj, stackup, enabled_layers, through_cache,
+                                     net_index=net, region=region)
+        if sheet is not None:
+            out[net] = sheet
+    return out
+
+
 def build_layer_geometry(proj: ExtractedProject, layer_id: int,
                          enabled_layers: list[int],
                          through_cache: _ThroughFeatureCache | None = None,
@@ -1162,10 +1348,13 @@ def build_layer_geometry(proj: ExtractedProject, layer_id: int,
         # Planes are negative copper: the board outline (inset by the plane
         # pullback) flooded on the plane's net, cleared around foreign features
         # and thermal-relieved to same-net features (see _plane_sheet_polygon).
-        sheet = _plane_sheet_polygon(proj, stackup, enabled_layers, through_cache)
+        sheets = list(_plane_net_sheets(
+            proj, stackup, enabled_layers, through_cache).values())
+        sheet = (None if not sheets else sheets[0] if len(sheets) == 1
+                 else shapely.ops.unary_union(sheets))
         if sheet is None:
             log.warning("Layer %d (%s) is a plane (net=%s) but the board has no"
-                        " outline to flood — emitting empty layer.",
+                        " outline to flood - emitting empty layer.",
                         layer_id, stackup.name, stackup.plane_net_name)
             shape = shapely.geometry.MultiPolygon()
         else:
@@ -1185,10 +1374,10 @@ def build_layer_geometry(proj: ExtractedProject, layer_id: int,
 
     # Batch the track / arc buffers through one shapely C dispatch each (the
     # same helpers the per-net path uses) instead of a per-primitive
-    # LineString.buffer() Python call — bit-identical output (verified
+    # LineString.buffer() Python call - bit-identical output (verified
     # WKB-for-WKB), far fewer Python↔C round trips on track-heavy layers.
     # (The all-nets union below now runs through the Clipper2 fuse seam at the
-    # 1 nm lossless scale — see the fuse() call at the end of this function.)
+    # 1 nm lossless scale - see the fuse() call at the end of this function.)
     valid_tracks = [t for t in proj.tracks
                     if not _is_multilayer_copper(t.layer_id, t.net_index)
                     and _copper_primitive_on_layer(
@@ -1284,7 +1473,7 @@ def build_layer_geometry(proj: ExtractedProject, layer_id: int,
     if not pieces:
         shape: shapely.geometry.MultiPolygon = shapely.geometry.MultiPolygon()
     else:
-        # Fuse all-nets copper via the selected backend — Clipper2 by default
+        # Fuse all-nets copper via the selected backend - Clipper2 by default
         # (~10-16x faster than GEOS on a full-layer union), shapely on any error
         # or when FYPA_FUSE_BACKEND=shapely. grid_size=None selects Clipper2's
         # 1 nm integer scale, lossless for PCB coordinates, so the display
@@ -1305,8 +1494,244 @@ def build_layer_geometry(proj: ExtractedProject, layer_id: int,
     )
 
 
+def build_layer_geometries_from_per_net(
+    proj: ExtractedProject,
+    per_net_layers: Sequence[GeometryLayer],
+) -> list[GeometryLayer]:
+    """The legacy all-nets-per-layer geometry (:func:`build_layer_geometries`),
+    with each signal layer built from per-(layer, net) shapes that are already
+    fused per net.
+
+    Signal layers: the per-net build partitions the very primitives (plus any
+    NO_NET copper) that the legacy build unions per layer, and union is
+    associative - so fusing the per-net shapes again covers the same copper,
+    to within the per-net path's 1 um edge snapping (no difference survives
+    shrinking by 1 um). It is far cheaper because those shapes are already
+    merged: thousands of polygons per layer instead of every buffered track /
+    pad / via. Plane layers are NOT taken from the per-net shapes - there the
+    per-net path also places other nets' pads and vias, which would partly
+    fill the plane's clearance holes - so they come from the legacy builder,
+    which is cheap for a plane (its flooded sheet). Callers that already hold
+    the per-net layers - the viewer's pre-solve stub - use this instead of
+    the from-primitives build.
+    """
+    from collections import defaultdict
+
+    enabled = proj.enabled_copper_layer_ids()
+    stackup_by_id = {s.layer_id: s for s in proj.stackup}
+    shapes_by_layer: dict[int, list] = defaultdict(list)
+    for layer in per_net_layers:
+        if layer.shape is not None and not layer.shape.is_empty:
+            shapes_by_layer[layer.layer_id].append(layer.shape)
+    through_cache = None
+    out: list[GeometryLayer] = []
+    for lid in enabled:
+        stackup = stackup_by_id.get(lid)
+        if stackup is None:
+            continue
+        if stackup.is_plane:
+            if through_cache is None:
+                through_cache = _ThroughFeatureCache(proj)
+            out.append(build_layer_geometry(proj, lid, enabled, through_cache))
+            continue
+        out.append(_signal_layer_geometry(
+            proj, stackup, _fuse_layer_shapes(lid, shapes_by_layer.get(lid, []))))
+    return out
+
+
+def _fuse_layer_shapes(lid: int, pieces: list) -> shapely.geometry.MultiPolygon:
+    """One signal layer's all-nets copper from its (already per-net fused)
+    shapes - shared by the serial and multi-process builds so both apply the
+    identical rule."""
+    if not pieces:
+        return shapely.geometry.MultiPolygon()
+    if len(pieces) == 1:
+        return _ensure_multipolygon(pieces[0])
+    return _ensure_multipolygon(_clipper_fuse.fuse(
+        pieces, grid_size=None, key=f"layer {lid} (all nets, per-net)"))
+
+
+def _signal_layer_geometry(proj: ExtractedProject, stackup,
+                           shape) -> GeometryLayer:
+    return GeometryLayer(
+        layer_id=stackup.layer_id,
+        name=stackup.name,
+        shape=shape,
+        conductance=_layer_conductance(stackup),
+        is_plane=bool(stackup.is_plane),
+        plane_net_index=(_net_index_by_name(proj, stackup.plane_net_name)
+                         if stackup.is_plane else NO_NET),
+    )
+
+
+# --- multi-process union -------------------------------------------------------
+#
+# Clipper2 (pyclipr) holds the GIL, so the per-(layer, net) unions and the
+# per-layer fuse each run on one core. On a big board that is ~90 s of a
+# ~170 s load. They parallelise cleanly by layer: buffering stays in this
+# process (it is memoised for the later solve), each layer's buckets go to a
+# worker as ordinary shapely pickles (~100 MB for a 16-layer, 78k-bucket
+# board), and every worker runs the very same union and fuse functions, so the
+# result is identical to the serial build - only the scheduling differs.
+
+
+def _union_layer_task(lid: int, items: list, grid, fuse_layer: bool):
+    """Worker: union one layer's buckets (as :func:`_parallel_union_buckets`
+    does serially), then, for a signal layer, fuse the kept per-net shapes
+    into the layer's all-nets copper (as :func:`_fuse_layer_shapes`)."""
+    shapes = [(key, _sanitise_unioned_shape(
+        _clipper_fuse.fuse(pieces, grid, key=key), key))
+        for key, pieces in items]
+    layer_shape = None
+    if fuse_layer:
+        # Mirror _shapes_to_geometry_layers' filtering, so these are exactly
+        # the shapes build_layer_geometries_from_per_net would fuse.
+        kept = []
+        for _key, shape in shapes:
+            if shape.is_empty:
+                continue
+            mp = _ensure_multipolygon(shape)
+            if not mp.is_empty:
+                kept.append(mp)
+        layer_shape = _fuse_layer_shapes(lid, kept)
+    return shapes, layer_shape
+
+
+# Below this many copper primitives the serial build takes a few seconds at
+# most - less than starting the worker processes.
+_PARALLEL_MIN_PRIMITIVES = 20_000
+
+
+def _workers_forced() -> bool:
+    import os
+    return bool(os.environ.get("FYPA_GEOMETRY_WORKERS", "").strip())
+
+
+def _geometry_worker_count(n_layers: int) -> int:
+    """Worker processes for :func:`build_per_net_and_layer_geometry`;
+    ``$FYPA_GEOMETRY_WORKERS`` overrides (0 or 1 = serial)."""
+    import os
+    env = os.environ.get("FYPA_GEOMETRY_WORKERS", "").strip()
+    if env:
+        try:
+            return max(0, int(env))
+        except ValueError:
+            pass
+    if n_layers < 4:
+        return 0
+    return min(8, max(1, (os.cpu_count() or 2) - 1), n_layers)
+
+
+def parallel_geometry_workers(proj: ExtractedProject) -> int:
+    """Worker processes :func:`build_per_net_and_layer_geometry` will use for
+    ``proj``; 0 or 1 means it builds serially (a small board, or
+    ``$FYPA_GEOMETRY_WORKERS`` says so)."""
+    enabled = proj.enabled_copper_layer_ids()
+    workers = _geometry_worker_count(len(enabled)) if enabled else 0
+    n_primitives = (len(proj.tracks) + len(proj.arcs) + len(proj.pads)
+                    + len(proj.vias) + len(proj.regions)
+                    + len(proj.shape_based_regions) + len(proj.fills))
+    if n_primitives < _PARALLEL_MIN_PRIMITIVES and not _workers_forced():
+        workers = 0     # small board: spawning workers costs more than it saves
+    return workers
+
+
+def build_per_net_and_layer_geometry(
+    proj: ExtractedProject,
+    with_layers: bool = True,
+) -> tuple[list[GeometryLayer], list[GeometryLayer]]:
+    """``(build_per_net_geometry_layers(proj),
+    build_layer_geometries_from_per_net(proj, <that>))`` - with the unions
+    and per-layer fuses spread over worker processes, one layer per task.
+
+    Identical output to the serial pair (same functions on the same inputs,
+    reassembled in the original bucket order). Falls back to the serial pair
+    for small boards, when ``$FYPA_GEOMETRY_WORKERS`` is 0/1, or if the
+    process pool fails for any reason.
+
+    ``with_layers=False`` skips the per-layer all-nets fuse and returns an
+    empty second list - for a solve, which needs only the per-net copper.
+    """
+    if not with_layers:
+        def _serial():
+            return build_per_net_geometry_layers(proj), []
+    else:
+        def _serial():
+            per_net = build_per_net_geometry_layers(proj)
+            return per_net, build_layer_geometries_from_per_net(proj, per_net)
+    enabled = proj.enabled_copper_layer_ids()
+    workers = parallel_geometry_workers(proj)
+    if workers <= 1:
+        return _serial()
+
+    import concurrent.futures
+    import multiprocessing
+
+    t0 = time.monotonic()
+    pool = concurrent.futures.ProcessPoolExecutor(
+        max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
+    try:
+        # Start the workers (each imports shapely / pyclipr) while this
+        # process buffers the copper.
+        warmups = [pool.submit(_clipper_fuse.clipper_available)
+                   for _ in range(workers)]
+        buckets = _build_net_layer_buckets(proj, enabled, include_vias=True)
+        t_buckets = time.monotonic() - t0
+        stackup_by_id = {s.layer_id: s for s in proj.stackup}
+        by_layer: dict[int, list] = {}
+        for key, pieces in buckets.items():
+            by_layer.setdefault(key[0], []).append((key, pieces))
+        concurrent.futures.wait(warmups)
+        grid = _UNION_SNAP_GRID_MM
+        # Biggest layers first, so the longest task starts earliest.
+        order = sorted(by_layer, key=lambda lid: -sum(
+            len(p) for _k, p in by_layer[lid]))
+        futures = {
+            lid: pool.submit(
+                _union_layer_task, lid, by_layer[lid], grid,
+                bool(with_layers and lid in stackup_by_id
+                     and not stackup_by_id[lid].is_plane))
+            for lid in order
+        }
+        unioned: dict[tuple[int, int], shapely.geometry.base.BaseGeometry] = {}
+        layer_shapes: dict[int, shapely.geometry.MultiPolygon] = {}
+        for lid, fut in futures.items():
+            shapes, layer_shape = fut.result()
+            unioned.update(shapes)
+            if layer_shape is not None:
+                layer_shapes[lid] = layer_shape
+    except Exception as e:  # noqa: BLE001 - any pool failure: do it serially
+        log.warning("Parallel copper union failed (%s: %s); building "
+                    "serially.", type(e).__name__, e)
+        pool.shutdown(wait=False, cancel_futures=True)
+        return _serial()
+    pool.shutdown(wait=False)
+
+    # Original bucket order, exactly as the serial build iterates it.
+    per_net = _shapes_to_geometry_layers(
+        proj, {key: unioned[key] for key in buckets})
+    layers: list[GeometryLayer] = []
+    through_cache = None
+    for lid in (enabled if with_layers else ()):
+        stackup = stackup_by_id.get(lid)
+        if stackup is None:
+            continue
+        if stackup.is_plane:
+            if through_cache is None:
+                through_cache = _ThroughFeatureCache(proj)
+            layers.append(build_layer_geometry(proj, lid, enabled, through_cache))
+        else:
+            layers.append(_signal_layer_geometry(
+                proj, stackup,
+                layer_shapes.get(lid, shapely.geometry.MultiPolygon())))
+    log.info("Copper geometry: %d bucket(s) over %d layer(s) on %d worker "
+             "process(es) in %.2fs (buffering %.2fs)", len(buckets),
+             len(by_layer), workers, time.monotonic() - t0, t_buckets)
+    return per_net, layers
+
+
 def build_layer_geometries(proj: ExtractedProject) -> list[GeometryLayer]:
-    """Legacy single-union geometry — one :class:`GeometryLayer` per physical
+    """Legacy single-union geometry - one :class:`GeometryLayer` per physical
     layer with **all nets unioned together**. Used for quicklook PNGs and as
     a fallback shape lookup; the FEM-facing pipeline uses
     :func:`build_per_net_geometry_layers` instead so that nets remain
@@ -1314,9 +1739,9 @@ def build_layer_geometries(proj: ExtractedProject) -> list[GeometryLayer]:
 
     Layers are built on a thread pool. Each layer's ``unary_union`` of its
     thousands of copper primitives dominates the cost, and shapely 2
-    releases the GIL inside the union — so one worker per layer gives
+    releases the GIL inside the union - so one worker per layer gives
     near-linear speedup (a 16-layer board's ~75 s serial build drops to
-    roughly 10–15 s). Each :func:`build_layer_geometry` call only reads
+    roughly 10-15 s). Each :func:`build_layer_geometry` call only reads
     the frozen ``proj`` and builds its own geometry, so it is thread-safe.
     """
     enabled = proj.enabled_copper_layer_ids()
@@ -1336,8 +1761,8 @@ def build_layer_geometries(proj: ExtractedProject) -> list[GeometryLayer]:
                                      multilayer_cache)
                 for lid in enabled]
 
-    # The Clipper2 fuse backend (the default) is GIL-bound — unlike shapely 2's
-    # union it does not release the GIL — so a per-layer thread pool would only
+    # The Clipper2 fuse backend (the default) is GIL-bound - unlike shapely 2's
+    # union it does not release the GIL - so a per-layer thread pool would only
     # thrash the GIL. Run serial when it's active; serial Clipper2 still beats
     # the threaded shapely path on large boards (same trade-off as
     # _parallel_union_buckets). The shapely / verify backends keep the pool.
@@ -1367,7 +1792,7 @@ def build_per_net_geometry_layers(proj: ExtractedProject) -> list[GeometryLayer]
     Each layer contains only that net's copper (tracks + arcs + regions +
     pads + vias of that net), unioned within the net so its connected
     components are correct. Because nets are never unioned across each other,
-    the FEM treats each (layer, net) as an independent conductor — making
+    the FEM treats each (layer, net) as an independent conductor - making
     inter-net shorts via accidentally-overlapping copper geometrically
     impossible.
 
@@ -1394,6 +1819,7 @@ def _shapes_to_geometry_layers(
     the plane net by :func:`_build_net_layer_buckets`); the resulting layer is
     tagged ``is_plane`` with ``plane_net_index`` set to its net."""
     stackup_by_id = {s.layer_id: s for s in proj.stackup}
+    plane_nets = {s.layer_id: _plane_nets(proj, s) for s in proj.stackup if s.is_plane}
     out: list[GeometryLayer] = []
     for (lid, net_index), raw_shape in shapes.items():
         if raw_shape.is_empty:
@@ -1405,8 +1831,7 @@ def _shapes_to_geometry_layers(
         if mp.is_empty:
             continue
         net_name = proj.nets[net_index].name if 0 <= net_index < len(proj.nets) else "?"
-        is_plane = stackup.is_plane and net_index == _net_index_by_name(
-            proj, stackup.plane_net_name)
+        is_plane = stackup.is_plane and net_index in plane_nets.get(lid, ())
         out.append(GeometryLayer(
             layer_id=lid,
             name=f"{stackup.name}|{net_name}",
@@ -1429,7 +1854,7 @@ def build_per_net_geometry_layers_split(
     The FEM only needs the few rails a directive touches; the other
     ~thousands of (layer, net) pairs feed the viewer's "all copper" overlay
     only. Unioning them is the bulk of the geometry cost, so it is pushed
-    onto a background thread — the caller uses ``active_layers`` for the FEM
+    onto a background thread - the caller uses ``active_layers`` for the FEM
     immediately and joins ``rest_future`` (which yields the non-active
     GeometryLayers) once its own remaining work is done, overlapping the
     two. The buffering pass is shared, so this is the same total work as
@@ -1456,7 +1881,7 @@ def build_per_net_geometry_layers_split(
         rest_b = None   # built lazily in the background union below
     else:
         buckets = _build_net_layer_buckets(proj, enabled, include_vias=True)
-        # No directive touches a net — treat every real net as active, but
+        # No directive touches a net - treat every real net as active, but
         # keep NO_NET copper out of the FEM regardless (it carries no rail
         # current; it exists only for the viewer's "all copper" overlay).
         active_b = {k: v for k, v in buckets.items() if k[1] != NO_NET}
@@ -1474,7 +1899,7 @@ def build_per_net_geometry_layers_split(
 
     def _build_rest() -> list[GeometryLayer]:
         # ``rest_b is None`` means the active path filtered the sweep, so the
-        # non-active buckets have not been buffered yet — do that here, off
+        # non-active buckets have not been buffered yet - do that here, off
         # the caller's critical path, rather than ahead of the FEM.
         buckets = (rest_b if rest_b is not None
                    else _build_net_layer_buckets(
@@ -1487,7 +1912,7 @@ def build_per_net_geometry_layers_split(
     ex.shutdown(wait=False)   # task still completes; executor frees when done
 
     # The caller awaits ``rest_future.result()`` at the end of a long
-    # ``build_problem`` — but if that raises first, the future is never
+    # ``build_problem`` - but if that raises first, the future is never
     # awaited and a background-union failure would vanish silently. Log it
     # from a done-callback so it is always observed regardless of the
     # caller's control flow.
@@ -1506,7 +1931,7 @@ def _batch_buffer_tracks(tracks: list[RawTrack]) -> list[shapely.geometry.Polygo
     """Vectorise the per-track LineString.buffer() Python loop.
 
     Each call to ``LineString(...).buffer(half_width, cap_style=round, ...)``
-    is one shapely C call wrapped in Python — for boards with thousands of
+    is one shapely C call wrapped in Python - for boards with thousands of
     tracks the per-call overhead dominates. ``shapely.linestrings`` +
     ``shapely.buffer`` route the whole batch through a single C dispatch.
     Same output as calling ``_track_polygon`` per track, just faster.
@@ -1524,7 +1949,7 @@ def _batch_buffer_tracks(tracks: list[RawTrack]) -> list[shapely.geometry.Polygo
         coords[i, 1, 1] = t.b.y
         half_widths[i] = t.width_mm * 0.5
     # Zero-length tracks (a == b) buffer to EMPTY as LineStrings but Altium
-    # draws them as filled copper dots — route them through Point instead so a
+    # draws them as filled copper dots - route them through Point instead so a
     # stitching dot isn't silently dropped (see _track_polygon).
     degenerate = ((coords[:, 0, 0] == coords[:, 1, 0])
                   & (coords[:, 0, 1] == coords[:, 1, 1]))
@@ -1547,8 +1972,8 @@ def _batch_via_polygons(
 ) -> list[tuple[RawVia, shapely.geometry.Polygon]]:
     """Vectorise the per-via ``Point().buffer()`` loop into one ``shapely.buffer``
     C dispatch, returning ``(via, disc)`` for every via with a positive diameter
-    in input order. Byte-identical to :func:`_via_polygon` — same radius, same
-    ``quad_segs``, round cap — but one GEOS call instead of 10⁴+ Python→GEOS
+    in input order. Byte-identical to :func:`_via_polygon` - same radius, same
+    ``quad_segs``, round cap - but one GEOS call instead of 10⁴+ Python→GEOS
     round trips on a stitched board."""
     valid = [v for v in vias if v.diameter_mm > 0]
     if not valid:
@@ -1571,7 +1996,7 @@ def _batch_buffer_arcs(arcs: list[RawArc]) -> list[shapely.geometry.Polygon]:
 
     Each arc has a different polyline vertex count, so we can't push them
     through one ``shapely.linestrings`` call (it requires a uniform shape).
-    The expensive step is the buffer, though — building one ``LineString``
+    The expensive step is the buffer, though - building one ``LineString``
     per arc the normal way and then passing the whole numpy object-array
     of LineStrings into one ``shapely.buffer`` call routes every buffer
     through GEOS in a single C dispatch instead of N Python-level calls."""
@@ -1596,13 +2021,13 @@ def _batch_buffer_arcs(arcs: list[RawArc]) -> list[shapely.geometry.Polygon]:
 #
 # The reference is strong, not weak: ExtractedProject is a frozen slots
 # dataclass without ``__weakref__``, and adding ``weakref_slot=True`` would
-# make it unpicklable — which the design-info cache depends on. A single slot
+# make it unpicklable - which the design-info cache depends on. A single slot
 # bounds the cost to one extraction, the same one the viewer holds for the
 # session anyway, and clear_net_layer_bucket_cache() releases it on demand.
 #
 # Why it exists: one session runs this pass at least twice over the same
-# extraction — once when the viewer builds its stub metadata and again inside
-# build_problem — and it is the single most expensive step in the geometry
+# extraction - once when the viewer builds its stub metadata and again inside
+# build_problem - and it is the single most expensive step in the geometry
 # pipeline (buffering every track, arc, pad and via on the board). The second
 # run is pure repetition. A single slot is enough: the two calls are
 # back-to-back on the same project, and holding only one keeps a large board's
@@ -1631,7 +2056,7 @@ def _build_net_layer_buckets(
     exclude_nets: set[int] | None = None,
 ) -> dict[tuple[int, int], list[shapely.geometry.base.BaseGeometry]]:
     """Per-(layer_id, net_index) lists of un-unioned copper primitive
-    polygons — the bucketing (and buffering) half of
+    polygons - the bucketing (and buffering) half of
     :func:`build_net_layer_shapes`.
 
     Split out so callers that want to union the active and non-active nets
@@ -1640,15 +2065,15 @@ def _build_net_layer_buckets(
 
     The result is memoised on the project's identity (see
     :func:`clear_net_layer_bucket_cache`) because a single session calls this
-    at least twice over the same extraction — the viewer's stub-metadata build
-    and ``build_problem`` — and the polygons it returns are a pure function of
+    at least twice over the same extraction - the viewer's stub-metadata build
+    and ``build_problem`` - and the polygons it returns are a pure function of
     ``(proj, enabled_layers, include_vias)``. Callers treat the returned dict
     as read-only; they partition it into new dicts rather than mutating it.
 
     ``only_nets`` / ``exclude_nets`` restrict the sweep to a subset of net
     indices *before* any buffering happens. The FEM needs only the handful of
     rails a directive touches, while the other few thousand (layer, net)
-    pairs exist purely for the viewer's "all copper" overlay — so buffering
+    pairs exist purely for the viewer's "all copper" overlay - so buffering
     every track, arc, pad and via on the board to assemble a Problem that
     will use 0.2 % of them is the single most wasteful step in the pipeline.
     Filtering is a pure prefilter: the result is exactly the subset of the
@@ -1660,7 +2085,7 @@ def _build_net_layer_buckets(
     the session's second full sweep is free, and a caller that wants just
     the active rails never pays for the rest.
 
-    ``include_vias`` — see :func:`build_net_layer_shapes`.
+    ``include_vias`` - see :func:`build_net_layer_shapes`.
     """
     global _bucket_cache_proj, _bucket_cache_key, _bucket_cache_value
     cache_key = (tuple(enabled_layers), bool(include_vias))
@@ -1697,7 +2122,7 @@ def _build_net_layer_buckets(
     buckets: dict[tuple[int, int], list[shapely.geometry.base.BaseGeometry]] = {}
     enabled_set = set(enabled_layers)
     # On a negative internal-plane layer, tracks / arcs / regions / fills are
-    # plane-defining artwork (the flood boundary and split lines), NOT copper —
+    # plane-defining artwork (the flood boundary and split lines), NOT copper -
     # e.g. the boundary track is drawn centred on the board edge, so half its
     # width sits outside the outline. The plane's copper is the synthesised
     # sheet alone, so this artwork is excluded from the copper buckets.
@@ -1707,8 +2132,8 @@ def _build_net_layer_buckets(
     def _add(layer_id: int, net_index: int, geom):
         # NO_NET copper (an unassigned arc / region / free pour) is bucketed
         # under the NO_NET key rather than dropped: it never reaches the FEM
-        # — build_per_net_geometry_layers_split routes the NO_NET bucket to
-        # the non-active geometry — but the viewer's "all copper" overlay
+        # - build_per_net_geometry_layers_split routes the NO_NET bucket to
+        # the non-active geometry - but the viewer's "all copper" overlay
         # needs it so unassigned copper still renders.
         if geom is None or geom.is_empty:
             return
@@ -1813,32 +2238,30 @@ def _build_net_layer_buckets(
     # conductor in the per-net FEM. It unions with the same-net via/pad discs
     # already bucketed onto this layer above (the vias that stitch the plane to
     # top/bottom copper), keeping the rail connected.
-    # Through-feature footprints are layer-independent — build once, reuse for
+    # Through-feature footprints are layer-independent - build once, reuse for
     # every plane sheet below instead of rebuilding all pad/via polygons per
     # plane (see _ThroughFeatureCache). Built lazily: only if there's a plane.
     _through_cache: _ThroughFeatureCache | None = None
     for s in proj.stackup:
         if not s.is_plane or s.layer_id not in enabled_set:
             continue
-        net_index = _net_index_by_name(proj, s.plane_net_name)
-        if net_index == NO_NET:
-            continue
-        if not _passes(net_index):
-            # Building a plane sheet subtracts every anti-pad and thermal
-            # relief on the layer, so skipping an unwanted plane's net here
-            # is the single largest saving the filter makes.
+        # Building a plane sheet subtracts every anti-pad and thermal relief
+        # on the layer, so skipping an unwanted plane net here is the single
+        # largest saving the filter makes.
+        if not any(_passes(n) for n in _plane_nets(proj, s)):
             continue
         if _through_cache is None:
             _through_cache = _ThroughFeatureCache(proj)
-        # Per-plane: pullback and net differ, so the sheet is built per layer.
-        plane_sheet = _plane_sheet_polygon(proj, s, enabled_layers, _through_cache)
-        if plane_sheet is not None:
+        # Per-plane: pullback and net differ, so the sheet is built per layer
+        # (per net, on a split plane).
+        for net_index, plane_sheet in _plane_net_sheets(
+                proj, s, enabled_layers, _through_cache, wanted=_passes).items():
             _add(s.layer_id, net_index, plane_sheet)
 
     log.info("build_net_layer_shapes: buffered primitives into %d (layer, net) "
              "bucket(s) in %.2fs", len(buckets), time.monotonic() - _t_buckets)
     # Memoise for the second caller in the session (see the docstring).
-    # Only the unfiltered sweep is stored — a filtered one is a subset and
+    # Only the unfiltered sweep is stored - a filtered one is a subset and
     # caching it would let a later full request be served short.
     # Replacing the slot drops the previous project's polygons.
     if unfiltered:
@@ -1858,24 +2281,24 @@ def build_net_layer_shapes(
 
     ``include_vias`` controls whether via primitives contribute:
 
-    * ``False`` (default) — non-via primitives only. Used as the ground-truth
+    * ``False`` (default) - non-via primitives only. Used as the ground-truth
       net-membership oracle for the legacy single-union via-coupling filter,
       so a via's own disc can't self-confirm an otherwise-illegitimate
       coupling.
-    * ``True`` — full per-net copper including via discs. Used to build the
+    * ``True`` - full per-net copper including via discs. Used to build the
       :class:`GeometryLayer` objects fed to padne in the per-net FEM pipeline,
       where each net needs its own conductor including its vias.
 
     Through-hole pads contribute to every enabled copper layer (plated
     through, copper on every layer they span). Primitives without a net
-    assignment are bucketed under the :data:`NO_NET` key — kept so the
+    assignment are bucketed under the :data:`NO_NET` key - kept so the
     viewer's "all copper" overlay can render unassigned copper, while the
     FEM pipeline filters the NO_NET bucket out of its active set.
     """
     buckets = _build_net_layer_buckets(proj, enabled_layers, include_vias)
     # Per-(layer, net) unary_union: shapely 2 releases the GIL inside
     # unary_union, so a thread pool gives real parallelism here. Threading
-    # beats process pools — no pickling of shapely geometries needed.
+    # beats process pools - no pickling of shapely geometries needed.
     _t_union = time.monotonic()
     unioned = _parallel_union_buckets(buckets)
     log.info("build_net_layer_shapes: per-net union of %d bucket(s) done "
@@ -1891,13 +2314,13 @@ def _parallel_union_buckets(
 
     With ``snap`` true (the default), ``shapely.union_all`` runs ON a 1 µm
     precision grid (``grid_size=_UNION_SNAP_GRID_MM``): the result is already
-    snapped — no near-duplicate vertices for ``triangle.triangulate`` to
-    choke on — and valid, in a single GEOS pass. This replaces the old
+    snapped - no near-duplicate vertices for ``triangle.triangulate`` to
+    choke on - and valid, in a single GEOS pass. This replaces the old
     union-then-``set_precision`` two-step, whose separate snap dominated the
     geometry path's cost.
 
     A grid union is slower per bucket than a plain one, so ``snap=False``
-    skips it — used for display-only geometry (the viewer's "all copper"
+    skips it - used for display-only geometry (the viewer's "all copper"
     overlay) that is never handed to the mesher and so needs no snap.
 
     shapely 2 releases the GIL inside ``union_all``, so a thread pool gives
@@ -1907,8 +2330,8 @@ def _parallel_union_buckets(
     total_pieces = sum(len(p) for p in buckets.values())
     big_buckets = sum(1 for v in buckets.values() if len(v) > 1)
     use_threads = big_buckets >= 4 and total_pieces >= 200
-    # The Clipper2 backend (pyclipr, the default) is GIL-bound — it does NOT
-    # release the GIL the way shapely 2's union does — so running it across the
+    # The Clipper2 backend (pyclipr, the default) is GIL-bound - it does NOT
+    # release the GIL the way shapely 2's union does - so running it across the
     # thread pool only thrashes the GIL and is slower than serial. Force serial
     # whenever it's the active backend; serial Clipper2 still beats threaded
     # shapely on large boards. "verify" runs both, so leave it threaded (the
@@ -1919,7 +2342,7 @@ def _parallel_union_buckets(
 
     def _union_one(key, pieces):
         # Fuse via the selected backend (shapely by default; opt-in Clipper2
-        # with shapely fallback — see fypa._clipper_fuse). Default path is
+        # with shapely fallback - see fypa._clipper_fuse). Default path is
         # identical to shapely.union_all(pieces, grid_size=grid).
         return _sanitise_unioned_shape(
             _clipper_fuse.fuse(pieces, grid, key=key), key,
@@ -1931,7 +2354,7 @@ def _parallel_union_buckets(
 
     import concurrent.futures
     import os
-    # Cap workers — union_all releases the GIL but still pegs a core per
+    # Cap workers - union_all releases the GIL but still pegs a core per
     # task; min(8, cpu_count()) is plenty.
     max_workers = min(8, (os.cpu_count() or 4))
     result: dict[tuple[int, int], shapely.geometry.base.BaseGeometry] = {}
@@ -1949,7 +2372,7 @@ def _parallel_union_buckets(
 # snap. 1 μm is well below any meaningful PCB feature dimension (smallest
 # track widths are ~75 μm; via drill ≥ 150 μm) but coarse enough to absorb
 # float-rounding jitter that produces vertices "almost but not quite the
-# same" — the exact pathology that makes ``triangle.triangulate`` fail.
+# same" - the exact pathology that makes ``triangle.triangulate`` fail.
 _UNION_SNAP_GRID_MM: float = 1.0e-3
 
 
@@ -1961,7 +2384,7 @@ def _sanitise_unioned_shape(
 
     The 1 µm precision snap that protects ``triangle.triangulate`` from
     near-duplicate vertices is now folded into the union itself
-    (:func:`shapely.union_all` with ``grid_size`` — see
+    (:func:`shapely.union_all` with ``grid_size`` - see
     :func:`_parallel_union_buckets`), and a precision-grid union is valid by
     construction. So this is just a cheap guard: a grid union of polygons
     is already a Polygon/MultiPolygon (the fast path), and only a degenerate

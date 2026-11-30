@@ -166,7 +166,7 @@ def test_a_sink_outside_the_box_is_not_selected(viewer):
 
 def test_a_partly_enclosed_multi_pad_sink_is_not_selected(viewer):
     """U4 glyphs at two pads 100 mm apart. Clipping one must not drag the
-    whole sink in — that is the difference between enclose and touch."""
+    whole sink in - that is the difference between enclose and touch."""
     viewer._project.upsert_directive(_sink("U1"))
     viewer._project.upsert_directive(_sink("U2"))
     viewer._project.upsert_directive(_sink("U4"))
@@ -195,7 +195,7 @@ def test_an_empty_sweep_clears_the_selection(viewer):
 
 def test_copper_and_roleless_parts_are_never_candidates(viewer):
     """Nothing on the board carries a PDN role, so a box over all of it
-    selects nothing — otherwise every drag would catch stray passives and
+    selects nothing - otherwise every drag would catch stray passives and
     degrade to 'multiple objects selected'."""
     _sweep(viewer, -100, -100, 500, 500)
     assert viewer._editor_multi == []
@@ -535,7 +535,7 @@ def test_the_panel_warns_that_locked_sinks_will_be_overridden(viewer):
     viewer.metadata["directives"] = [_schematic_sink("U1", 0.5),
                                      _schematic_sink("U2", 1.0)]
     _sweep(viewer, 0, 0, 25, 20)
-    assert any("Altium schematic" in t for t in _panel_texts(viewer))
+    assert any("from the schematic" in t for t in _panel_texts(viewer))
 
 
 def test_apply_unlocks_locked_sinks_into_override_directives(viewer):
@@ -624,7 +624,7 @@ def test_every_multi_selected_sink_is_emphasised_in_the_viewport(viewer):
 
 
 def test_a_mixed_role_selection_boxes_each_glyph_in_its_own_shape(viewer):
-    """One box group per role — a sink's box must not be drawn with the
+    """One box group per role - a sink's box must not be drawn with the
     source's triangle-up outline."""
     viewer._project.upsert_directive(_sink("U1"))
     viewer._project.upsert_directive(
@@ -633,6 +633,62 @@ def test_a_mixed_role_selection_boxes_each_glyph_in_its_own_shape(viewer):
     _sweep(viewer, 0, 0, 25, 20)
     symbols = sorted(g.symbol for g in _box_groups(viewer))
     assert symbols == ["tri_down_box", "tri_up_box"]
+
+
+def _regulator_glyphs(v) -> set:
+    """``(symbol, x, is_return)`` of every regulator glyph drawn."""
+    colour = v._ROLE_MARKER_STYLE["REGULATOR"]["color"]
+    return {(g.symbol, x, g.edge_color != "#101010")
+            for g in v._editor_marker_groups() if g.color == colour
+            for x in g.xs.tolist()}
+
+
+def _place_regulator(viewer) -> None:
+    """U1 as a 3V3 -> 1V8 regulator: output pin at x=10, input pin at
+    x=12, one ground pin (x=11) shared by both returns."""
+    pads = {"+1V8": [(10.0, 10.0)], "GND": [(11.0, 10.0)],
+            "+3V3": [(12.0, 10.0)]}
+    viewer._component_pad_points = (
+        lambda des, nets, visible_layer_ids=None, with_layer_color=False,
+        pin_filter=None: [(x, y, None, 0.0) if with_layer_color else (x, y)
+                          for net in nets for x, y in pads.get(net, [])])
+    viewer._project.upsert_directive(EditorDirective(
+        kind="component", role="REGULATOR", designator="U1",
+        single_net=False, p_net="+1V8", n_net="GND", in_p_net="+3V3",
+        voltage=1.8))
+
+
+def test_an_editor_regulator_draws_both_of_its_ends(viewer):
+    """Up triangles on the output pins, down triangles on the input pins;
+    the ground pin both returns share is drawn once, as a diamond."""
+    _place_regulator(viewer)
+    assert _regulator_glyphs(viewer) == {
+        ("tri_up", 10.0, False), ("d", 11.0, True),
+        ("tri_down", 12.0, False)}
+
+
+def test_an_editor_regulator_s_ends_follow_their_own_rails(viewer):
+    _place_regulator(viewer)
+    shown = {"+3V3"}
+    viewer._directive_rail_visible = lambda d: d.p_net in shown
+    # Only the input rail in view: its pin, and the shared return, which
+    # is the same diamond whichever end brings it on screen.
+    assert _regulator_glyphs(viewer) == {
+        ("tri_down", 12.0, False), ("d", 11.0, True)}
+    shown.clear()
+    shown.add("+1V8")
+    assert _regulator_glyphs(viewer) == {
+        ("tri_up", 10.0, False), ("d", 11.0, True)}
+
+
+def test_a_selected_editor_regulator_is_boxed_at_both_ends(viewer):
+    _place_regulator(viewer)
+    viewer._editor_selection = {"kind": "component", "designator": "U1",
+                                "nets": list(NETS), "bbox": None,
+                                "unlocked": False}
+    boxes = {g.symbol: sorted(g.xs.tolist()) for g in _box_groups(viewer)}
+    assert boxes == {"tri_up_box": [10.0], "tri_down_box": [12.0],
+                     "s": [11.0]}
 
 
 def test_each_multi_selected_component_gets_its_own_selection_box(viewer):
@@ -718,3 +774,64 @@ def test_a_mixed_model_keeps_the_n_net_row_visible(viewer):
         assert viewer._mf_nnet.isVisible()
     finally:
         viewer._test_panel.hide()
+
+# --- all-SOURCE selections ----------------------------------------------
+
+def _source(des: str, **kw) -> EditorDirective:
+    base = {"kind": "component", "role": "SOURCE", "designator": des,
+            "single_net": True, "p_net": "+3V3", "voltage": 3.3}
+    base.update(kw)
+    return EditorDirective(**base)
+
+
+def test_an_all_source_selection_gets_an_editable_voltage_form(viewer):
+    viewer._project.upsert_directive(_source("U1"))
+    viewer._project.upsert_directive(_source("U2"))
+    _sweep(viewer, 0, 0, 25, 20)
+    texts = _panel_texts(viewer)
+    assert any("2 SOURCEs selected" in t for t in texts)
+    assert viewer._mf_voltage is not None
+    assert viewer._mf_voltage.text() == "3.3"
+    # Sink-only rows are not offered for sources.
+    assert viewer._mf_current is None and viewer._mf_min_v is None
+    # Single-net reads "Net", as in the single-object form.
+    assert viewer._mf_pnet_label.text() == "Net"
+    assert viewer._mf_pnet.currentText() == "+3V3"
+
+
+def test_differing_source_voltages_and_nets_show_a_star(viewer):
+    viewer._project.upsert_directive(_source("U1", voltage=3.3, p_net="+3V3"))
+    viewer._project.upsert_directive(_source("U2", voltage=1.8, p_net="+1V8"))
+    _sweep(viewer, 0, 0, 25, 20)
+    assert viewer._mf_voltage.text() == "*"
+    assert viewer._mf_pnet.currentText() == "*"
+
+
+def test_apply_writes_voltage_and_net_to_every_selected_source(viewer):
+    viewer._project.upsert_directive(_source("U1", voltage=3.3, p_net="+3V3"))
+    viewer._project.upsert_directive(_source("U2", voltage=1.8, p_net="+1V8"))
+    _sweep(viewer, 0, 0, 25, 20)
+    viewer._mf_voltage.setText("5")
+    viewer._mf_dirty.add("voltage")
+    viewer._set_combo(viewer._mf_pnet, "+3V3")
+    viewer._mf_dirty.add("p_net")
+    viewer._on_editor_multi_apply()
+    by = {d.designator: d for d in viewer._project.editor_directives}
+    assert [by[x].voltage for x in ("U1", "U2")] == [5.0, 5.0]
+    assert [by[x].p_net for x in ("U1", "U2")] == ["+3V3", "+3V3"]
+    assert all(by[x].role == "SOURCE" and by[x].current is None
+               for x in ("U1", "U2"))
+    # The form rebuilds and the rows are now shared, not "*".
+    assert viewer._mf_voltage.text() == "5"
+    assert viewer._mf_pnet.currentText() == "+3V3"
+
+
+def test_a_non_numeric_voltage_is_refused_and_writes_nothing(viewer):
+    viewer._project.upsert_directive(_source("U1", voltage=3.3))
+    viewer._project.upsert_directive(_source("U2", voltage=1.8))
+    _sweep(viewer, 0, 0, 25, 20)
+    viewer._mf_voltage.setText("")
+    viewer._mf_dirty.add("voltage")
+    viewer._on_editor_multi_apply()
+    by = {d.designator: d for d in viewer._project.editor_directives}
+    assert [by[x].voltage for x in ("U1", "U2")] == [3.3, 1.8]

@@ -1,6 +1,7 @@
 """Click-to-select copper primitives and Tab-expansion along the net."""
 from __future__ import annotations
 
+import logging
 import math
 import shapely.geometry as _sg
 import shapely.prepared as _sp
@@ -166,7 +167,7 @@ class _CopperPickMixin:
         "net"}`` for the topmost visible hit, or ``None``.
 
         When ``require_pad_visible`` is set, SMT pads hidden by the Pads
-        overlay are skipped (editor mode — you can only select what you
+        overlay are skipped (editor mode - you can only select what you
         can see)."""
         md = self.metadata or {}
         visible = self._visible_all_copper_layer_ids()
@@ -177,6 +178,10 @@ class _CopperPickMixin:
 
         def _take(kind: str, rec: dict, layer_ids: list[int]) -> None:
             nonlocal best, best_rank
+            # A via / pad hidden by net focus can't shadow the focused
+            # net's copper underneath it.
+            if self._focus_blocks_pick(rec.get("net")):
+                return
             for lid in layer_ids:
                 phys = visible.get(int(lid))
                 if phys is None:
@@ -242,6 +247,7 @@ class _CopperPickMixin:
         hit = self._via_or_pad_at_point(
             world_x, world_y, require_pad_visible=require_pad_visible)
         if hit is not None:
+            hit["click_xy"] = (float(world_x), float(world_y))
             return hit
         cover = self._all_copper_at_point(world_x, world_y)
         if cover is None:
@@ -260,14 +266,82 @@ class _CopperPickMixin:
                     continue
             except Exception:
                 continue
-            return {"kind": prim["kind"], "record": prim,
-                    "layer_id": int(cover["layer_id"]),
-                    "net": str(prim["net"])}
+            hit = {"kind": prim["kind"], "record": prim,
+                   "layer_id": int(cover["layer_id"]),
+                   "net": str(prim["net"]),
+                   "click_xy": (float(world_x), float(world_y))}
+            if self._is_pour_fragment(prim):
+                # Altium stores a poured polygon as thousands of region
+                # fragments (up to ~9k on a big board); remember the click so
+                # the outline and properties show the fused copper instead
+                # of the one fragment that happened to contain the point.
+                hit["pour_xy"] = (float(world_x), float(world_y))
+            return hit
         return None
+
+    # Polygon-pour fragments: Altium's sentinel for "not part of a polygon"
+    # (fypa.altium.extract.NO_POLYGON).
+    _NO_POLYGON = 65535
+
+    @classmethod
+    def _is_pour_fragment(cls, prim: dict) -> bool:
+        if prim.get("kind") not in ("region", "shape_based_region"):
+            return False
+        try:
+            pi = int(prim.get("polygon_index", cls._NO_POLYGON))
+        except (TypeError, ValueError):
+            return False
+        return 0 <= pi != cls._NO_POLYGON
+
+    def _pour_fused_shape(self, hit: dict):
+        """The fused copper polygon under a polygon-pour click - the same
+        ``all_copper`` polygon the viewer draws, on the hit's layer and net -
+        or ``None`` when the hit isn't a pour fragment or no such polygon
+        contains the click."""
+        xy = hit.get("pour_xy")
+        lid = hit.get("layer_id")
+        if xy is None or lid is None:
+            return None
+        cached = hit.get("_pour_shape")
+        if cached is not None:
+            return cached
+        data = self._layer_strtrees().get(int(lid))
+        if data is None:
+            return None
+        pt = _sg.Point(float(xy[0]), float(xy[1]))
+        net = str(hit.get("net") or "")
+        try:
+            cand = data["tree"].query(pt)
+        except Exception:
+            return None
+        for j in cand:
+            idx = int(j)
+            rec_net = str(data["nets"][idx] or "")
+            if rec_net and net and rec_net != net:
+                continue
+            shp = data["shapes"][idx]
+            try:
+                if shp.intersects(pt):
+                    hit["_pour_shape"] = shp
+                    return shp
+            except Exception:
+                continue
+        return None
+
+    def _pour_fragment_count(self, hit: dict) -> int:
+        """How many Altium region records make up the clicked pour on its
+        layer (one stream only - Altium dual-stores pours as both regions
+        and shape-based regions)."""
+        rec = hit.get("record") or {}
+        key = (int(hit.get("layer_id", -1)), str(hit.get("net") or ""))
+        pi = rec.get("polygon_index")
+        kind = rec.get("kind")
+        return sum(1 for p in self._primitives_index().get(key) or []
+                   if p.get("kind") == kind and p.get("polygon_index") == pi)
 
     def _primitive_outline_rings(self, hit: dict
                                   ) -> list[list[tuple[float, float]]]:
-        """Closed world-mm rings outlining the selected primitive — the
+        """Closed world-mm rings outlining the selected primitive - the
         geometry the GL viewer draws as a dashed yellow polygon. Always
         returns at least one ring (caller has a hit)."""
         kind = hit.get("kind")
@@ -285,7 +359,9 @@ class _CopperPickMixin:
         if kind == "pad":
             outline = rec.get("outline") or []
             return [[(float(x), float(y)) for x, y in outline]]
-        shp = rec.get("_shape")
+        shp = self._pour_fused_shape(hit)
+        if shp is None:
+            shp = rec.get("_shape")
         if shp is None:
             self._primitive_prepared_shape(rec)
             shp = rec.get("_shape")
@@ -314,21 +390,21 @@ class _CopperPickMixin:
         try:
             return f"{float(v):.3f} mm"
         except (TypeError, ValueError):
-            return "—"
+            return "-"
 
     @staticmethod
     def _fmt_xy(x, y) -> str:
         try:
             return f"({float(x):.3f}, {float(y):.3f}) mm"
         except (TypeError, ValueError):
-            return "—"
+            return "-"
 
     @staticmethod
     def _fmt_deg(v) -> str:
         try:
             return f"{float(v):.2f}°"
         except (TypeError, ValueError):
-            return "—"
+            return "-"
 
     _PAD_SHAPE_NAMES = {
         1: "Round",
@@ -342,7 +418,7 @@ class _CopperPickMixin:
         ``_phys_name_to_layer_id``). Returns the raw id as a string when
         the layer isn't in the stackup map."""
         if layer_id is None:
-            return "—"
+            return "-"
         try:
             lid = int(layer_id)
         except (TypeError, ValueError):
@@ -351,6 +427,36 @@ class _CopperPickMixin:
             if mapped == lid:
                 return name
         return f"layer {lid}"
+
+    def _display_net_for_hit(self, hit: dict) -> str:
+        """Net label for the properties form. Unnamed copper (net
+        ``"(none)"`` / empty) that the user has named in editor mode via a
+        :class:`~fypa.project_file.CopperName` - or that touches a real
+        net - shows that name instead, with "[pending solve]" on a rename
+        the solution hasn't been rebuilt against yet (matching the hover
+        probe). Lookup failures fall back to the raw net."""
+        rec = hit.get("record") or {}
+        net = str(hit.get("net") or rec.get("net") or "")
+        if net and net != "(none)":
+            return net
+        xy = hit.get("click_xy") or hit.get("pour_xy")
+        lid = hit.get("layer_id")
+        if xy is None or lid is None:
+            return net
+        x, y = float(xy[0]), float(xy[1])
+        try:
+            real = self._connected_real_net(x, y, int(lid))
+            if real:
+                return str(real)
+            c = self._copper_name_at(x, y, int(lid))
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "copper-name lookup for properties form failed",
+                exc_info=True)
+            return net
+        if c is not None and c.name:
+            return f"{c.name}  [pending solve]"
+        return net
 
     def _populate_copper_props_form(self, hit: dict) -> None:
         """(Re)build the right-panel form describing the selected copper
@@ -363,7 +469,7 @@ class _CopperPickMixin:
 
         kind = hit.get("kind") or "?"
         rec = hit.get("record") or {}
-        net = str(hit.get("net") or rec.get("net") or "")
+        net = self._display_net_for_hit(hit)
 
         kind_label = {
             "track": "Track",
@@ -376,6 +482,9 @@ class _CopperPickMixin:
             "pth": "Through-hole pad",
             "pad": "Pad",
         }.get(kind, kind.title())
+        pour_shape = self._pour_fused_shape(hit)
+        if pour_shape is not None:
+            kind_label = "Polygon pour"
 
         lay.addWidget(QLabel(f"<b>{_esc(kind_label)}</b>"))
 
@@ -454,6 +563,14 @@ class _CopperPickMixin:
             add("Area", f"{abs((x2 - x1) * (y2 - y1)):.3f} mm²")
             if rec.get("is_keepout"):
                 add("Keepout", "yes")
+        elif pour_shape is not None:
+            minx, miny, maxx, maxy = pour_shape.bounds
+            add("Bounding box",
+                f"x: {minx:.3f} → {maxx:.3f} mm\n"
+                f"y: {miny:.3f} → {maxy:.3f} mm")
+            add("Area", f"{pour_shape.area:.4f} mm²")
+            add("Holes", f"{len(pour_shape.interiors)}")
+            add("Altium pieces", f"{self._pour_fragment_count(hit)}")
         elif kind in ("region", "shape_based_region"):
             outline = rec.get("outline") or []
             shp = rec.get("_shape")
@@ -548,7 +665,7 @@ class _CopperPickMixin:
         self._position_editor_panel()
 
     def _clear_copper_selection(self) -> None:
-        """Drop any viewer-mode copper selection — clears the dashed-yellow
+        """Drop any viewer-mode copper selection - clears the dashed-yellow
         GL overlay, empties the right-panel form, and hides the panel
         (unless editor mode is active, in which case the panel stays
         visible with the PDN editor contents)."""
@@ -593,7 +710,7 @@ class _CopperPickMixin:
         """``(seed_obj, net, layer_id, hit)`` for the current copper
         selection, or ``None`` when nothing Tab can expand is selected.
         ``hit`` is the primitive-picker record whose outline level 0
-        restores — editor mode can hold a copper selection with no
+        restores - editor mode can hold a copper selection with no
         primitive (the rail-mesh fallback picker), which has no outline."""
         if self._editor_mode:
             sel = self._editor_selection
@@ -682,7 +799,7 @@ class _CopperPickMixin:
             # Unnamed copper shares one sentinel "net", so expanding by name
             # would outline every unrelated scrap of no-net copper.
             self.statusBar().showMessage(
-                "Tab expands along a net — this copper has no net name.",
+                "Tab expands along a net - this copper has no net name.",
                 4000)
             return True
         level = (level + step) % self._TAB_LEVELS
@@ -691,7 +808,7 @@ class _CopperPickMixin:
         if level == 0:
             gl.set_primitive_selection_outline(
                 self._primitive_outline_rings(hit) if hit else None)
-            if not self._editor_mode and hit is not None:
+            if hit is not None:
                 self._populate_copper_props_form(hit)
             self.statusBar().clearMessage()
             return True
@@ -709,11 +826,10 @@ class _CopperPickMixin:
                       f"{'' if len(layers) == 1 else 's'}")
         self.statusBar().showMessage(
             f"{net}: {len(hits)} primitive{'' if len(hits) == 1 else 's'} "
-            f"on {where} — Tab to "
+            f"on {where} - Tab to "
             f"{'expand to all visible layers' if level == 1 else 'go back'}"
             ".")
-        if not self._editor_mode:
-            self._populate_copper_group_form(net, layers, hits)
+        self._populate_copper_group_form(net, layers, hits)
         return True
 
     def _tab_visible_layer_ids(self) -> set[int]:
@@ -732,7 +848,7 @@ class _CopperPickMixin:
 
     def _populate_copper_group_form(self, net: str, layer_ids: set[int],
                                     hits: list[dict]) -> None:
-        """Right-panel summary for a Tab-expanded viewer-mode selection:
+        """Right-panel summary for a Tab-expanded copper selection:
         net, layers, and a per-kind primitive count."""
         if not hasattr(self, "_copper_props_layout"):
             return
@@ -830,7 +946,7 @@ class _CopperPickMixin:
         # A SOURCE / SINK marker drawn for a schematic (or existing
         # component editor) directive is a click target in its own right:
         # the glyph is a bigger, more obvious mark than the bare footprint,
-        # so clicking it selects the owning component — opening its
+        # so clicking it selects the owning component - opening its
         # read-only / Unlock form (see _populate_editor_form). The marker's
         # pin coordinate lands inside the component box, so we resolve the
         # owner from there; visible_sides_only is off because the marker is
@@ -843,7 +959,16 @@ class _CopperPickMixin:
             if owner is not None:
                 self._select_component(owner)
                 return
-        # A component may sit here but on a hidden side — it can't be
+        # SERIES / BRIDGE squares likewise select their part. The
+        # square sits on a pad, so the owner comes from the designator the
+        # marker carries rather than from the box under the click.
+        series_des = self._pick_series_marker(world_x, world_y)
+        if series_des is not None:
+            owner = self._component_record(series_des)
+            if owner is not None:
+                self._select_component(owner)
+                return
+        # A component may sit here but on a hidden side - it can't be
         # selected. Say why, then fall through to the marker / copper
         # underneath (whatever the user can actually see).
         hidden = self._component_at(world_x, world_y, visible_sides_only=False)
@@ -851,7 +976,7 @@ class _CopperPickMixin:
             side = hidden.get("side") or "hidden"
             self.statusBar().showMessage(
                 f"{hidden.get('designator') or 'Component'} is on the "
-                f"hidden {side} side — turn on the {side}-side Components "
+                f"hidden {side} side - turn on the {side}-side Components "
                 "overlay to select it.", 4000)
         marker = self._free_marker_at(world_x, world_y)
         if marker is not None:
@@ -864,7 +989,7 @@ class _CopperPickMixin:
             self._select_copper(hit["net"], hit,
                                 anchor_xy=(world_x, world_y))
             return
-        # No visible primitive — fall back to the more permissive
+        # No visible primitive - fall back to the more permissive
         # visible-only picker (rail mesh / stub / visible all-copper).
         pick = self._visible_editor_copper_pick(world_x, world_y)
         if pick is not None and pick.get("net") \
@@ -875,17 +1000,23 @@ class _CopperPickMixin:
                                 anchor_xy=(world_x, world_y),
                                 layer_id=pick.get("layer_id"))
             return
-        # Copper exists here but only on a hidden layer — mention it so
+        # Copper exists here but only on a hidden layer - mention it so
         # the user knows why nothing got selected, then fall through to
         # clear (a click the user can't see reads as "click off copper",
         # matching viewer-mode behaviour).
         hidden = self._editor_copper_pick(world_x, world_y)
         if hidden is not None and hidden.get("net"):
             phys = hidden.get("physical") or "a hidden layer"
-            self.statusBar().showMessage(
-                f"Copper on {phys} is hidden — turn on its eye to "
-                "select it.", 4000)
-        # Bare substrate (or hidden-only copper) — clear the selection.
+            if self._focus_blocks_pick(hidden["net"], world_x, world_y,
+                                       hidden.get("layer_id")):
+                self.statusBar().showMessage(
+                    f"{hidden['net']} on {phys} is hidden by the net focus - "
+                    "press F to show everything.", 4000)
+            else:
+                self.statusBar().showMessage(
+                    f"Copper on {phys} is hidden - turn on its eye to "
+                    "select it.", 4000)
+        # Bare substrate (or hidden-only copper) - clear the selection.
         self._editor_selection = None
         self._clear_editor_highlight()
         self._update_editor_panel()
@@ -920,7 +1051,7 @@ class _CopperPickMixin:
         return best
 
     def _select_free_marker(self, directive) -> None:
-        """Select a placed free source / sink marker — the right-hand
+        """Select a placed free source / sink marker - the right-hand
         panel opens its PDN form so the role / value / nets can be
         edited (see :meth:`_populate_editor_form`)."""
         self._editor_selection = {"kind": "free", "id": directive.id}
@@ -957,7 +1088,7 @@ class _CopperPickMixin:
             "nets": nets,
             "bbox": comp.get("bbox"),
             # True once the user clicks "Unlock" on a component whose PDN
-            # values come from the Altium schematic — see _on_editor_unlock.
+            # values come from the Altium schematic - see _on_editor_unlock.
             "unlocked": False,
         }
         self._gl_viewer.set_primitive_selection_outline(None)
@@ -976,7 +1107,7 @@ class _CopperPickMixin:
         same dashed-yellow polygon used by viewer-mode copper selection.
         ``anchor_xy`` records the click point so the right-hand panel's
         copper-name form (shown only when ``net == "(none)"``) can pin
-        the rename to THIS polygon — its layer comes from ``hit`` when
+        the rename to THIS polygon - its layer comes from ``hit`` when
         present, else from the explicit ``layer_id`` kwarg (callers that
         resolved the click through the visibility-aware picker get a
         layer but no primitive record).
@@ -1015,7 +1146,7 @@ class _CopperPickMixin:
     def _apply_editor_highlight(self, nets: set[str],
                                 polys: set[tuple[int, int]] | None = None,
                                 ) -> None:
-        """Set the connectivity highlight and re-render — non-connected
+        """Set the connectivity highlight and re-render - non-connected
         copper dims to 10%. ``polys`` is an optional per-polygon highlight
         set (``{(layer_id, id(poly_dict))}``) used to light up exactly the
         connected pieces when the click landed on copper whose net name

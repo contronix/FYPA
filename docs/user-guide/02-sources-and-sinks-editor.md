@@ -11,14 +11,16 @@ is useful for:
 - Overriding a single schematic `PDN_*` directive for one analysis,
   while leaving the original in place on disk.
 
-Editor edits are stored in a small JSON project file (`.fypa`) that sits
-beside the board. The Altium source files are never written to.
+Editor edits are saved automatically in a small setup file beside the
+board (`<Board>.fypa-setup.json`, see [2.9](#29-the-setup-file-beside-the-board))
+and, when you save a project, in its `.fypa` file. The Altium source
+files are never written to.
 
 > Read [Section 1](01-sources-and-sinks.md) first if you have not. The
-> underlying concepts — sources, sinks, P / N nets, single-net vs two-net
-> — are the same. Only the entry method differs.
+> underlying concepts - sources, sinks, P / N nets, single-net vs two-net
+> - are the same. Only the entry method differs.
 
-## 2.1 Schematic or editor — which to use
+## 2.1 Schematic or editor - which to use
 
 Both methods produce identical solver inputs. Choose by intent:
 
@@ -28,7 +30,7 @@ Both methods produce identical solver inputs. Choose by intent:
 | The same annotations to apply on every future build of this board | Schematic  |
 | Quick "what-if" sweeps without touching the schematic             | Editor     |
 | To annotate someone else's board (read-only schematic)            | Editor     |
-| To override one schematic directive for a single analysis         | Editor (unlock — see 2.5) |
+| To override one schematic directive for a single analysis         | Editor (unlock - see 2.5) |
 
 The two can also be mixed: a board can carry schematic `PDN_*` on most
 parts and editor directives on a few extras, and the solver will treat
@@ -40,24 +42,31 @@ Open the project in the viewer as usual (see Section 1.6 for the launch
 command), then either:
 
 - Click the **edit-mode toggle** button at the top-left of the
-  viewport, **or**
+  viewport (a pencil square; hover it to see **Edit Mode**), **or**
 - Press the **`E`** hotkey.
 
 ![Editor toggle button in the top-left of the viewport](screenshots/02-editor-toggle.png)
 
-Three things change when editor mode is active:
+These things change when editor mode is active:
 
 1. The viewport background dims slightly, and copper not connected to
-   the current selection is shown faded — so the rail you are about to
+   the current selection is shown faded - so the rail you are about to
    touch is the visible one.
 2. Two extra buttons appear next to the toggle: a red up-triangle
    (**SOURCE**) and a blue down-triangle (**SINK**). These are the free
    marker buttons, covered in 2.4.
-3. The **PDN Editor** panel slides in on the right-hand side.
-4. Left-drag on empty board sweeps a selection box, for editing several
-   sinks in one go — see 2.6.
+3. **Auto setup…** (yellow sparkle) and **Manual setup…** (wrench)
+   appear in the button column - the same two wizards
+   as on the Topology tab. Like every button in that column (and the
+   Edit and What-If buttons in viewer mode) they are icon-only
+   squares; rest the mouse on one for a moment and it widens to show
+   its name, shrinking back when the mouse leaves. The What-If button is
+   hidden until you leave editor mode.
+4. The **PDN Editor** panel slides in on the right-hand side.
+5. Left-drag on empty board sweeps a selection box, for editing several
+   sinks in one go - see 2.6.
 
-Press `E` again — or click the toggle off — to leave editor mode. Any
+Press `E` again - or click the toggle off - to leave editor mode. Any
 edits you applied remain in the project; only the transient selection
 is cleared.
 
@@ -66,7 +75,7 @@ is cleared.
 This is the most common path: pick a real PCB component, choose its
 role, and fill in the form.
 
-**Step 1 — Click the component on the board.**
+**Step 1 - Click the component on the board.**
 
 In editor mode, single-click the component's footprint in the viewport.
 The form on the right populates with the component designator at the
@@ -78,13 +87,22 @@ top.
 > schematic, the form opens in read-only mode with an **🔓 Unlock to
 > edit** button instead. Jump to 2.5 for that flow.
 
-**Step 2 — Pick the role.**
+**Step 2 - Pick the role.**
 
-The **PDN role** dropdown offers `SOURCE`, `SINK`, and `SERIES` (the
-last is only available when a component is selected, since a series
-element bridges two nets and needs a physical part to anchor to).
+The **PDN role** dropdown offers `SOURCE`, `SINK`, `SERIES` and
+`REGULATOR`. The last two are only available when a component is
+selected: a series element bridges two of its pins, and a regulator has
+an input and an output pin.
 
-**Step 3 — Enter the value.**
+A **REGULATOR** asks for its output voltage, its **OUT net**, its **IN
+net** and one **GND net** shared by input and output, plus the type:
+`LDO` (input current equals output current) or `SMPS` (input current is
+Vout·Iout / (Vin·η)). For an SMPS give the efficiency in percent and,
+optionally, the topology. Its gain is worked out from the voltage of
+whatever drives the IN net when you re-solve, as for a schematic
+`PDN_REGULATOR_TYPE=SMPS` regulator, including adaptive gain.
+
+**Step 3 - Enter the value.**
 
 The value field's label changes with the role:
 
@@ -93,47 +111,109 @@ The value field's label changes with the role:
 | `SOURCE` | Voltage (V)       | `5`       |
 | `SINK`   | Current (A)       | `0.5`     |
 | `SERIES` | Resistance (Ω)    | `0.01`    |
+| `REGULATOR` | Output (V)     | `1.8`     |
 
-Values are plain numbers in SI units — no suffixes (`mA`, `kΩ`) here, in
+Values are plain numbers in SI units - no suffixes (`mA`, `kΩ`) here, in
 contrast to the schematic parameters. Use `0.5` for 500 mA, `0.01` for
 10 mΩ.
 
-**Step 4 — Choose the current model.**
+**Step 4 - Choose the current model.**
 
 Two radio buttons control how the directive closes its current loop:
 
-- **Single net (point-to-point)** — the directive's return is an
+- **Single net (point-to-point)** - the directive's return is an
   ideal 0 V node, so the solve reports only the IR drop on the chosen
   net. Use this when there is no real return reference on the board
   (e.g. tracing power on a single rail to a high-side switch).
-- **Two nets (full current-path loop)** — current flows through real
+- **Two nets (full current-path loop)** - current flows through real
   copper on both the supply net and the return net. Use this for a
   normal supply-rail analysis.
+
+A single-net sink's current flows into the ideal 0 V node, and only a
+single-net source on the same rail (or one joined to it through series
+parts) can take it back. On a rail supplied through return copper - an
+Altium connector or regulator returning to GND - a single-net sink has
+no way back: **Apply** refuses it and asks for its N net. A free marker
+dropped on such a rail starts in two-net mode with the rail's return net
+(usually GND) already picked.
 
 `SERIES` always bridges two real nets, so its model is locked to
 two-net.
 
-**Step 5 — Pick the net(s).**
+**Step 5 - Pick the net(s).**
 
 - In two-net mode, both **P net** and **N net** dropdowns are shown.
   P net lists the nets this component is connected to (when bound to a
-  component) or every net on the board (free marker); N net always
-  lists every net on the board.
+  component) or every net on the board (free marker). For `SOURCE` and
+  `SINK`, N net lists every net on the board, since the return can sit
+  on another part (**N DES**). For `SERIES`, N net lists only the
+  component's own pin nets and defaults to the one that isn't the P
+  net.
 - In single-net mode, the second dropdown is hidden and the remaining
   one is just labelled **Net**.
 
-**Step 6 — (SINK only) Optional Min V.**
+Under each net of a component (**Pins** / **P pins**, **N pins**, and a
+regulator's **OUT pins**, **GND pins** and **IN pins**) is a pin list,
+the same one Manual setup uses. **All of its pins on NET (n)** is ticked
+to start with: the directive uses every pad of the part on that net,
+including pads a later pinout change adds. Untick it to see the part's
+pads on the net (pad number and, when the design is loaded, pin name),
+all ticked, and untick the ones the current shouldn't use - the
+`PDN_*_PINS` equivalent. A directive you set up earlier opens with its
+own pins ticked. Picking a different net starts that list at **All**
+again. When **P DES** / **N DES** name other parts, the list shows those
+parts' pads instead (each labelled with the parts that have that pad
+number), since the pins filter applies to them. **Apply** refuses a
+list with nothing ticked. Free markers have no pads, so they have no pin
+lists.
+
+**Step 6 - (SINK only) Optional Min V.**
 
 If the role is `SINK`, a **Min V (V)** field appears. This is the
-editor-mode equivalent of the schematic `PDN_MIN_V` parameter — the
+editor-mode equivalent of the schematic `PDN_MIN_V` parameter - the
 minimum acceptable rail voltage at this sink's P pins. Leave it blank
 to skip the check; fill it in to have the Nodes table flag any pin
-below this voltage in red after the solve.
+below this voltage in red after the solve. **Max V (V)** below it is the
+`PDN_MAX_V` equivalent - the most the pins may see, checked with the
+rail lightly loaded.
 
-**Step 7 — Click Apply.**
+**Step 6b - (SOURCE / REGULATOR) Optional output range.**
 
-The status line at the bottom of the form turns green: *Applied — press
-Resolve to re-solve.* A marker appears on the viewport showing the new
+**Output range** says how far the output can sit from the voltage you
+entered. *None* is the default. *Tolerance* shows one field taking `5%`,
+`50mV` or `+3/-5%`; *Min / max* shows **Output min (V)** and **Output
+max (V)** instead. The solve still runs at the nominal voltage; loads
+are then checked at the nominal and at both ends of the range - see
+[Source tolerance](01-sources-and-sinks.md#optional-source-tolerance---pdn_v_tol-or-pdn_v_min--pdn_v_max).
+
+A `REGULATOR` also gets **Dropout (V)**, **IN min (V)** and **IN max
+(V)**: the input headroom it needs above its output and its absolute
+input range, checked against the solved input voltage - see
+[Input headroom](04-regulators.md#input-headroom-pdn_dropout-pdn_vin_min-pdn_vin_max).
+All of these are optional.
+
+**Step 6c - (SOURCE / REGULATOR) Optional remote sense.**
+
+**Sense DES** names the part(s) whose pads on the P net (a regulator's
+OUT net) are where the supply holds its voltage - usually the load, or
+the top resistor of an FB divider tapped at the far end of the rail.
+Leave it blank to sense locally, at the supply's own pins. Once it names
+a part, **Sense pins** lists that part's pads on the net, with the same
+**All** box as the other pin lists; untick it to sense at particular
+pins only (the `PDN_SENSE_PINS` equivalent). **Sense N DES** (**Sense
+GND DES** on a regulator) and **Sense N pins** do the same for the
+return, in two-net mode only - an ideal return has no copper to sense.
+The supply's own pins then rise by whatever the copper drops on the way
+to the sense point; see
+[Remote sense](01-sources-and-sinks.md#remote-sense-pdn_sense_des).
+A sense part that isn't on the net, or a sense pin it doesn't have,
+skips the directive at Solve with a warning, as in the schematic.
+Free markers always sense locally.
+
+**Step 7 - Click Apply.**
+
+The status line at the bottom of the form turns green: *Applied - press
+Solve to update the results.* A marker appears on the viewport showing the new
 directive, the connected copper is highlighted, and the project is
 marked dirty.
 
@@ -147,31 +227,44 @@ When the rail you want to load has no convenient component to anchor to
 instead. A free marker is a SOURCE or SINK that lives at a specific
 (x, y) point on a specific layer, not attached to any component.
 
-**Step 1 — Click the red triangle (SOURCE) or blue triangle (SINK)
+**Step 1 - Click the red triangle (SOURCE) or blue triangle (SINK)
 button.**
 
 The button highlights to show it is armed, and the viewport cursor
 carries a small red (SOURCE) or blue (SINK) triangle beside its tip for
-as long as it stays armed. The status bar reminds you:
+as long as it stays armed. A short notice at the bottom of the window reminds you:
 *Click copper to drop a free source / sink.* Click the button again, or
 press **Esc**, to cancel.
 
 ![Free marker buttons in the toolbar](screenshots/02-free-marker-buttons.png)
 
-**Step 2 — Click any copper area in the viewport.**
+**Step 2 - Click any copper area in the viewport.**
 
 A marker is placed at the click point. The right-hand form populates
-the same way as for a component selection.
+the same way as for a component selection. On a rail whose sources,
+sinks and regulators all return through copper (an Altium design
+supplied from a connector or regulator to GND), the marker starts in
+two-net mode with that return net as its N net, so its current closes
+through the same copper; otherwise it starts single-net.
 
-**Step 3 — Fill in the form and Apply.**
+**Step 3 - Fill in the form and Apply.**
 
-The flow is identical to 2.3, with two differences:
+The flow is identical to 2.3, with these differences:
 
-- **SERIES is not offered** — a free marker is a single point on one
+- **A name** - a free marker has no designator, so it gets an automatic
+  name when you drop it: `SRC1`, `SRC2` ... for sources, `SNK1` ... for
+  sinks. Type your own in the **Name** box at the top of the panel (for
+  example `Bench PSU`) and **Apply**; clear the box to go back to the
+  automatic name. The name is what the Topology tab, Manual setup, the
+  Board hover and the design report call the marker. An automatic name
+  follows the role: switch `SRC3` to a sink and it becomes the next free
+  `SNK` number. Projects saved before markers had names number them in
+  the order they were placed.
+- **SERIES is not offered** - a free marker is a single point on one
   net, which cannot express a two-net bridge. Use a component for
   SERIES.
 - A **location** sub-form appears at the top of the panel with the
-  marker's layer (read-only) and editable X / Y boxes — you can also
+  marker's layer (read-only) and editable X / Y boxes - you can also
   drag the marker on the board with the mouse, and undo / redo the
   most recent moves with the buttons there.
 
@@ -185,7 +278,7 @@ Selecting a component that already has `PDN_*` parameters from the
 schematic opens the form in read-only mode with a summary of the
 schematic values and an **🔓 Unlock to edit** button. You can select
 the component either by clicking its footprint or by clicking the
-SOURCE / SINK marker the schematic directive draws on the board — the
+SOURCE / SINK marker the schematic directive draws on the board - the
 marker is the easier target, and it works even when the footprint sits
 on a side whose copper is hidden.
 
@@ -193,17 +286,41 @@ on a side whose copper is hidden.
 
 Clicking **Unlock** swaps the read-only view for the editable form,
 pre-populated from the schematic values. From here it behaves like a
-fresh editor directive — change whatever you need, click **Apply**,
-then **Resolve**.
+fresh editor directive - change whatever you need, click **Apply**,
+then **Solve**.
 
-A status line in the form turns orange while unlocked: *Unlocked —
-Apply replaces the schematic directive on the next resolve.* After
+A status line in the form turns orange while unlocked: *Unlocked -
+Apply replaces the schematic directive on the next solve.* After
 Apply it changes to: *Overrides the schematic directive.*
 
 > The schematic file on disk is **never modified**. The override lives
 > only in the `.fypa` project file. To revert to the schematic value,
-> select the component and click **Remove** — the schematic directive
-> takes over again on the next resolve.
+> select the component and click **Remove** - the schematic directive
+> takes over again on the next solve.
+
+### Series elements
+
+The green SERIES and grey BRIDGE squares are click targets
+too: clicking either one selects its part, even when the Components
+overlay is off. The form opens with a series block above the usual
+fields:
+
+- **Where the model came from** - the Altium schematic, an editor
+  SERIES, an auto-SERIES low-value resistor, or an auto-bridged 0 Ω
+  link / Net Tie (nets merged). FYPA's own models give the reason.
+- **What the solve found** - current and its direction, drop (with its
+  share of the rail's set voltage), and loss. For a chip resistor the
+  loss is compared with the typical rating for its size (e.g. 63 mW for
+  an 0402). Values go italic and are marked out of date after an edit,
+  until you Solve.
+- **A merged link** has no current or drop of its own, because its two
+  nets were joined into one. The block says so.
+
+Buttons, depending on the part: **Disable auto-SERIES**, **Make it an
+editor SERIES** (pins the part so changing the auto-SERIES limit can't
+drop it; a 0 Ω link asks for a resistance), **Re-enable auto-SERIES**,
+**Show in Bridges tab**, and **Focus both nets**. A schematic SERIES
+keeps its **🔓 Unlock to edit** button.
 
 ## 2.6 Editing several sinks at once
 
@@ -211,17 +328,17 @@ Setting the same current on twelve DDR loads one form at a time is the
 kind of job that invites a typo. Editor mode borrows Altium's selection
 convention so you can do the whole group in one Apply.
 
-**Step 1 — Drag a box on empty viewport.**
+**Step 1 - Drag a box on empty viewport.**
 
 Press the left button on bare board (not on a marker) and drag. A dashed
 yellow rubber band follows the cursor. Release to select.
 
 A marker joins the selection only when **every one of its pins is inside
-the box**. That matters for parts that glyph at several pads — a big
+the box**. That matters for parts that glyph at several pads - a big
 connector clipped at one corner is not selected, so you never edit
 something you only half-caught.
 
-The box picks up **PDN markers only** — sources, sinks and series
+The box picks up **PDN markers only** - sources, sinks and series
 elements. Copper and components with no PDN role are ignored on purpose:
 the board is wall-to-wall copper and passives, so counting them would
 make every drag a mixed bag.
@@ -229,7 +346,7 @@ make every drag a mixed bag.
 > The marquee is 2D only. In the 3D view a swept box would not mean what
 > it looks like, so left-drag stays inert there.
 
-**Step 2 — Adjust the selection if you need to.**
+**Step 2 - Adjust the selection if you need to.**
 
 | Gesture              | Effect                                  |
 |----------------------|-----------------------------------------|
@@ -245,7 +362,7 @@ selected component gets one round its footprint, so you can see exactly
 what an Apply would write to before you press it. Copper stays lit for
 the union of every selected sink's nets.
 
-**Step 3 — Read the form.**
+**Step 3 - Read the form.**
 
 With two or more markers selected, and **every one of them a SINK**, the
 panel shows the same form a single sink gives, headed `4 SINKs selected`
@@ -255,32 +372,32 @@ with the designators listed below it:
 - A row they **disagree** on shows **`*`**. For the current-model radios
   that means neither button is checked.
 - A row every sink leaves unset (typically Min V) shows **blank**, not
-  `*` — blank is agreement.
+  `*` - blank is agreement.
 
 Four rows are editable together: **Current (A)**, **Min V (V)**, the
-current model, and **P net** / **N net**. The per-part fields — Pins, N
-pins, P DES, N DES — are deliberately absent: pushing one pad list
+current model, and **P net** / **N net**. The per-part fields - Pins, N
+pins, P DES, N DES - are deliberately absent: pushing one pad list
 across several different footprints is never what you mean. Role is
 shown but not offered, because re-pointing a batch of sinks at SOURCE
 would silently reinterpret every Current as a Voltage.
 
-**Step 4 — Edit the rows you care about and Apply.**
+**Step 4 - Edit the rows you care about and Apply.**
 
-**Apply writes only the rows you touched.** A row still showing `*` — or
-a shared value you did not retype — is left exactly as it is on every
+**Apply writes only the rows you touched.** A row still showing `*` - or
+a shared value you did not retype - is left exactly as it is on every
 sink. So you can set one common current across a group whose Min V
 limits all differ, without flattening those limits.
 
 > **Current is per sink, not shared between them.** Applying 2 A to four
 > sinks adds 8 A of load to the rail, not 2 A split four ways.
 
-To **clear** Min V across the group, empty the field and Apply — an
+To **clear** Min V across the group, empty the field and Apply - an
 edited-but-empty Min V writes "no check" to all of them. To leave it
 alone, do not touch it.
 
 Two things Apply refuses rather than half-doing:
 
-- A non-numeric Current or Min V — nothing is written.
+- A non-numeric Current or Min V - nothing is written.
 - Switching to **Two nets** when some selected sink would end up with no
   N net. The whole batch rolls back and the status line names the
   offenders, rather than leaving half the selection unsolvable. Set N
@@ -288,11 +405,11 @@ Two things Apply refuses rather than half-doing:
 
 Sinks whose values still come from the Altium schematic can be selected
 too. The panel warns you how many, and Apply unlocks them in the same
-step — each override is seeded from its own schematic values, so rows
+step - each override is seeded from its own schematic values, so rows
 you did not touch keep what the schematic said for that part. The
 schematic file is never modified.
 
-**Step 5 — One undo step.**
+**Step 5 - One undo step.**
 
 A batch Apply or Remove is a **single** entry on the undo stack:
 `Ctrl+Z` puts all of them back at once, and `Ctrl+Shift+Z` / `Ctrl+Y`
@@ -305,8 +422,8 @@ says how many). `Delete` / `Backspace` does the same thing.
 
 ### When the selection is not all sinks
 
-If the box catches anything other than sinks — a source, a series
-element, or a mix — the panel shows just:
+If the box catches anything other than sinks - a source, a series
+element, or a mix - the panel shows just:
 
 > **Multiple objects selected**
 
@@ -317,24 +434,26 @@ click a single object to edit it.
 
 ## 2.7 Re-solving and saving
 
-Editor edits do not run the solver themselves — they queue up changes
-that the **Resolve** button then applies.
+Editor edits do not run the solver themselves - they queue up changes
+that the **Solve** button then applies.
 
-**Resolve.** A green **↻ Resolve** button appears at the top-left of
-the viewport whenever there are unsolved edits. Click it to re-run the
-solver with the current editor directives applied. The resolve reuses
+**Solve.** The green **Solve** button sits at the right-hand end of
+the tab row, in the same place on every tab. It lights up whenever there
+are unsolved edits and is greyed out while the result is up to date (its
+tooltip says why). Click it, press `F5`, or choose **File > Solve** to
+re-run the solver with the current editor directives applied. The solve reuses
 the cached design extraction (geometry, net lookup, mesh) so it is
-significantly faster than a cold load — typically a few seconds rather
+significantly faster than a cold load - typically a few seconds rather
 than the tens of seconds of the first launch.
 
-![Resolve button visible after an edit](screenshots/02-resolve-button.png)
+![Solve button visible after an edit](screenshots/02-resolve-button.png)
 
-**Save.** Editor edits and the resolved solution are not written to
+**Save.** Editor edits and the new solution are not written to
 disk until you save. Press **`Ctrl+S`** to bring up the save dialog:
 
-- **Project only** (`S`) — writes the `.fypa` file with your editor
+- **Project only** (`S`) - writes the `.fypa` file with your editor
   directives.
-- **Project + solution** (`A`) — also writes the latest solver run as
+- **Project + solution** (`A`) - also writes the latest solver run as
   a sibling pickle, so reopening the project will skip the re-solve.
 
 The first time you save, a file picker asks where to put the `.fypa`.
@@ -342,7 +461,7 @@ On subsequent saves it overwrites the existing file silently. *File >
 Save Project As…* writes to a new location.
 
 > Closing the viewer with unsaved edits prompts before discarding
-> them. The Resolve action itself does not save — you can resolve as
+> them. The Solve action itself does not save - you can solve as
 > many times as you like during one session and only save when you
 > are happy with the result.
 
@@ -354,15 +473,15 @@ The `.fypa` is a small human-readable JSON document. It contains:
 - Paths to the design-info and solution pickles (stored relative to
   the `.fypa` when they share its drive, so a project folder is
   portable).
-- The list of editor directives — one entry per source / sink /
+- The list of editor directives - one entry per source / sink /
   series element you placed.
 - Viewer settings (current layer, rail, display mode, overlay
   colours).
 
 Opening a `.fypa` from *File > Open Project File…* (or by passing it
 on the command line in place of a `.PrjPcb`) restores the viewer
-exactly as you left it, including all editor edits and — if you saved
-"Project + solution" — the most recent solved result, without
+exactly as you left it, including all editor edits and - if you saved
+"Project + solution" - the most recent solved result, without
 re-running the FEM.
 
 > The pickles are referenced, not embedded. If you move a `.fypa` to
@@ -372,14 +491,104 @@ re-running the FEM.
 > present if you intend to **re-solve** on the new machine; pure
 > viewing works from the pickles alone.
 
-## 2.9 Troubleshooting
+## 2.9 The setup file beside the board
+
+Every source, sink, regulator and series element you set up in FYPA -
+on the board, with Auto setup or with Manual setup - is also saved
+automatically to `<Board>.fypa-setup.json`, next to the `.PcbDoc`. There
+is nothing to press: the file is rewritten a moment after each change,
+and deleted again if you remove everything. A board imported without its
+`.PrjPcb` saves to `<Board>.board-only.fypa-setup.json` instead, so a
+board-only setup and the project's setup never mix.
+
+The next time that design is imported (*File > Import Altium Design*,
+or from the Recent list), FYPA reads the file back and checks every
+entry against the design as it is now. Only an entry's *anchor* - which
+part, pins and nets it sits on - is ever re-matched; its values
+(current, voltage, limits) are never changed.
+
+*Import Altium Design (Clean)* or *Import KiCad Design (beta, Clean)* (and
+**Clean** in the Recent list) starts
+without it: the file is renamed to `<Board>.fypa-setup.json.bak`,
+replacing an older backup, and the design opens as if FYPA had never
+seen it. To bring the old setup back, pick the `.bak` in *File > Import
+Setup from Another Design…*.
+
+**Applied without asking** - FYPA can show it is the same part:
+
+- **Unchanged** - the same designator, pins and nets. A part that only
+  moved is noted in a notice at the bottom of the window.
+- **Re-annotated** - the designator changed, but the part's Altium
+  unique id (its schematic link, else its PCB id) is now on the new
+  designator; or, for parts without ids, exactly one part with the same
+  footprint, value and side sits where it was, on the same nets. The
+  entry follows it, and a notice lists each `U12 → U14`.
+
+A restored sink with an ideal return on a rail supplied through return
+copper (see Step 4 in 2.3) is restored but left out of the solve, and the
+notice lists it with the ground net to give it.
+
+**Dropped** - the part now has `PDN_*` parameters in the schematic. The
+schematic takes precedence for anything it defines, so the FYPA entry is
+removed. (An entry made with *Unlock to edit*, which overrides the
+schematic deliberately, is kept.)
+
+**Held for review** - anything less certain is not applied. The
+*Review the saved setup* dialog opens with one row per entry:
+
+| Status | Meaning | Suggested |
+|---|---|---|
+| Net changed | The same part, but a net the entry uses was renamed (read from the pins it used) | Move to that part on the new net |
+| Likely match | The part is gone and one other part fits clearly - same footprint, value, pin nets, nearby | Move to that part |
+| Several matches | More than one part fits about equally well | Keep held - pick one yourself |
+| Not found | Nothing on the board fits | Keep held |
+
+For each row choose **Move to** a suggested part, **Choose another
+part…** (FYPA checks it has the pins and nets the entry needs), **Keep
+held**, or **Remove from the setup**. ⌖ shows the part on the Board.
+Nothing changes until **Apply**; **Decide later** keeps every entry held,
+and *Help > Review saved setup…* opens the dialog again. A held entry
+stays in the file and is tried again on every import, so it comes back
+by itself if the part does.
+
+Pressing **Solve** while entries are still held asks first: review
+them, or solve without them. A solve that ran without them says so in
+the design report - a load left out makes the results look better than
+they are.
+
+### Importing a setup from another design
+
+*File > Import Setup from Another Design…* (also linked from the *Set up
+sources and sinks* chooser) copies a setup made on another board - or on
+another copy or revision of this one - onto the design that is open. Pick
+that design's `.fypa-setup.json`, its saved `.fypa`, or its `.PcbDoc` /
+`.PrjPcb` (the setup file beside it is used).
+
+Each entry is matched to a part here with the same rules as above. A copy
+of the same project keeps its Altium unique ids, so parts are followed
+even if they were re-annotated; entries from a `.fypa` carry no part
+details and are matched by designator only. What matches is added; the
+rest opens the review dialog, where the choice is a part or **Don't
+import** - nothing from the other board is kept for later. Entries
+placed on copper rather than on a part, and parts already set up the
+same way here, are left out and listed. Imported entries are ordinary
+setup edits: press **Solve** to include them.
+
+If the board's folder can't be written (a read-only checkout, a network
+share), the file is kept in FYPA's per-user cache folder for that project
+instead. Opening a saved `.fypa` uses the `.fypa`'s own setup and leaves
+this file alone. Gerber imports have no setup file; save a `.fypa` to
+keep their setup.
+
+## 2.10 Troubleshooting
 
 | Message or symptom                                                           | Likely cause                                                                 | Fix                                                                          |
 |------------------------------------------------------------------------------|------------------------------------------------------------------------------|------------------------------------------------------------------------------|
-| Resolve button never appears                                                  | No editor edits are pending, or none have been Applied yet.                  | Edits must be **Applied** (not just typed into the form) to mark the project dirty. |
-| `Editor rail '+5V': single-net SINK(s) with no SOURCE — no current can flow` | A single-net sink was placed on a rail with no single-net source.            | Add a single-net SOURCE on the same rail, or switch the sink to two-net mode. |
-| `P net '+5V' not found on the board; skipped`                                | The chosen net name does not exist in the current PCB extraction.            | Re-check the net name against the dropdown options — only nets present on the PCB are listed. |
-| Form opens read-only with an Unlock button even though I want a fresh directive | The component already has a schematic `PDN_*` directive.                   | Click **Unlock** — see 2.5.                                                  |
+| Solve button never appears                                                    | No editor edits are pending, or none have been Applied yet.                  | Edits must be **Applied** (not just typed into the form) to mark the project dirty. |
+| `Editor rail '+5V': single-net SINK(s) with no SOURCE - no current can flow` | A single-net sink was placed on a rail with no single-net source.            | Add a single-net SOURCE on the same rail, or switch the sink to two-net mode. |
+| `A sink marker on rail '+5V' has an ideal return, but the rail is supplied through copper …` | A single-net sink on a rail whose supplies all return through copper (e.g. a saved setup from before this was checked). The sink is left out of the solve. | Switch the sink to two-net mode with the rail's return net (e.g. GND) as its N net, or give the rail a single-net SOURCE. |
+| `P net '+5V' not found on the board; skipped`                                | The chosen net name does not exist in the current PCB extraction.            | Re-check the net name against the dropdown options - only nets present on the PCB are listed. |
+| Form opens read-only with an Unlock button even though I want a fresh directive | The component already has a schematic `PDN_*` directive.                   | Click **Unlock** - see 2.5.                                                  |
 | `SERIES` option missing from the role dropdown                                | A free marker is selected (SERIES is component-bound only).                  | Click the component instead, or pick a different role.                       |
 | My drag box selected nothing                                                  | A marker counts only when *every* one of its pins is inside the box, and copper / roleless parts are never selected. | Draw the box wider so it fully encloses each marker you want. |
 | Panel says *Multiple objects selected* with no controls                       | The box caught something other than sinks (a source, a series element, or a mix). | Drag a box round sinks alone, or click one object to edit it. |
@@ -390,10 +599,10 @@ re-running the FEM.
 
 The editor covers SOURCE, SINK and SERIES directives. REGULATOR
 directives, with their four terminals and gain factor, are still
-schematic-only — see the [main README](../../README.md#source-vs-regulator--when-to-use-which)
+schematic-only - see the [parameter reference](../parameter-reference.md#source-vs-regulator---when-to-use-which)
 for that flow.
 
-Once you have the PDN set up — schematic, editor, or a mix — the rest
+Once you have the PDN set up - schematic, editor, or a mix - the rest
 of the workflow is reading and acting on the results in the viewer.
 The viewer tour (layers, rails, display modes, the Nodes and Vias
 tables, colour-scale clamping, hover probes) is covered in a later

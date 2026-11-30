@@ -128,6 +128,26 @@ def test_widening_into_other_copper_is_blocked():
     assert widen and not widen[0].blocked
 
 
+def test_copper_lookups_are_clipped_to_the_area():
+    """Lookups only union the copper inside the area asked about - a whole
+    layer of every net took minutes on a large board - and split own from
+    others by net."""
+    copper = R._Copper({"Top": [
+        ("A", box(0, 0, 10, 10)),
+        ("B", box(5, 0, 15, 10)),          # overlaps A: counted once
+        ("B", box(100, 100, 110, 110)),    # nowhere near the area
+        ("C", None),
+    ]})
+    area = box(0, 0, 20, 2)
+    others = copper.others_in("Top", "A", area)
+    assert others.area == pytest.approx(10 * 2)
+    assert copper.own_in("Top", "A", area).area == pytest.approx(10 * 2)
+    assert copper.others_in("Top", "A", box(50, 50, 60, 60)) is None
+    assert copper.own_in("Bottom", "A", area) is None
+    both_b = copper.own_in("Top", "B", box(0, 0, 200, 200))
+    assert both_b.area == pytest.approx(10 * 10 * 2)
+
+
 # --- ranking ----------------------------------------------------------------
 
 def _fake_report(loads, nominal=3.3):
@@ -227,3 +247,49 @@ def test_new_cache_and_stubs_are_served():
     stub = _OldLean()
     stub.solver_info = {"stub": True}
     assert not _cache_predates_copper_roi(stub, md)
+
+
+def _split_cache_round_trip(write_marker: str | None = None):
+    import io
+    import pickle
+
+    from fypa import cli
+    from fypa.lean_solution import LeanProblem, LeanSolution
+
+    sol = LeanSolution(problem=LeanProblem(layers=[]), layer_solutions=[],
+                       sensitivity={"U1": {"objective_v": 1.2,
+                                           "current_a": 0.5}})
+    buf = io.BytesIO()
+    cli._dump_split_solve_cache(buf, {"fp": 1}, sol, {"directives": []})
+    data = buf.getvalue()
+    if write_marker is not None:
+        # Rebuild as the old v3 layout: its marker, no sensitivity pickle.
+        f = io.BytesIO(data)
+        pickle.load(f)
+        fp, problem, info, _sens = (pickle.load(f) for _ in range(4))
+        rest = f.read()
+        out = io.BytesIO()
+        for obj in (write_marker, fp, problem, info):
+            pickle.dump(obj, out)
+        data = out.getvalue() + rest
+    f = io.BytesIO(data)
+    marker = pickle.load(f)
+    return cli._load_split_solve_cache(f, marker)
+
+
+def test_split_cache_keeps_sensitivity():
+    # A cached (not clean) reload used to drop it, so the Fixes tab said
+    # the solution predated copper fixes.
+    blob = _split_cache_round_trip()
+    assert blob["solution"].sensitivity == {
+        "U1": {"objective_v": 1.2, "current_a": 0.5}}
+    assert blob["fingerprint"] == {"fp": 1}
+
+
+def test_split_v3_cache_reads_as_predating_sensitivity():
+    from fypa.cli import _SPLIT_CACHE_MARKER_V3, _cache_predates_copper_roi
+
+    blob = _split_cache_round_trip(_SPLIT_CACHE_MARKER_V3)
+    assert not hasattr(blob["solution"], "sensitivity")
+    assert _cache_predates_copper_roi(
+        blob["solution"], {"directives": [{"role": "SINK"}]})

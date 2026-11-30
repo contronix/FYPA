@@ -5,6 +5,7 @@ import logging
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QHeaderView,
     QLabel,
     QLineEdit,
@@ -15,9 +16,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from fypa.viewer.assets import _load_editmode_icon, _triangle_icon
+from fypa.viewer.assets import (
+    _autosetup_icon,
+    _load_editmode_icon,
+    _manual_setup_icon,
+    _triangle_icon,
+    _whatif_icon,
+)
 from fypa.viewer.prefs import save_adaptive_regulator_gain
-from fypa.viewer.theme import _T
+from fypa.viewer.theme import _T, current_theme_mode
 from fypa.viewer.widgets import _ClickAbsorbingPanel
 
 
@@ -29,7 +36,7 @@ class _EditorModeMixin:
     # Editor mode lets the user place PDN sources / sinks directly on the
     # board (on a real component, or as a free marker on copper) without
     # editing the Altium schematic. Edits accumulate in the .fypa project
-    # file; the resolve button re-runs the FEM with them applied.
+    # file; the Solve button re-runs the FEM with them applied.
 
     # Shared QSS for the square icon buttons pinned on the viewport.
     _EDITOR_OVERLAY_BTN_QSS = (
@@ -42,8 +49,10 @@ class _EditorModeMixin:
 
     def _build_editor_overlay_buttons(self) -> None:
         """Create the editor-mode toggle, the source / sink free-marker
-        buttons, and the resolve button as overlay children of the GL
-        viewer, pinned top-left by :meth:`_position_editor_overlays`. The
+        buttons, the setup pair and the What-If toggle as overlay children
+        of the GL viewer, pinned top-left by
+        :meth:`_position_editor_overlays`. (Solve is on the tab row, on
+        every tab: :meth:`_build_solve_button`.) The
         source / sink buttons are shown only while editor mode is active.
         Per-widget colours come from :meth:`_restyle_editor_overlay_buttons`
         at the end so build-time and live-theme-toggle styling share one
@@ -55,34 +64,35 @@ class _EditorModeMixin:
         # here instead of falling through to the viewport and selecting /
         # deselecting copper. Shown only in editor mode (see
         # _position_editor_overlays).
+        # The wheel still zooms here, as it does over the buttons themselves.
         bg = _ClickAbsorbingPanel(
-            self._gl_viewer, enable_left_edge_resize=False)
+            self._gl_viewer, enable_left_edge_resize=False,
+            absorb_wheel=False)
         bg.hide()
         self._editor_overlay_bg = bg
 
-        btn = QToolButton(self._gl_viewer)
+        # Icon and colours depend on the mode (pastel blue in viewer mode,
+        # where a hover reveals its "Edit Mode" label; plain in editor mode,
+        # leading the marker row) and are applied by
+        # _sync_editor_toggle_look. A QPushButton, not a QToolButton, so
+        # its stylesheet can hold the icon left while a hover widens it.
+        btn = QPushButton(self._gl_viewer)
         btn.setCheckable(True)
         btn.setCursor(Qt.PointingHandCursor)
-        icon = _load_editmode_icon()
-        if icon is not None:
-            btn.setIcon(icon)
-            btn.setIconSize(QSize(20, 20))
-        else:
-            btn.setText("Edit")
-        btn.setToolTip("Toggle editor mode (E) — place PDN sources / sinks")
-        btn.setFixedSize(34, 34)
+        btn.setIconSize(QSize(20, 20))
+        btn.setToolTip("Toggle editor mode (E) - place PDN sources / sinks")
         btn.toggled.connect(self._on_editor_mode_toggled)
         self._editor_toggle_btn = btn
 
-        # Free-marker palette — red up-triangle SOURCE / blue down-triangle
+        # Free-marker palette - red up-triangle SOURCE / blue down-triangle
         # SINK, matching the solved-directive markers (_ROLE_MARKER_STYLE).
         # Hidden until editor mode is entered. SERIES has no free-marker
         # button: a free marker has a single anchor point, but a SERIES
         # element bridges two separate copper points, so SERIES is
-        # component-bound only — assign it by selecting the part.
+        # component-bound only - assign it by selecting the part.
         # Tooltips come from _MARKER_TIPS so the build-time text and the
         # live text _sync_marker_buttons re-applies (enabled / disabled)
-        # can't drift apart — notably over the S / L hotkey hints.
+        # can't drift apart - notably over the S / L hotkey hints.
         for role, attr, up in (
             ("SOURCE", "_editor_add_source_btn", True),
             ("SINK", "_editor_add_sink_btn", False),
@@ -106,16 +116,62 @@ class _EditorModeMixin:
         # handler are unchanged, so the solve-time reads and the resolve-enable
         # logic keep working regardless of where the widget is.
 
-        rbtn = QPushButton("↻  Resolve", self._gl_viewer)
-        rbtn.setCursor(Qt.PointingHandCursor)
-        rbtn.setToolTip(
-            "Re-run the solver with the current editor changes applied"
-        )
-        rbtn.clicked.connect(self._on_resolve_clicked)
-        rbtn.hide()
-        self._resolve_btn = rbtn
+        # Auto / Manual setup - editor mode only, under the marker row.
+        # Same handlers as the Topology tab's pair, but icon-only squares
+        # here, like the marker row above; no tooltip - a hover reveals
+        # the label instead (hover_expand, below).
+        for attr, slot in (
+            ("_board_autosetup_btn",
+             lambda _c=False: self._topology_run_autosetup()),
+            ("_board_manual_btn",
+             lambda _c=False: self._topology_run_manual_setup()),
+        ):
+            sbtn = QPushButton(self._gl_viewer)
+            sbtn.setIconSize(QSize(18, 18))
+            sbtn.setCursor(Qt.PointingHandCursor)
+            sbtn.clicked.connect(slot)
+            sbtn.hide()
+            setattr(self, attr, sbtn)
+
+        # What-If panel toggle - under Edit. Viewer mode only:
+        # hidden (and the panel closed) while editor mode is on.
+        wbtn = QPushButton(self._gl_viewer)
+        wbtn.setIconSize(QSize(16, 16))
+        wbtn.setCheckable(True)
+        wbtn.setCursor(Qt.PointingHandCursor)
+        wbtn.setToolTip(
+            "Show / hide the What-If panel (W): try a change - copper "
+            "weight, temperature, via plating - and compare it with this "
+            "result. Not available in editor mode.")
+        wbtn.toggled.connect(
+            lambda on: self._set_whatif_panel_visible(on, where="board"))
+        self._whatif_btn = wbtn
+
+        # The column buttons are icon-only squares that reveal their label
+        # after a short hover (widen, then show the text) and shrink back on
+        # leave: Edit and What-If in viewer mode; Auto setup and
+        # Manual setup in editor mode. The edit toggle reveals
+        # nothing in editor mode, where it leads the marker row and would
+        # widen over the SOURCE / SINK buttons. The label stands in for the
+        # tooltip, except on a greyed-out button (hover_expand).
+        from fypa.viewer.editor.hover_expand import HoverExpander
+        editing = lambda: bool(getattr(self, "_editor_mode", False))  # noqa: E731
+        viewing = lambda: not editing()  # noqa: E731
+        always = lambda: True  # noqa: E731
+        self._overlay_expanders = {
+            btn: HoverExpander(btn, lambda: "Edit Mode", viewing),
+            self._board_autosetup_btn: HoverExpander(
+                self._board_autosetup_btn, lambda: "Auto setup…", editing),
+            self._board_manual_btn: HoverExpander(
+                self._board_manual_btn, lambda: "Manual setup…", editing),
+            wbtn: HoverExpander(wbtn, lambda: "What-If", always),
+        }
         self._restyle_editor_overlay_buttons()
         self._position_editor_overlays()
+
+    # What-If button colour per theme (pastel orange).
+    _WHATIF_ORANGE_DARK = "#f4b47c"
+    _WHATIF_ORANGE_LIGHT = "#e08a45"
 
     def _restyle_editor_overlay_buttons(self) -> None:
         """Re-apply the active theme to the editor overlay buttons. Shared
@@ -134,29 +190,138 @@ class _EditorModeMixin:
                 f" border: 1px solid {t['border']};"
                 f" border-radius: 8px;"
             )
-        for attr in ("_editor_toggle_btn", "_editor_add_source_btn",
-                     "_editor_add_sink_btn"):
+        for attr in ("_editor_add_source_btn", "_editor_add_sink_btn"):
             b = getattr(self, attr, None)
             if b is not None:
                 b.setStyleSheet(qss)
-        rbtn = getattr(self, "_resolve_btn", None)
-        if rbtn is not None:
-            # Border + text use a fixed "go" green (not a theme token) so the
-            # Resolve action reads as a positive call-to-action in both themes.
-            rbtn.setStyleSheet(
-                "QPushButton {{ border: 1px solid {green}; border-radius: 6px;"
-                "  padding: 6px 12px; font-weight: bold;"
-                "  background-color: {bg}; color: {green}; }}"
+        self._sync_editor_toggle_look(force=True)
+        # Auto setup pastel yellow (deeper on light), Manual setup accent -
+        # matching the Topology tab's pair.
+        autosetup_yellow = ("#f2d675" if current_theme_mode() == "dark"
+                            else "#c9a227")
+        for attr, color, icon in (
+            ("_board_autosetup_btn", autosetup_yellow,
+             _autosetup_icon(autosetup_yellow, t["bg"])),
+            ("_board_manual_btn", t["accent"],
+             _manual_setup_icon(t["accent"], t["bg"])),
+        ):
+            sbtn = getattr(self, attr, None)
+            if sbtn is None:
+                continue
+            sbtn.setIcon(icon)
+            sbtn.setStyleSheet(
+                # Icon held left at the centred-in-34px spot (1 + 7 + 18 +
+                # 7 + 1) so it stays put while a hover widens the button;
+                # [expanded] adds the right padding for the revealed label.
+                "QPushButton {{ border: 1px solid {c}; border-radius: 6px;"
+                "  padding: 0px 0px 0px 7px; text-align: left;"
+                "  font-weight: bold; background-color: {bg}; color: {c}; }}"
+                "QPushButton[expanded=\"true\"] {{ padding: 0px 10px 0px 7px; }}"
                 "QPushButton:hover:enabled {{ background-color: {hover}; }}"
                 "QPushButton:disabled {{ color: {dim}; border-color: {dim}; }}"
-                .format(green="#2ca92c", bg=t["bg"], hover=t["bg_hover"],
+                .format(c=color, bg=t["bg"], hover=t["bg_hover"],
                         dim=t["fg_dim"])
+            )
+        self._restyle_solve_button()
+        wbtn = getattr(self, "_whatif_btn", None)
+        if wbtn is not None:
+            # Fixed pastel orange (not a theme token), like Solve's fixed
+            # green; a touch deeper on the light
+            # theme so it still stands out against near-white.
+            orange = (self._WHATIF_ORANGE_DARK
+                      if current_theme_mode() == "dark"
+                      else self._WHATIF_ORANGE_LIGHT)
+            # Question-mark badge left of the label; rebuilt here so a
+            # theme switch recolours it.
+            wbtn.setIcon(_whatif_icon(orange, t["bg"]))
+            wbtn.setStyleSheet(
+                # Icon-only square (hover reveals the label).
+                "QPushButton {{ border: 1px solid {accent}; border-radius: 6px;"
+                "  padding: 0px 0px 0px 8px; text-align: left;"
+                "  font-weight: bold;"
+                "  background-color: {bg}; color: {accent}; }}"
+                "QPushButton[expanded=\"true\"] {{ padding: 0px 10px 0px 8px; }}"
+                "QPushButton:hover {{ background-color: {hover}; }}"
+                "QPushButton:checked {{ background-color: {accent};"
+                "  color: {bg}; }}"
+                .format(accent=orange, bg=t["bg"], hover=t["bg_hover"])
             )
         ag_chk = getattr(self, "_adaptive_gain_check", None)
         if ag_chk is not None:
             ag_chk.setStyleSheet(f"QCheckBox {{ color: {t['fg']}; }}")
 
-    def _solve_overlay_visible(self) -> bool:
+    def _sync_editor_toggle_look(self, force: bool = False) -> None:
+        """Give the editor toggle its per-mode look - a 34 x 34 icon-only
+        square either way. Viewer mode: the theme's pastel blue accent,
+        styled like the What-If square it heads the column of,
+        widening on hover to reveal "Edit Mode" (hover_expand). Editor mode:
+        accent-filled while checked, leading the SOURCE / SINK marker row.
+        Skips the restyle when the mode hasn't changed since the last call,
+        unless ``force`` (theme switch)."""
+        btn = getattr(self, "_editor_toggle_btn", None)
+        if btn is None:
+            return
+        editing = bool(getattr(self, "_editor_mode", False))
+        if not force and getattr(self, "_editor_toggle_look", None) == editing:
+            return
+        self._editor_toggle_look = editing
+        t = _T()
+        # Icon held left at its centred-in-34px spot (1 + 6 + 20 + 6 + 1)
+        # so it stays put while a hover widens the button; [expanded] adds
+        # the right padding for the revealed label.
+        if editing:
+            # Back to the square before fixing the size, in case a hover
+            # had it widened when editor mode was entered.
+            exp = getattr(self, "_overlay_expanders", {}).get(btn)
+            if exp is not None:
+                exp.reset()
+            icon = _load_editmode_icon()
+            btn.setText("" if icon is not None else "Edit")
+            if icon is not None:
+                btn.setIcon(icon)
+            btn.setStyleSheet(
+                "QPushButton {{ border: 1px solid {border};"
+                "  border-radius: 6px; padding: 0px 0px 0px 6px;"
+                "  text-align: left; background-color: {bg}; }}"
+                "QPushButton:hover {{ background-color: {hover}; }}"
+                "QPushButton:checked {{ background-color: {accent};"
+                "  border-color: {accent}; }}"
+                .format(border=t["border"], bg=t["bg"], hover=t["bg_hover"],
+                        accent=t["accent"])
+            )
+            btn.setFixedSize(34, 34)
+        else:
+            accent = t["accent"]
+            icon = _load_editmode_icon(accent)
+            if icon is not None:
+                btn.setIcon(icon)
+            # Blank unless a hover has it expanded; the label stays as a
+            # fallback when the icon asset is missing.
+            exp = getattr(self, "_overlay_expanders", {}).get(btn)
+            if icon is None:
+                btn.setText("Edit")
+            else:
+                btn.setText(exp.current_label() if exp is not None else "")
+            btn.setStyleSheet(
+                "QPushButton {{ border: 1px solid {c}; border-radius: 6px;"
+                "  padding: 0px 0px 0px 6px; text-align: left;"
+                "  font-weight: bold;"
+                "  background-color: {bg}; color: {c}; }}"
+                "QPushButton[expanded=\"true\"] {{ padding: 0px 10px 0px 6px; }}"
+                "QPushButton:hover {{ background-color: {hover}; }}"
+                .format(c=accent, bg=t["bg"], hover=t["bg_hover"])
+            )
+            # Undo the editor-mode fixed size so a hover can widen it; the
+            # column layout in _position_editor_overlays keeps it square
+            # while idle.
+            btn.setMinimumSize(0, 0)
+            btn.setMaximumSize(16777215, 16777215)
+            if exp is None or exp.state == "idle":
+                btn.resize(34, 34)
+
+    def _has_design_to_solve(self) -> bool:
+        """True when this window knows what it would solve: a design in
+        memory, or the project it came from. False for a bare result."""
         if isinstance(getattr(self, "metadata", None), dict):
             if self.metadata.get("prjpcb_path"):
                 return True
@@ -173,19 +338,45 @@ class _EditorModeMixin:
             self._awaiting_first_solve or self._solve_stale or adaptive_on
         )
         # A pending / stale solve is only actionable if the solver would
-        # accept it — otherwise the click just lands on the "Project is not
+        # accept it - otherwise the click just lands on the "Project is not
         # solveable" dialog, so keep the button greyed out with a tooltip
-        # that says what's missing instead.
-        return wanted and self._has_solveable_directives()
+        # that says what's missing instead. The exception is a Bridges-tab
+        # change: it alters which nets exist, so the design must be rebuilt
+        # whether or not there is a rail to solve yet (the click then
+        # reloads the design without solving - see _on_resolve_clicked).
+        return wanted and (self._has_solveable_directives()
+                           or self._design_reload_pending())
+
+    def _design_reload_pending(self) -> bool:
+        """True when the project's Bridges-tab settings - auto-bridge
+        opt-outs, the auto-SERIES limit - differ from what the in-memory
+        design was built with. Both act while annotations are parsed, so
+        only a reload of the design applies them."""
+        loaded = getattr(self, "_loaded_project", None)
+        project = getattr(self, "_project", None)
+        if loaded is None or project is None:
+            return False
+        want = {d.strip().upper()
+                for d in (getattr(project, "no_auto_bridge", None) or [])}
+        have = set(getattr(loaded, "no_auto_bridge_applied", None) or ())
+        if want != have:
+            return True
+        from fypa.altium.variants import variant_reload_needed
+        if variant_reload_needed(loaded, getattr(project, "variant", None)):
+            return True
+        limit = getattr(loaded, "auto_series_max_ohm_applied", None)
+        return (limit is not None
+                and float(getattr(project, "auto_series_max_ohm", limit))
+                != float(limit))
 
     _NOTHING_TO_SOLVE_TIP = (
-        "Nothing to solve yet — the design needs a SOURCE and a SINK on the "
+        "Nothing to solve yet - the design needs a SOURCE and a SINK on the "
         "same rail. Switch on Edit to place them, then Solve."
     )
 
     def _has_solveable_directives(self) -> bool:
         """True when the schematic + editor directives form at least one
-        closed rail (a source and a sink that share connected nets) — the
+        closed rail (a source and a sink that share connected nets) - the
         same test :attr:`LoadedProject.is_solveable` applies once the editor
         directives are merged in. Answers ``True`` when there is no in-memory
         design to inspect (a viewer opened from a bare pickle) or the check
@@ -201,7 +392,7 @@ class _EditorModeMixin:
 
         def _named_copper_at(ed):
             # Free marker on copper the user has since named via a
-            # CopperName rename — mirror _unnamed_copper_directives()'s
+            # CopperName rename - mirror _unnamed_copper_directives()'s
             # promotion, read-only.
             if (ed.kind != "free" or ed.anchor_xy is None
                     or ed.layer_id is None):
@@ -228,33 +419,63 @@ class _EditorModeMixin:
         self._refresh_solve_stale_overlay()
 
     def _position_editor_overlays(self) -> None:
-        """Pin the editor toggle, source / sink, and resolve buttons in a
-        row along the GL viewer's top-left corner. Safe before the widgets
-        exist (no-op); wired to every GL-viewer resize via
-        :meth:`eventFilter`."""
+        """Pin the overlay buttons to the GL viewer's top-left corner, as a
+        column: Edit, then What-If (viewer mode). In editor
+        mode the top row is the square edit toggle plus the SOURCE / SINK
+        marker buttons, with Auto setup and Manual setup beneath
+        it and What-If hidden. Safe before the widgets exist (no-op); wired to every
+        GL-viewer resize via :meth:`eventFilter`."""
         gl = getattr(self, "_gl_viewer", None)
         btn = getattr(self, "_editor_toggle_btn", None)
         if gl is None or btn is None:
             return
+        editing = bool(getattr(self, "_editor_mode", False))
+        self._sync_editor_toggle_look()
         margin, gap = 12, 6
-        x = margin
-        btn.move(x, margin)
+        wbtn = getattr(self, "_whatif_btn", None)
+        if wbtn is not None:
+            wbtn.setVisible(not editing)
+        abtn = getattr(self, "_board_autosetup_btn", None)
+        mbtn = getattr(self, "_board_manual_btn", None)
+        for b in (abtn, mbtn):
+            if b is not None:
+                b.setVisible(editing)
+        expanders = getattr(self, "_overlay_expanders", {})
+        # A mode switch mid-hover: drop the expansion of any button that
+        # no longer reveals its label in this mode.
+        for exp in expanders.values():
+            exp.reset_if_inactive()
+        stack = (abtn, mbtn, wbtn)
+        # Every button in the column is an icon-only square (Edit and
+        # What-If in viewer mode; Auto setup and Manual setup in editor
+        # mode, matching the marker row above them).
+        column = [b for b in stack if b is not None and not b.isHidden()]
+        if not editing:
+            column.insert(0, btn)
+        for b in column:
+            exp = expanders.get(b)
+            if exp is None or exp.state == "idle":
+                b.resize(34, 34)   # else mid-hover: keep its width
+
+        btn.move(margin, margin)
         btn.raise_()
-        x += btn.width() + gap
+        x = margin + btn.width() + gap
         for attr in ("_editor_add_source_btn", "_editor_add_sink_btn"):
             b = getattr(self, attr, None)
             if b is not None and not b.isHidden():
                 b.move(x, margin)
                 b.raise_()
                 x += b.width() + gap
-        rbtn = getattr(self, "_resolve_btn", None)
-        if rbtn is not None and rbtn.isVisible():
-            rbtn.adjustSize()
-            rbtn.move(x + 2, margin)
-            rbtn.raise_()
+        # In editor mode, clear the backdrop that wraps the top row too.
+        y = margin + btn.height() + gap + (6 if editing else 0)
+        for b in stack:
+            if b is not None and not b.isHidden():
+                b.move(margin, y)
+                b.raise_()
+                y += b.height() + gap
 
         # Size the click-absorbing backdrop to wrap the edit toggle + the two
-        # free-marker buttons (not the Resolve button, which sits apart), with
+        # free-marker buttons (not the column under them), with
         # a few px of slop so a near-miss click is caught. Only shown in
         # editor mode, when the free-marker buttons are visible.
         bg = getattr(self, "_editor_overlay_bg", None)
@@ -285,7 +506,7 @@ class _EditorModeMixin:
         )
 
     def _build_editor_panel(self) -> QWidget:
-        """Right-hand panel — multi-purpose. In editor mode it hosts the
+        """Right-hand panel - multi-purpose. In editor mode it hosts the
         PDN-role form (filled by :meth:`_populate_editor_form` on
         component / free-marker selection). In viewer mode it hosts the
         copper-properties form (filled by
@@ -313,7 +534,7 @@ class _EditorModeMixin:
         self._editor_hint.setWordWrap(True)
         lay.addWidget(self._editor_hint)
 
-        # Net-focus release chip — visible for as long as a net focus is
+        # Net-focus release chip - visible for as long as a net focus is
         # held, whatever else the panel is showing. The net table (which owns
         # the crosshair that sets focus) is the panel's idle view and hides on
         # any selection, so without this the only way back to all-copper would
@@ -327,7 +548,7 @@ class _EditorModeMixin:
         self._editor_focus_chip.hide()
         lay.addWidget(self._editor_focus_chip)
 
-        # Attached-PDN summary — the sources / sinks / series elements that
+        # Attached-PDN summary - the sources / sinks / series elements that
         # couple into the selected copper's rail group, filled by
         # :meth:`_update_editor_panel` on a named-copper selection and
         # hidden for every other selection. Element names are links that
@@ -341,7 +562,7 @@ class _EditorModeMixin:
         self._editor_net_summary.hide()
         lay.addWidget(self._editor_net_summary)
 
-        # Form host — (re)populated by _populate_editor_form on selection.
+        # Form host - (re)populated by _populate_editor_form on selection.
         self._editor_form_host = QWidget()
         self._editor_form_layout = QVBoxLayout(self._editor_form_host)
         self._editor_form_layout.setContentsMargins(0, 0, 0, 0)
@@ -367,7 +588,7 @@ class _EditorModeMixin:
         self._copper_props_host.hide()
         lay.addWidget(self._copper_props_host)
 
-        # Net inventory table (editor mode only) — every net on the board
+        # Net inventory table (editor mode only) - every net on the board
         # with its total copper area, ordered by area descending. Clicking
         # a row lights up that net's copper in the viewport; the crosshair
         # column shows only that net (see :meth:`_set_editor_focus`). See
@@ -380,7 +601,7 @@ class _EditorModeMixin:
         self._net_table_label.linkActivated.connect(
             self._on_editor_focus_chip_link)
         lay.addWidget(self._net_table_label)
-        # Live name filter — hides non-matching rows as the user types
+        # Live name filter - hides non-matching rows as the user types
         # (case-insensitive substring). Inherits the panel's themed
         # QLineEdit styling. See :meth:`_apply_net_table_filter`.
         self._net_table_filter = QLineEdit(panel)
@@ -397,7 +618,7 @@ class _EditorModeMixin:
             ["", "Net", "Area (mm²)"])
         self._net_table.horizontalHeaderItem(
             self._NET_COL_FOCUS).setToolTip(
-                "Focus — show only one net's copper at a time")
+                "Focus - show only one net's copper at a time")
         self._net_table.verticalHeader().setVisible(False)
         self._net_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._net_table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -412,7 +633,7 @@ class _EditorModeMixin:
         # The focus crosshair is a fixed-width icon gutter; the name column
         # takes the slack. A QTableWidgetItem icon (not a cell widget) is
         # what carries the glyph, because setCellWidget widgets do NOT move
-        # with sortItems — they would stay put while the rows beneath them
+        # with sortItems - they would stay put while the rows beneath them
         # re-ordered, leaving every crosshair on the wrong net.
         hh.setSectionResizeMode(
             self._NET_COL_FOCUS, QHeaderView.Fixed)
@@ -450,7 +671,7 @@ class _EditorModeMixin:
     def _apply_editor_panel_theme(self) -> None:
         """(Re)pin the active theme's colours onto the right-hand panel's
         inline-styled widgets. Called once at build time and again from
-        :meth:`_refresh_inline_theme` on a theme switch — the panel lives
+        :meth:`_refresh_inline_theme` on a theme switch - the panel lives
         on the GL canvas, so it is restyled in place rather than rebuilt."""
         panel = getattr(self, "_editor_panel_widget", None)
         if panel is None:
@@ -530,8 +751,85 @@ class _EditorModeMixin:
             self._net_table_filter.hide()
             self._net_table.hide()
 
+    # Boards with at least this many ``all_copper`` polygons build the
+    # connected-copper index on a worker thread behind a busy dialog the
+    # first time editor mode is entered, rather than freezing the window.
+    # ~200k polygons takes ~4 s, so below this it's well under a second
+    # and the synchronous path is kept (tests rely on it being immediate).
+    _EDITOR_PREP_BACKGROUND_MIN_POLYS = 25_000
+
+    def _editor_prep_needs_background(self) -> bool:
+        if getattr(self, "_cc_cache", None) is not None:
+            return False
+        md = getattr(self, "metadata", None) or {}
+        n = 0
+        for rec in md.get("all_copper") or []:
+            n += len(rec.get("polygons") or ())
+            if n >= self._EDITOR_PREP_BACKGROUND_MIN_POLYS:
+                return True
+        return False
+
     def _on_editor_mode_toggled(self, checked: bool) -> None:
-        """Enter / leave editor mode — swaps the viewport look, shows /
+        """Slot for the editor toggle button (and the E hotkey through it).
+
+        Entering editor mode on a big board first needs the connected-copper
+        index (:meth:`_connected_components_data`) - seconds of work. When it
+        isn't built yet, build it on a worker thread behind the app's modal
+        busy dialog and enter editor mode once it's done; otherwise enter /
+        leave straight away."""
+        if checked:
+            # The editor edits the base design, so show the base.
+            ensure = getattr(self, "_whatif_ensure_base", None)
+            if callable(ensure):
+                ensure()
+        if checked and self._editor_prep_needs_background():
+            self._prepare_editor_in_background()
+            return
+        self._apply_editor_mode(checked)
+
+    def _prepare_editor_in_background(self) -> None:
+        if getattr(self, "_editor_prep_running", False):
+            return
+        from fypa.viewer.session import _run_background_load
+        self._editor_prep_running = True
+        log = logging.getLogger(__name__)
+
+        def _work():
+            # Qt-free: reads metadata, fills the STRtree / connectivity
+            # caches. Shapely's bulk predicates release the GIL, so the
+            # dialog keeps animating.
+            self._connected_components_data()
+
+        def _finish():
+            self._editor_prep_running = False
+            # The dialog is application-modal, so the toggle can't have
+            # been flipped back meanwhile - but don't enter if it was.
+            if not self._editor_toggle_btn.isChecked():
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                self._apply_editor_mode(True)
+            finally:
+                QApplication.restoreOverrideCursor()
+
+        def _ok(_result):
+            _finish()
+
+        def _err(exc_type, message):
+            # Same as the synchronous path: a failed index build doesn't
+            # stop editor mode, the per-click lookups just retry it.
+            log.warning("connected-copper index build failed: %s: %s",
+                        exc_type, message)
+            _finish()
+
+        _run_background_load(
+            self, _work, _ok, _err,
+            title="Editor mode",
+            label="Preparing editor mode - indexing copper connectivity…",
+        )
+
+    def _apply_editor_mode(self, checked: bool) -> None:
+        """Enter / leave editor mode - swaps the viewport look, shows /
         hides the right-hand panel, and clears transient selection state
         on the way out (placed directives persist in the project)."""
         self._editor_mode = bool(checked)
@@ -563,7 +861,7 @@ class _EditorModeMixin:
             self._editor_pending_marker = None
             self._marker_drag = None
             # Focus hides copper, and there is no control for it outside
-            # editor mode — leaving must not strand the user with two thirds
+            # editor mode - leaving must not strand the user with two thirds
             # of the board missing from the viewer.
             self._clear_editor_focus(render=False)
             self._clear_editor_highlight()
@@ -571,7 +869,7 @@ class _EditorModeMixin:
             self._update_pending_rails()
             # Warm the connected-copper index now so the first selection
             # click doesn't pay the one-time STRtree / union-find build
-            # cost — on big boards that's seconds of work the user would
+            # cost - on big boards that's seconds of work the user would
             # otherwise see as a click-to-highlight delay.
             try:
                 self._connected_components_data()
@@ -589,6 +887,10 @@ class _EditorModeMixin:
                 logging.getLogger(__name__).exception(
                     "auto-naming isolated copper regions failed")
             self._refresh_net_table()
+        # The What-If panel is viewer-mode only: entering the editor closes
+        # it (its button is hidden by _position_editor_overlays below).
+        if self._editor_mode:
+            self._set_whatif_panel_visible(False, where="board")
         # Source / sink free-marker buttons live in the viewport overlay
         # and are visible only while editor mode is active.
         for attr in ("_editor_add_source_btn", "_editor_add_sink_btn"):
@@ -618,7 +920,7 @@ class _EditorModeMixin:
         A no-op outside editor mode, where the buttons are hidden anyway.
         Inside it the work goes through :meth:`_on_editor_add_marker`, so
         the keyboard hits the same named-copper guard and the same button
-        sync as the mouse — the pressed key lights the button up.
+        sync as the mouse - the pressed key lights the button up.
         """
         if not getattr(self, "_editor_mode", False):
             return
@@ -653,6 +955,28 @@ class _EditorModeMixin:
             self._editor_panel_width = w
             panel.setFixedWidth(w)
             self._position_editor_panel()
+
+    def _toggle_editor_panel(self) -> None:
+        """Collapse / expand the editor-mode right-hand panel (its handle,
+        or Shift+B), giving the viewport the panel's width. The handle stays
+        on the viewport's right edge while collapsed. A no-op outside editor
+        mode, where the panel follows the copper selection instead."""
+        if not getattr(self, "_editor_mode", False):
+            return
+        self._editor_panel_collapsed = not getattr(
+            self, "_editor_panel_collapsed", False)
+        self._position_editor_panel()
+
+    def _on_editor_panel_handle_press(self) -> None:
+        """Remember the panel width at the start of a handle drag."""
+        self._editor_panel_drag_start_w = self._editor_panel.width()
+
+    def _on_editor_panel_handle_dragged(self, delta_px: int) -> None:
+        """Apply a drag delta from the panel's collapse handle. The panel's
+        right edge is pinned, so dragging left (negative) widens it."""
+        start = getattr(
+            self, "_editor_panel_drag_start_w", self._editor_panel_width)
+        self._on_editor_panel_resized(start - int(delta_px))
 
     def _is_copper_name_selection(self, sel: dict | None) -> bool:
         """Whether the right-hand panel should display the copper-name

@@ -1,4 +1,4 @@
-"""FYPA — DC power-delivery-network analysis for Altium PCB designs.
+"""FYPA - DC power-delivery-network analysis for Altium PCB designs.
 
 CLI entry point. Subcommands:
 
@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -34,14 +35,14 @@ class _GilYieldingWriter:
     Why: ``pickle.dump`` of the per-solve metadata + lean solution is one
     long C call that holds the GIL through its serialisation loop. On
     large boards the metadata dict can be tens of MB and the dump can run
-    for several seconds — long enough to freeze the GUI's progress dialog
+    for several seconds - long enough to freeze the GUI's progress dialog
     and trip the Windows "Not Responding" watchdog. Each time the C
     pickler flushes its internal buffer it calls ``write()`` on us; we
     hand the bytes through to the real file and drop the GIL
     (``time.sleep`` enters ``Py_BEGIN_ALLOW_THREADS``) so the GUI thread
     can repaint. The time-based throttle keeps overhead bounded if pickle
     happens to call ``write()`` in many small chunks (cap at one yield
-    per ~30 ms — comfortably finer-grained than the progress-bar repaint
+    per ~30 ms - comfortably finer-grained than the progress-bar repaint
     timer and Windows' "Not Responding" watchdog window)."""
 
     def __init__(self, f, min_interval_s: float = 0.030) -> None:
@@ -95,7 +96,7 @@ else:
 # terminals to attach to. PSU2 and FB6 silently lose their connections, the
 # downstream rail (+3V3L) ends up with no source, and the solver injects a
 # large ground-balancing current (~37 A for a 70 mΩ ferrite bead) to prevent
-# a singular matrix — producing garbage voltages (0.4 V instead of 3.3 V).
+# a singular matrix - producing garbage voltages (0.4 V instead of 3.3 V).
 #
 # The performance concern (hundreds of tiny stubs → slow triangulation) is now
 # handled by fypa.altium.loader._filter_stub_pieces and _drop_unreachable_layers,
@@ -105,10 +106,16 @@ else:
 # normally is correct and fast enough.
 
 
-__version__ = "0.1.0-dev"
+__version__ = "2.1.0"
 
 
 # --- argparse setup -----------------------------------------------------------
+
+_PROJECT_ARG_HELP = ("Design to load: an Altium .PrjPcb, an Altium .PcbDoc on its "
+                     "own (board only: no schematic PDN_* parameters or variants "
+                     "- use the .PrjPcb when you have it), or a KiCad .kicad_pcb "
+                     "/ .kicad_pro (beta)")
+
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -123,6 +130,29 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub = p.add_subparsers(dest="command", required=True)
 
+    def _add_pdn_json_arg(sp_: argparse.ArgumentParser) -> None:
+        sp_.add_argument(
+            "--pdn-json", type=Path, default=None, metavar="FILE",
+            help="A Tomachie power-tree file (<design>.pdn.json): PDN_* sources, "
+                 "regulators, series parts and sinks for every component the "
+                 "schematic does not annotate itself.")
+        sp_.add_argument(
+            "--pdn-corner", choices=("typ", "max"), default="typ",
+            help="With --pdn-json: solve each load at its typical (default) or "
+                 "maximum current, each series part at its typical or maximum "
+                 "resistance.")
+        # Assembly variant - every subcommand that loads a design with
+        # --pdn-json loads a .PrjPcb, so the variant flags ride along.
+        grp = sp_.add_mutually_exclusive_group()
+        grp.add_argument(
+            "--variant", default=None, metavar="NAME",
+            help="Altium assembly variant to load (its Not Fitted parts are "
+                 "left open, never bridged). Default: the project's current "
+                 "variant, as last selected in Altium.")
+        grp.add_argument(
+            "--no-variant", dest="variant", action="store_const", const="",
+            help="Load the base design with every part fitted ([No Variations]).")
+
     def _add_pcbdoc_arg(sp_: argparse.ArgumentParser) -> None:
         sp_.add_argument(
             "--pcbdoc", default=None,
@@ -132,24 +162,25 @@ def _build_parser() -> argparse.ArgumentParser:
         )
 
     sp = sub.add_parser("extract", help="Extract raw records from a project and summarise")
-    sp.add_argument("prjpcb", type=Path, help="Path to the .PrjPcb file")
+    sp.add_argument("prjpcb", type=Path, help=_PROJECT_ARG_HELP)
     _add_pcbdoc_arg(sp)
 
     sp = sub.add_parser("geometry", help="Build per-layer geometry and summarise")
-    sp.add_argument("prjpcb", type=Path)
+    sp.add_argument("prjpcb", type=Path, help=_PROJECT_ARG_HELP)
     sp.add_argument("--png", type=Path, default=None,
                     help="If given, save a per-layer quicklook PNG here.")
     _add_pcbdoc_arg(sp)
 
     sp = sub.add_parser("annotations", help="Parse PDN_* annotations and show terminals")
-    sp.add_argument("prjpcb", type=Path)
+    sp.add_argument("prjpcb", type=Path, help=_PROJECT_ARG_HELP)
     _add_pcbdoc_arg(sp)
 
     sp = sub.add_parser("load", help="Full pipeline; report solve-readiness")
-    sp.add_argument("prjpcb", type=Path)
+    sp.add_argument("prjpcb", type=Path, help=_PROJECT_ARG_HELP)
     sp.add_argument("--png", type=Path, default=None,
                     help="Optional path for a per-layer geometry quicklook PNG.")
     _add_pcbdoc_arg(sp)
+    _add_pdn_json_arg(sp)
 
     def _add_mesh_args(
         sp_: argparse.ArgumentParser, *, optional: bool = False,
@@ -202,12 +233,20 @@ def _build_parser() -> argparse.ArgumentParser:
             help="Board heat transfer coefficient for --electrothermal, both "
                  "faces combined (default 20; 50-100 with forced air)",
         )
+        sp_.add_argument(
+            "--thermal-local", dest="thermal_local", action="store_true",
+            default=False,
+            help="With --electrothermal, shed each piece of copper's heat on "
+                 "the spot (the older local model) instead of spreading it "
+                 "across the board",
+        )
 
     sp = sub.add_parser("solve", help="Solve the FEM problem and pickle the solution")
-    sp.add_argument("prjpcb", type=Path)
+    sp.add_argument("prjpcb", type=Path, help=_PROJECT_ARG_HELP)
     sp.add_argument("output", type=Path, help="Path to write the pickled solution to")
     _add_mesh_args(sp)
     _add_pcbdoc_arg(sp)
+    _add_pdn_json_arg(sp)
 
     sp = sub.add_parser("show", help="Open the interactive solution viewer")
     sp.add_argument("solution", type=Path)
@@ -216,13 +255,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "gui",
         help="Open the viewer and import a .PrjPcb (same as File > Import)",
     )
-    sp.add_argument("prjpcb", type=Path)
+    sp.add_argument("prjpcb", type=Path, help=_PROJECT_ARG_HELP)
     sp.add_argument("--no-cache", action="store_true",
                     help="Force a clean import (ignore design-info / solve "
-                         "caches) — same as File > Import Altium Design "
+                         "caches) - same as File > Import Altium Design "
                          "(Clean).")
     _add_mesh_args(sp, optional=True)
     _add_pcbdoc_arg(sp)
+    _add_pdn_json_arg(sp)
 
     sp = sub.add_parser("paraview", help="Export a pickled solution to ParaView VTK")
     sp.add_argument("solution", type=Path)
@@ -230,8 +270,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser(
         "report",
-        help="Write a design report (HTML or PDF) for a pickled solution — "
-             "same as File > Export > Report…, without the capacitor / "
+        help="Write a design report (HTML or PDF) for a pickled solution - "
+             "same as Reports > Generate Report…, without the capacitor / "
              "impedance analysis, which needs the viewer.")
     sp.add_argument("solution", type=Path)
     sp.add_argument("output", type=Path,
@@ -255,15 +295,15 @@ def _build_parser() -> argparse.ArgumentParser:
                     metavar="PCT",
                     help="Fail any load whose drop exceeds this share of "
                          "nominal (default: no budget).")
-    sp.add_argument("--j-limit", type=float, default=None, metavar="A_PER_MM",
-                    help="Warn on copper current density above this "
-                         "(default: no limit).")
+    sp.add_argument("--j-limit", type=float, default=None, metavar="A_PER_MM2",
+                    help="Warn on copper current density above this, in A/mm² "
+                         "of copper cross-section (default: no limit).")
     sp.add_argument("--author", default="")
     sp.add_argument("--revision", default="")
     sp.add_argument("--fail-on", choices=("fail", "warn", "never"),
                     default="never",
                     help="Exit with status 1 when the report has a failure "
-                         "(fail) or a failure or warning (warn) — for CI.")
+                         "(fail) or a failure or warning (warn) - for CI.")
 
     sp = sub.add_parser(
         "gerber-gui",
@@ -364,7 +404,10 @@ def do_annotations(args: argparse.Namespace) -> int:
 
 
 def do_load(args: argparse.Namespace) -> int:
-    loaded = load_project(args.prjpcb, pcbdoc_selector=args.pcbdoc)
+    loaded = load_project(args.prjpcb, pcbdoc_selector=args.pcbdoc,
+                          pdn_json=getattr(args, "pdn_json", None),
+                          pdn_corner=getattr(args, "pdn_corner", "typ"),
+                          variant=getattr(args, "variant", None))
     print(loaded.diagnostic_summary())
     if args.png:
         args.png.parent.mkdir(parents=True, exist_ok=True)
@@ -394,7 +437,7 @@ def _solve_loaded(loaded, args) -> tuple[LeanSolution, dict]:
     solution + metadata dict. The padne :class:`Solution` is converted
     to :class:`LeanSolution` immediately so the heavy half-edge mesh
     structures can be garbage-collected before anything downstream
-    touches them — slashes cache pickle size by ~80× on typical boards.
+    touches them - slashes cache pickle size by ~80× on typical boards.
 
     On a mesh failure returns ``(None, metadata)`` with ``mesh_failed`` set and
     ``mesh_failures`` carrying whatever could be localised, so headless
@@ -414,6 +457,8 @@ def _solve_loaded(loaded, args) -> tuple[LeanSolution, dict]:
         settings.electrothermal = True
     if getattr(args, "heat_transfer_w_per_m2k", None) is not None:
         settings.heat_transfer_w_per_m2k = float(args.heat_transfer_w_per_m2k)
+    if getattr(args, "thermal_local", False):
+        settings.thermal_spreading = False
     mesher_config = _pdn_mesh.Mesher.Config(
         minimum_angle=settings.mesh_min_angle_deg,
         maximum_size=settings.mesh_max_size_mm,
@@ -434,7 +479,7 @@ def _solve_loaded(loaded, args) -> tuple[LeanSolution, dict]:
         # build_problem over the whole board, builds a stub solution for every
         # copper layer, and runs build_solve_metadata (primitives, all_copper
         # rings, per-plane records, per-stub Triangle pre-triangulation,
-        # overlays) — tens of seconds and hundreds of MB on a large board — and
+        # overlays) - tens of seconds and hundreds of MB on a large board - and
         # ``do_solve`` uses one summary string from it and writes nothing. The
         # GUI needs that packaging to open a viewer; this path does not.
         from fypa.altium.loader import build_mesh_failure_records
@@ -449,14 +494,14 @@ def _solve_loaded(loaded, args) -> tuple[LeanSolution, dict]:
     # GND copper region (no via path to the chosen reference vertex) or a
     # phantom current path that the FEM is balancing with an artificial
     # ground injection. When this is non-zero the absolute voltages are
-    # unreliable — they're typically offset by a constant.
+    # unreliable - they're typically offset by a constant.
     si = padne_solution.solver_info
     log = logging.getLogger(__name__)
     log.info("Solver stats: ground_node_current=%.4g A, residual_norm=%.4g",
              si.ground_node_current, si.residual_norm)
     if abs(si.ground_node_current) > 1e-3:
         log.warning(
-            "Ground node current is %.4g A — far from zero. The FEM is "
+            "Ground node current is %.4g A - far from zero. The FEM is "
             "injecting / extracting this current at the chosen reference "
             "vertex to balance the system. Likely causes: (1) a GND/return "
             "net has copper regions reachable only via lumped elements, not "
@@ -487,11 +532,11 @@ def _load_solution_pickle(path, *, lean_ify: bool = True
     * **Lean wrapped** (current default):
       ``{"solution": LeanSolution, "metadata": dict, ...}``
     * **Legacy padne wrapped**:
-      ``{"solution": padne.Solution, "metadata": dict}`` — by default
+      ``{"solution": padne.Solution, "metadata": dict}`` - by default
       run through :func:`to_lean_solution` so the viewer always sees a
       LeanSolution. Pass ``lean_ify=False`` to get the raw padne object
       (the ParaView export path needs the full half-edge structure).
-    * **Bare** padne ``Solution`` — produced by very old runs;
+    * **Bare** padne ``Solution`` - produced by very old runs;
       metadata is ``None``.
     """
     with open(path, "rb") as f:
@@ -499,8 +544,8 @@ def _load_solution_pickle(path, *, lean_ify: bool = True
         # Split-format caches (large boards) start with a marker string and
         # stream the rest; dispatch to the chunked reader on that marker so
         # this function can open both auto-cache and Save-Solution pickles.
-        if isinstance(obj, str) and obj == _SPLIT_CACHE_MARKER:
-            obj = _load_split_solve_cache(f)
+        if isinstance(obj, str) and obj in _SPLIT_CACHE_MARKERS:
+            obj = _load_split_solve_cache(f, obj)
     if isinstance(obj, dict) and "solution" in obj:
         sol = obj["solution"]
         meta = obj.get("metadata")
@@ -517,16 +562,16 @@ def _load_solution_pickle(path, *, lean_ify: bool = True
 # The GUI can skip work when the project hasn't changed since the last run.
 # Two cache layers live under ``FYPA/.cache/<project_stem>_<hash>/``:
 #
-#   * ``design-info.pkl`` — pickled :class:`LoadedProject`. Reused when the
+#   * ``design-info.pkl`` - pickled :class:`LoadedProject`. Reused when the
 #     project files + extract/geometry/annotation/loader sources are
 #     unchanged. Skips the ~1-3 s extract+geometry+parse pass.
-#   * ``solve.pkl``       — the full FEM solution + metadata. Reused when
+#   * ``solve.pkl``       - the full FEM solution + metadata. Reused when
 #     EVERYTHING (project + all tool sources) is unchanged. Skips the
 #     ~10-60 s mesh+solve pass.
 #
 # "Import Altium Design" tries the solve cache first, then the design-info
 # cache, then a full extract+solve. "Import Altium Design (Clean)" and
-# "Reload Design Info" both bypass the cache reads and force a fresh
+# "Reload Design" both bypass the cache reads and force a fresh
 # extract+solve. Both writes always happen so the next run can still use
 # the cache.
 
@@ -535,7 +580,7 @@ def _load_solution_pickle(path, *, lean_ify: bool = True
 # treats it as a miss).
 _CACHE_SCHEMA_VERSION: int = 7
 
-# Bump when a solver/loader/geometry change alters numerical output — even
+# Bump when a solver/loader/geometry change alters numerical output - even
 # whitespace edits to the tool sources used to invalidate the cache because
 # their (mtime, size) fingerprint changed. Switching to a content hash
 # (below) means cosmetic-only refactors no longer force a re-solve, but
@@ -563,8 +608,12 @@ _DESIGN_TOOL_SOURCES: tuple[Path, ...] = (
     _PKG_DIR / "altium" / "annotations.py",
     _PKG_DIR / "altium_geometry.py",
     _PKG_DIR / "altium" / "loader.py",
+    _PKG_DIR / "altium" / "variants.py",
     _PKG_DIR / "gerber" / "extract.py",
     _PKG_DIR / "gerber" / "loader.py",
+    _PKG_DIR / "kicad" / "__init__.py",
+    _PKG_DIR / "kicad" / "extract.py",
+    _PKG_DIR / "kicad" / "sexpr.py",
 )
 
 # Additional tool-side source files whose CONTENT HASH feeds into the
@@ -580,7 +629,7 @@ _SOLVE_TOOL_SOURCES: tuple[Path, ...] = (
     _REPO_ROOT / "pdnsolver" / "solver.py",
 )
 
-# Combined list — used by old fingerprint helpers + tests.
+# Combined list - used by old fingerprint helpers + tests.
 _CACHE_TOOL_SOURCES: tuple[Path, ...] = _DESIGN_TOOL_SOURCES + _SOLVE_TOOL_SOURCES
 
 
@@ -596,7 +645,7 @@ def _stat_fingerprint(path: Path) -> tuple[float, int] | None:
 def _content_hash(path: Path) -> str | None:
     """SHA-1 of the file's bytes, or None if it doesn't exist.
 
-    Used to fingerprint tool source files. SHA-1 is fine here — we're not
+    Used to fingerprint tool source files. SHA-1 is fine here - we're not
     using it as a security primitive, just a content-equality check, and
     these files are small (low-MB tops) so the hash cost is negligible.
     """
@@ -647,28 +696,28 @@ def _resolve_pcbdoc(prjpcb_path: Path,
 
 
 _FINGERPRINTABLE_DOC_EXTENSIONS: frozenset[str] = frozenset({
-    ".schdoc",   # user-edited schematics — PDN_* parameters live here
+    ".schdoc",   # user-edited schematics - PDN_* parameters live here
     ".pcbdoc",   # the board itself
     ".harness",  # harness defs affect netlist compilation
 })
 # Deliberately EXCLUDED from the fingerprint:
-#   .annotation  — Altium auto-generates these on Tools>Annotate; their
+#   .annotation  - Altium auto-generates these on Tools>Annotate; their
 #                  existence flaps between runs (the .PrjPcb references
 #                  them via DocumentPath= even when the file isn't on
 #                  disk), which invalidates the cache for no reason.
-#   .outjob      — output-job recipe, doesn't affect the solve.
+#   .outjob      - output-job recipe, doesn't affect the solve.
 #   anything else under DocumentPath= that we don't recognise.
 
 
 # Gerber / Excellon input-file extensions. A Gerber-sourced project's
 # synthetic ``<folder>.fypa-gerber`` pseudo-path never exists on disk, so the
-# usual .PrjPcb + DocumentPath walk fingerprints nothing — regenerating the
+# usual .PrjPcb + DocumentPath walk fingerprints nothing - regenerating the
 # Gerbers in place (the normal respin: same filenames, new content) would then
 # leave the fingerprint unchanged and reuse the stale extract/solution. We
 # instead fold in every CAD-output file sitting in the pseudo-path's folder.
 # The set matches the fypa.gerber.extract classifier's copper / drill / outline
 # / silk extensions (numbered variants like ``.g1`` / ``.gbr3`` / ``.gd2``
-# handled by the ``\d*`` groups). Over-including a stray file is safe — it only
+# handled by the ``\d*`` groups). Over-including a stray file is safe - it only
 # costs a spurious re-extract, never a stale reuse.
 _GERBER_INPUT_RE: re.Pattern[str] = re.compile(
     r"\.(?:gbr\d*|g\d+|gtl|gbl|gko|gm1|gto|gbo|gd\d+|gg\d+|sol|cmp"
@@ -677,7 +726,7 @@ _GERBER_INPUT_RE: re.Pattern[str] = re.compile(
 )
 
 # Suffix of the synthetic pseudo-path a Gerber import uses in place of a real
-# .PrjPcb (see fypa.altium_viewer._pick_gerber_inputs).
+# .PrjPcb (see fypa.viewer.gerber_import._pseudo_project_path).
 _GERBER_PSEUDO_SUFFIX: str = ".fypa-gerber"
 
 
@@ -701,12 +750,37 @@ def _gerber_input_fingerprints(folder: Path) -> dict[str, tuple[float, int] | No
     return files
 
 
+def _kicad_input_fingerprints(path: Path) -> dict[str, tuple[float, int] | None]:
+    """``{absolute_path: (mtime, size)}`` for a KiCad design: the board, the
+    ``.kicad_pro`` beside it, and every ``.kicad_sch`` in the board's folder
+    and below (hierarchical sheets may sit in sub-folders). KiCad's own
+    ``<name>-backups`` folders are skipped. Over-including a schematic only
+    costs a spurious re-load, never a stale reuse."""
+    board = path.with_suffix(".kicad_pcb")
+    files: dict[str, tuple[float, int] | None] = {}
+    for p in (board, board.with_suffix(".kicad_pro")):
+        fp = _stat_fingerprint(p)
+        if fp is not None:
+            files[str(p.resolve())] = fp
+    try:
+        sheets = sorted(board.parent.rglob("*.kicad_sch"))
+    except OSError:
+        sheets = []
+    for p in sheets:
+        if any(part.lower().endswith("-backups") for part in p.parent.parts):
+            continue
+        fp = _stat_fingerprint(p)
+        if fp is not None:
+            files[str(p.resolve())] = fp
+    return files
+
+
 def _project_file_fingerprints(prjpcb_path: Path) -> dict[str, tuple[float, int] | None]:
     """``{absolute_path: (mtime, size)}`` for the .PrjPcb and every
     solve-relevant document it references. Used by both the design-info
     and solve fingerprints to detect user-edited project changes.
 
-    Project files use stat (mtime + size) — they're large, the user is
+    Project files use stat (mtime + size) - they're large, the user is
     the only one editing them, and "modified means stale" is the right
     semantics.
 
@@ -723,12 +797,20 @@ def _project_file_fingerprints(prjpcb_path: Path) -> dict[str, tuple[float, int]
 
     A Gerber-sourced project (``.fypa-gerber`` pseudo-path) has no .PrjPcb
     or DocumentPath references, so we fingerprint the real Gerber/drill/
-    outline inputs in its folder instead — otherwise a regenerated-in-place
+    outline inputs in its folder instead - otherwise a regenerated-in-place
     Gerber set would silently reuse the stale cached extract.
     """
     prjpcb_abs = prjpcb_path.resolve()
     if prjpcb_abs.suffix.lower() == _GERBER_PSEUDO_SUFFIX:
         return _gerber_input_fingerprints(prjpcb_abs.parent)
+    from fypa.kicad import is_kicad_path
+    if is_kicad_path(prjpcb_abs):
+        return _kicad_input_fingerprints(prjpcb_abs)
+    from fypa.design_source import is_board_only_path
+    if is_board_only_path(prjpcb_abs):
+        # A board imported without its project: the board is the only input.
+        fp = _stat_fingerprint(prjpcb_abs)
+        return {str(prjpcb_abs): fp} if fp is not None else {}
     files: dict[str, tuple[float, int] | None] = {}
     files[str(prjpcb_abs)] = _stat_fingerprint(prjpcb_abs)
     try:
@@ -761,7 +843,7 @@ def _design_info_fingerprint(prjpcb_path: Path,
 
     Includes project files + the design-side tool source hashes. Edits
     to the FEM/mesher/solver sources alone DO NOT invalidate this layer
-    — the LoadedProject only depends on extract/geometry/annotation.
+    - the LoadedProject only depends on extract/geometry/annotation.
     """
     return {
         "schema_version": _CACHE_SCHEMA_VERSION,
@@ -776,7 +858,7 @@ def _settings_fingerprint(settings=None) -> dict:
     fingerprint so a solve run with non-default settings is keyed separately
     from a default one. Without this, a Re-run with a custom mesh size or
     conductivity writes the cache under the same key a later plain "Import
-    Altium Design" (which uses defaults) reads — serving the wrong solve.
+    Altium Design" (which uses defaults) reads - serving the wrong solve.
 
     ``settings`` is a :class:`fypa.altium.loader.SolveSettings`; ``None`` means
     the toolchain defaults, matching what a plain import solves with. Sorted,
@@ -789,15 +871,51 @@ def _settings_fingerprint(settings=None) -> dict:
     return {k: raw[k] for k in sorted(raw)}
 
 
+def _pdn_fingerprint(pdn_json, pdn_corner: str | None) -> dict | None:
+    if not pdn_json:
+        return None
+    path = Path(pdn_json)
+    try:
+        digest = hashlib.sha1(path.read_bytes()).hexdigest()
+    except OSError:
+        digest = None
+    return {"path": str(path.resolve()), "sha1": digest,
+            "corner": pdn_corner or "typ"}
+
+
 def _project_fingerprint(prjpcb_path: Path,
                          pcbdoc_path: Path | None = None,
-                         settings=None) -> dict:
+                         settings=None,
+                         pdn_json=None,
+                         pdn_corner: str | None = None,
+                         variant_name: str | None = None,
+                         setup_hash: str | None = None) -> dict:
     """Fingerprint for the cached solve (solve.pkl).
 
     Includes everything: project files + all tool source hashes + the
-    solve-affecting settings. Any semantic edit to the toolchain — or a change
-    in mesh/physics settings — invalidates this layer.
+    solve-affecting settings. Any semantic edit to the toolchain - or a change
+    in mesh/physics settings - invalidates this layer.
+
+    ``variant_name`` is the assembly variant the solve used (resolved, not
+    the request). Only a named variant adds a key, so a base-design solve
+    keys the same as one cached before variants were supported.
+
+    ``setup_hash`` is :func:`fypa.setup_sidecar.setup_hash` of the setup
+    restored from beside the design, when the solve included one. Like the
+    variant it only adds a key when set, so a plain solve and a with-setup
+    solve can never be served for each other.
     """
+    fp = _project_fingerprint_base(prjpcb_path, pcbdoc_path, settings,
+                                   pdn_json, pdn_corner)
+    if variant_name:
+        fp["variant"] = variant_name
+    if setup_hash:
+        fp["setup"] = setup_hash
+    return fp
+
+
+def _project_fingerprint_base(prjpcb_path, pcbdoc_path, settings, pdn_json,
+                              pdn_corner) -> dict:
     return {
         "schema_version": _CACHE_SCHEMA_VERSION,
         "solve_schema_version": _SOLVE_SCHEMA_VERSION,
@@ -805,12 +923,13 @@ def _project_fingerprint(prjpcb_path: Path,
         "tool_source_hashes": _tool_source_hashes(_CACHE_TOOL_SOURCES),
         "pcbdoc_path": str(pcbdoc_path.resolve()) if pcbdoc_path else None,
         "solve_settings": _settings_fingerprint(settings),
+        "pdn_json": _pdn_fingerprint(pdn_json, pdn_corner),
     }
 
 
 def _project_cache_dir(prjpcb_path: Path,
                        pcbdoc_path: Path | None = None) -> Path:
-    """``.cache/<project_stem>_<hash>/`` — one folder per project +
+    """``.cache/<project_stem>_<hash>/`` - one folder per project +
     selected PcbDoc. Includes the resolved PcbDoc path in the hash so
     multi-PCB projects don't clobber each other's cache slot."""
     abs_prj = str(prjpcb_path.resolve())
@@ -824,6 +943,11 @@ def _project_cache_dir(prjpcb_path: Path,
     return _CACHE_DIR / f"{stem}_{digest}"
 
 
+# Tag on the header pickle of a two-part design-info.pkl (header, then the
+# LoadedProject). Files without it are the older single-pickle layout.
+_DESIGN_INFO_FORMAT = "fypa-design-info/2"
+
+
 def _design_info_cache_path(prjpcb_path: Path,
                             pcbdoc_path: Path | None = None) -> Path:
     return _project_cache_dir(prjpcb_path, pcbdoc_path) / "design-info.pkl"
@@ -832,6 +956,411 @@ def _design_info_cache_path(prjpcb_path: Path,
 def _solve_cache_path(prjpcb_path: Path,
                       pcbdoc_path: Path | None = None) -> Path:
     return _project_cache_dir(prjpcb_path, pcbdoc_path) / "solve.pkl"
+
+
+def _per_net_geometry_cache_path(prjpcb_path: Path,
+                                 pcbdoc_path: Path | None = None) -> Path:
+    return _project_cache_dir(prjpcb_path, pcbdoc_path) / "per-net-geometry.pkl"
+
+
+def _layer_geometry_cache_path(prjpcb_path: Path,
+                               pcbdoc_path: Path | None = None) -> Path:
+    """Per-layer all-nets geometry for the viewer's pre-solve stub; keyed
+    with :func:`_per_net_geometry_fingerprint`, as it is derived from it."""
+    return _project_cache_dir(prjpcb_path, pcbdoc_path) / "layer-geometry.pkl"
+
+
+# Primitive collections whose ``net_index`` decides which (layer, net)
+# bucket their copper lands in.
+_NET_TAGGED_COLLECTIONS = ("tracks", "arcs", "vias", "pads", "regions",
+                           "shape_based_regions", "fills", "split_planes")
+
+
+def _per_net_geometry_fingerprint(extracted) -> dict | None:
+    """Identity of ``build_per_net_geometry_layers(extracted)``'s output.
+
+    Deliberately NOT the design-info fingerprint: that changes on every
+    schematic save, while the per-net copper only depends on the board plus
+    what the load did to it afterwards. So this is the PcbDoc's own
+    fingerprint (which fixes every primitive's shape) + a hash of the state
+    the post-extract steps can rewrite: each primitive's ``net_index``
+    (low-Ω net merges, editor copper names), the net names, and the stackup
+    (merged plane-net names, thickness overrides → conductance). A schematic
+    edit that leaves the net merges alone keeps hitting the cache.
+
+    ``None`` (no caching) for anything not extracted from a real PcbDoc.
+    """
+    import numpy as np
+    from fypa.altium.extract import pcb_extract_fingerprint
+
+    pcbdoc = Path(extracted.pcbdoc_path)
+    if pcbdoc.suffix.lower() != ".pcbdoc":
+        return None
+    pcb_fp = pcb_extract_fingerprint(pcbdoc)
+    if pcb_fp is None:
+        return None
+    h = hashlib.sha1()
+    for name in _NET_TAGGED_COLLECTIONS:
+        items = getattr(extracted, name, ()) or ()
+        h.update(f"{name}:{len(items)}\x00".encode())
+        h.update(np.fromiter((it.net_index for it in items),
+                             dtype=np.int64, count=len(items)).tobytes())
+    h.update("\x00".join(n.name for n in extracted.nets).encode("utf-8"))
+    h.update(repr(extracted.stackup).encode("utf-8"))
+    return {
+        "schema_version": _CACHE_SCHEMA_VERSION,
+        "pcb": pcb_fp,
+        "post_extract_state": h.hexdigest(),
+        "tool_source_hashes": _tool_source_hashes(_DESIGN_TOOL_SOURCES),
+    }
+
+
+def _per_net_net_state(extracted) -> dict:
+    """What :func:`_per_net_geometry_fingerprint` hashes, kept in the clear:
+    every primitive's net, the plane-net names, the net names and the rest of
+    the stackup. Stored in the per-net geometry cache so a later load whose
+    net assignment differs (a Bridges-tab change re-merging nets) can see
+    WHICH nets changed and rebuild only those - see
+    :func:`incremental_per_net_geometry`."""
+    import dataclasses
+
+    import numpy as np
+    return {
+        "collections": {
+            name: np.fromiter(
+                (it.net_index for it in getattr(extracted, name, ()) or ()),
+                dtype=np.int64)
+            for name in _NET_TAGGED_COLLECTIONS
+        },
+        "planes": {int(s.layer_id): s.plane_net_name
+                   for s in extracted.stackup if s.is_plane},
+        "nets": tuple(n.name for n in extracted.nets),
+        # Everything else about the stackup (thickness → conductance, layer
+        # order, plane flags). Must match for old shapes to be reused.
+        "stackup": repr(tuple(
+            dataclasses.replace(s, plane_net_name=None) if s.is_plane else s
+            for s in extracted.stackup)),
+    }
+
+
+def _changed_nets(old: dict, new: dict) -> set[int] | None:
+    """Net indices whose copper differs between two :func:`_per_net_net_state`
+    snapshots of the same board, or ``None`` when anything but the net
+    assignment changed (then only a full rebuild is safe).
+
+    A primitive that moved from net A to net B changes both A's and B's
+    copper; a plane whose net name changed changes both planes' sheets.
+
+    Vias appended after the cached ones (a What-If scenario's added vias,
+    :mod:`fypa.whatif_vias`) change their own nets' copper. They also cut
+    anti-pads in the planes they pass through, which this function can't
+    see - :func:`incremental_per_net_geometry` adds those plane nets."""
+    import numpy as np
+    if (old.get("nets") != new.get("nets")
+            or old.get("stackup") != new.get("stackup")
+            or set(old.get("planes", {})) != set(new.get("planes", {}))):
+        return None
+    changed: set[int] = set()
+    old_c, new_c = old.get("collections", {}), new.get("collections", {})
+    for name in _NET_TAGGED_COLLECTIONS:
+        a = np.asarray(old_c.get(name, ()), dtype=np.int64)
+        b = np.asarray(new_c.get(name, ()), dtype=np.int64)
+        if a.shape != b.shape:
+            if name != "vias" or b.shape[0] < a.shape[0]:
+                return None
+            changed.update(int(x) for x in np.unique(b[a.shape[0]:]))
+            b = b[:a.shape[0]]
+        moved = a != b
+        if moved.any():
+            changed.update(int(x) for x in np.unique(a[moved]))
+            changed.update(int(x) for x in np.unique(b[moved]))
+    index_of: dict[str, int] = {}
+    for i, name in enumerate(new["nets"]):
+        index_of.setdefault(name, i)
+    for lid, name in new["planes"].items():
+        before = old["planes"][lid]
+        if before != name:
+            for n in (before, name):
+                if n in index_of:
+                    changed.add(index_of[n])
+    return changed
+
+
+def _plane_nets_crossed(extracted, vias) -> set[int]:
+    """Nets of the plane layers ``vias`` reach: each plane sheet cuts an
+    anti-pad for every other-net via on its layer, so adding a via changes
+    those sheets. Same layer rule the plane sheets use (``_via_on_layer``)."""
+    from fypa.altium_geometry import _plane_nets, _via_on_layer
+    enabled = extracted.enabled_copper_layer_ids()
+    pos = {lid: i for i, lid in enumerate(enabled)}
+    out: set[int] = set()
+    for s in extracted.stackup:
+        if not s.is_plane or s.layer_id not in pos:
+            continue
+        if any(_via_on_layer(v, s.layer_id, enabled, pos) for v in vias):
+            out |= _plane_nets(extracted, s)
+    return out
+
+
+def _read_per_net_geometry_file(f):
+    """``(net_state | None, layers)`` from a per-net geometry cache file
+    positioned after its fingerprint. Files written before net states were
+    kept have the layers straight after the fingerprint."""
+    from fypa.altium.extract import paused_gc
+    nxt = pickle.load(f)
+    state = None
+    if isinstance(nxt, dict) and "_net_state" in nxt:
+        state = nxt["_net_state"]
+        with paused_gc():
+            nxt = pickle.load(f)
+    return state, nxt
+
+
+def incremental_per_net_geometry(extracted, cache_path: Path,
+                                 fingerprint: dict):
+    """Per-net copper for ``extracted`` built from a cache of the SAME board
+    under a different net assignment, rebuilding only the nets that changed.
+
+    A Bridges-tab change (disable an auto-bridge, change the auto-SERIES
+    limit) re-merges a handful of nets and misses the per-net cache, which
+    used to rebuild all ~78 000 (layer, net) buckets - 20 s on Mangala - when
+    two nets had changed. Each bucket is one net's own copper, and a plane
+    sheet depends on other nets only through whether they are the plane's
+    net (anti-pads), so the buckets of unchanged nets are reused as they are.
+    The changed nets are rebuilt through the same buffering
+    (:func:`~fypa.altium_geometry._build_net_layer_buckets` ``only_nets``, a
+    pure prefilter of the full sweep) and the same snapped union, so they
+    match a full rebuild exactly.
+
+    Returns ``(layers, changed_nets, old_fingerprint)``, or ``None`` when the
+    cache is missing, from another board or tool version, written before net
+    states were stored, or differs in more than net assignment.
+    """
+    log = logging.getLogger(__name__)
+    if not cache_path.exists():
+        return None
+    t0 = time.monotonic()
+    try:
+        with open(cache_path, "rb") as f:
+            old_fp = pickle.load(f)
+            if not isinstance(old_fp, dict) or any(
+                    old_fp.get(k) != fingerprint.get(k)
+                    for k in ("schema_version", "pcb", "tool_source_hashes")):
+                return None
+            state, old_layers = _read_per_net_geometry_file(f)
+    except Exception as e:  # noqa: BLE001 - only a missed shortcut
+        log.info("Per-net geometry cache unreadable for reuse (%s).", e)
+        return None
+    if state is None or not isinstance(old_layers, list):
+        return None
+    changed = _changed_nets(state, _per_net_net_state(extracted))
+    if changed is None:
+        return None
+    n_old_vias = len(state.get("collections", {}).get("vias", ()))
+    if len(extracted.vias) > n_old_vias:
+        changed |= _plane_nets_crossed(extracted, extracted.vias[n_old_vias:])
+    t_read = time.monotonic() - t0
+    from fypa.altium_geometry import (
+        _build_net_layer_buckets,
+        _parallel_union_buckets,
+        _shapes_to_geometry_layers,
+    )
+    rebuilt: list = []
+    if changed:
+        enabled = extracted.enabled_copper_layer_ids()
+        buckets = _build_net_layer_buckets(
+            extracted, enabled, include_vias=True, only_nets=changed)
+        rebuilt = _shapes_to_geometry_layers(
+            extracted, _parallel_union_buckets(buckets, snap=True))
+    # Keep the old order: a rebuilt bucket takes the slot its predecessor
+    # held; buckets that did not exist before go at the end.
+    new_by_key = {(g.layer_id, g.net_index): g for g in rebuilt}
+    layers = []
+    for g in old_layers:
+        key = (g.layer_id, g.net_index)
+        if g.net_index not in changed:
+            layers.append(g)
+        elif key in new_by_key:
+            layers.append(new_by_key.pop(key))
+    layers.extend(new_by_key.values())
+    log.info("Per-net geometry: reused %d of %d bucket(s) from the cache, "
+             "rebuilt %d for %d changed net(s) in %.2fs (read %.2fs).",
+             len(layers) - len(rebuilt), len(old_layers), len(rebuilt),
+             len(changed), time.monotonic() - t0, t_read)
+    return layers, changed, old_fp
+
+
+def incremental_layer_geometry(extracted, cache_path: Path, old_fp: dict,
+                               changed_nets: set[int]):
+    """Per-layer all-nets copper (the pre-solve stub's layers) for
+    ``extracted``, from the layer cache written under ``old_fp`` (same
+    board, other net assignment), or ``None``.
+
+    A signal layer's copper is every primitive on it fused regardless of net,
+    so moving primitives between nets cannot change it - those layers are
+    reused. Two things can: copper gaining or losing a net (multilayer copper
+    with no net is not fanned out to every layer), which rebuilds nothing
+    here and returns ``None``; and a plane whose own net changed, whose sheet
+    (anti-pads) is rebuilt. Rebuilding every layer instead costs ~26 s on
+    Mangala.
+    """
+    from fypa.altium.extract import NO_NET
+    if NO_NET in changed_nets:
+        return None
+    old = _try_load_per_net_geometry(cache_path, old_fp)
+    if not old:
+        return None
+    from fypa.altium_geometry import (
+        _ThroughFeatureCache,
+        _plane_nets,
+        build_layer_geometry,
+    )
+    enabled = extracted.enabled_copper_layer_ids()
+    stack = {s.layer_id: s for s in extracted.stackup}
+    by_id = {g.layer_id: g for g in old}
+    if [g.layer_id for g in old] != [lid for lid in enabled if lid in stack]:
+        return None
+    out = []
+    through = None
+    for lid in [g.layer_id for g in old]:
+        s = stack[lid]
+        if s.is_plane and set(_plane_nets(extracted, s)) & changed_nets:
+            if through is None:
+                through = _ThroughFeatureCache(extracted)
+            out.append(build_layer_geometry(extracted, lid, enabled, through))
+        else:
+            out.append(by_id[lid])
+    return out
+
+
+def _try_load_per_net_geometry(cache_path: Path, fingerprint: dict):
+    """Cached ``list[GeometryLayer]`` for ``fingerprint``, else ``None``.
+    Same two-pickle layout as the PCB extract cache: a stale entry costs one
+    small read, not unpickling every layer."""
+    log = logging.getLogger(__name__)
+    if not cache_path.exists():
+        return None
+    t0 = time.monotonic()
+    try:
+        with open(cache_path, "rb") as f:
+            if pickle.load(f) != fingerprint:
+                log.info("Per-net geometry cache: board or net assignment "
+                         "changed - rebuilding.")
+                return None
+            from fypa.altium.extract import paused_gc
+            with paused_gc():
+                _state, layers = _read_per_net_geometry_file(f)
+    except Exception as e:
+        log.warning("Per-net geometry cache at %s couldn't be read (%s); "
+                    "rebuilding.", cache_path, e)
+        return None
+    if not isinstance(layers, list):
+        return None
+    log.info("Per-net geometry cache hit - %d layer(s), %.1f MB read in "
+             "%.2fs.", len(layers), cache_path.stat().st_size / 1e6,
+             time.monotonic() - t0)
+    return layers
+
+
+_GEOMETRY_SAVE_LOCK = threading.Lock()
+
+
+def _save_per_net_geometry(cache_path: Path, fingerprint: dict,
+                           layers, extracted=None) -> None:
+    """Write ``layers`` under ``fingerprint`` (temp file + replace, so a
+    crash can't leave a truncated pickle). Failures are non-fatal.
+
+    With ``extracted``, the board's net state is stored too, so a later
+    load of the same board under another net assignment can reuse the
+    unchanged nets' copper (:func:`incremental_per_net_geometry`)."""
+    log = logging.getLogger(__name__)
+    t0 = time.monotonic()
+    tmp = cache_path.with_name(cache_path.name + ".tmp")
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        state = (_per_net_net_state(extracted)
+                 if extracted is not None else None)
+        from fypa.altium.extract import paused_gc
+        # Saves can run on background threads; two writing one temp file
+        # would corrupt it.
+        with _GEOMETRY_SAVE_LOCK:
+            with open(tmp, "wb") as f, paused_gc():
+                w = _GilYieldingWriter(f)
+                pickle.dump(fingerprint, w, protocol=pickle.HIGHEST_PROTOCOL)
+                if state is not None:
+                    pickle.dump({"_net_state": state}, w,
+                                protocol=pickle.HIGHEST_PROTOCOL)
+                pickle.dump(list(layers), w,
+                            protocol=pickle.HIGHEST_PROTOCOL)
+            # Inside the lock: another writer must not truncate the temp
+            # file between this write and its swap into place.
+            os.replace(tmp, cache_path)
+    except Exception as e:
+        log.warning("Couldn't write per-net geometry cache at %s (%s); "
+                    "ignoring.", cache_path, e)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return
+    log.info("Per-net geometry cache: wrote %.1f MB in %.2fs.",
+             cache_path.stat().st_size / 1e6, time.monotonic() - t0)
+
+
+def per_net_geometry_for_solve(extracted, cache_path: Path,
+                               fingerprint: dict, *, read_cache: bool = True,
+                               write_cache: bool = True):
+    """The board's per-net copper for ``build_problem(loaded, <this>)``, or
+    ``None`` to let ``build_problem`` union the active rails itself.
+
+    A solve used to union its rails' copper from the primitives every time,
+    though the load had usually just built - and cached - the same shapes.
+    This reads that cache (``cache_path`` / ``fingerprint`` as from
+    :func:`_per_net_geometry_fingerprint` on the board *as it will be
+    solved*, i.e. after copper names and stackup overrides).
+
+    On a miss a large board is built across worker processes and the result
+    cached (on a background thread) for the next solve; that costs about
+    what the rails-only union did. A small board returns ``None``: building
+    every net to save a second or two of union would be a loss.
+
+    ``write_cache=False`` (What-If solves) reads the cache but never writes
+    it: there is one cache file per board and it must stay the base
+    design's, or the next plain Solve would rebuild every net too.
+    """
+    log = logging.getLogger(__name__)
+    if read_cache:
+        layers = _try_load_per_net_geometry(cache_path, fingerprint)
+        if layers is not None:
+            return layers
+    from fypa.altium_geometry import (
+        build_per_net_and_layer_geometry,
+        parallel_geometry_workers,
+    )
+    if parallel_geometry_workers(extracted) <= 1:
+        return None
+    t0 = time.monotonic()
+    inc = (incremental_per_net_geometry(extracted, cache_path, fingerprint)
+           if read_cache else None)
+    if inc is not None:
+        layers = inc[0]
+    else:
+        layers, _ = build_per_net_and_layer_geometry(extracted,
+                                                     with_layers=False)
+    if not write_cache:
+        log.info("Per-net geometry built for the solve in %.2fs (not cached: "
+                 "what-if).", time.monotonic() - t0)
+        return layers
+    log.info("Per-net geometry built for the solve in %.2fs; caching it.",
+             time.monotonic() - t0)
+    # Not a daemon: a solve subprocess must not exit with the file half
+    # written (the save itself goes through a temp file + replace).
+    threading.Thread(
+        target=_save_per_net_geometry,
+        args=(cache_path, fingerprint, layers, extracted),
+        name="fypa-per-net-geometry-save", daemon=False,
+    ).start()
+    return layers
 
 
 def _cache_path_for(prjpcb_path: Path,
@@ -856,8 +1385,8 @@ def _try_load_cached_solution(
     try:
         with open(cache_path, "rb") as f:
             first = pickle.load(f)
-            if isinstance(first, str) and first == _SPLIT_CACHE_MARKER:
-                blob = _load_split_solve_cache(f)
+            if isinstance(first, str) and first in _SPLIT_CACHE_MARKERS:
+                blob = _load_split_solve_cache(f, first)
             else:
                 blob = first
     except Exception as e:
@@ -890,7 +1419,7 @@ def _try_load_cached_solution(
 
 def _cache_predates_copper_roi(solution, metadata) -> bool:
     """True for a cached solve written before solves carried copper
-    sensitivity, on a design with loads to rank — serving it would leave the
+    sensitivity, on a design with loads to rank - serving it would leave the
     Copper ROI mode empty until the user thought to re-solve. A solution
     pickled before the field existed lacks the attribute outright (pickle
     restores the old ``__dict__``); a newer one with no loads has ``{}``."""
@@ -935,14 +1464,18 @@ def _log_fingerprint_diff(
             diffs.append(f"  {key}:\n" + "\n".join(sub_diffs))
         else:
             diffs.append(f"  {key}: cached={c!r} current={n!r}")
-    log.info("%s miss at %s — fingerprint differs:\n%s",
+    log.info("%s miss at %s - fingerprint differs:\n%s",
              label, cache_path, "\n".join(diffs) if diffs else "  (no diff?)")
 
 
-_SPLIT_CACHE_MARKER = "split-v3"
+_SPLIT_CACHE_MARKER = "split-v4"
+# v3 had no solution.sensitivity, so a cached reload lost the Fixes ranking.
+# Still read, as predating copper sensitivity (re-solved by the cache check).
+_SPLIT_CACHE_MARKER_V3 = "split-v3"
+_SPLIT_CACHE_MARKERS = (_SPLIT_CACHE_MARKER, _SPLIT_CACHE_MARKER_V3)
 _CHUNKED_LIST_MARKER = "__chunked_list__"
 # Default per-chunk size for long-list fields. Picked so each per-chunk
-# ``pickle.dump`` returns in well under 100 ms — fast enough for the
+# ``pickle.dump`` returns in well under 100 ms - fast enough for the
 # GUI to repaint between chunks (we sleep 1 ms after each).
 _CACHE_CHUNK_SIZE = 200
 
@@ -953,12 +1486,12 @@ def _dump_chunked_value(writer, value, chunk_size: int = _CACHE_CHUNK_SIZE) -> N
     A single ``pickle.dump`` of a large list (e.g. ``pads_outline`` on a
     board with 10 000+ pads, or ``solution.layer_solutions`` on a
     multi-layer board with chunky numpy arrays) is a multi-second C
-    call that holds the GIL continuously — the GUI's progress dialog
+    call that holds the GIL continuously - the GUI's progress dialog
     freezes mid-animation and Windows raises "Not Responding".
     Splitting the list into ``chunk_size`` slices and dumping each
     slice as its own pickle gives us a yield point every few tens of ms
     (see the ``time.sleep(0.001)`` between dumps). Non-list values
-    pickle in one shot — they're typically small enough that no
+    pickle in one shot - they're typically small enough that no
     chunking is needed.
 
     ``chunk_size`` can be tuned per call: ``layer_solutions`` entries
@@ -998,14 +1531,14 @@ def _dump_split_solve_cache(
     Why: a single ``pickle.dump`` of the full ``{fingerprint, solution,
     metadata}`` dict is one long C call that holds the GIL through its
     serialisation loop. On large boards the data is tens of MB and the
-    dump runs for several seconds — long enough to freeze the GUI
+    dump runs for several seconds - long enough to freeze the GUI
     progress dialog and trip Windows' "Not Responding" watchdog.
 
     The fix has three layers:
 
     1. Each top-level field (fingerprint, the three pieces of solution,
        every metadata key) is its own ``pickle.dump`` so we can
-       ``time.sleep(0.001)`` between them — that's a guaranteed yield
+       ``time.sleep(0.001)`` between them - that's a guaranteed yield
        point per field.
 
     2. ``solution.layer_solutions`` is chunked one entry per pickle so
@@ -1017,10 +1550,11 @@ def _dump_split_solve_cache(
 
     Wire format (each line is one independent pickle in the same file)::
 
-        "split-v3"
+        "split-v4"
         fingerprint
         solution.problem
         solution.solver_info
+        solution.sensitivity            (not in split-v3)
         chunked(solution.layer_solutions, chunk_size=1)
         sorted metadata keys
         for each key:
@@ -1035,7 +1569,7 @@ def _dump_split_solve_cache(
     counterpart; :func:`_try_load_cached_solution` auto-detects whether
     a file is split-format or the legacy single-dict format."""
     log = logging.getLogger(__name__)
-    log.info("Cache write [split-v3]: START")
+    log.info("Cache write [%s]: START", _SPLIT_CACHE_MARKER)
     t0 = time.monotonic()
     writer = _GilYieldingWriter(f)
     pickle.dump(_SPLIT_CACHE_MARKER, writer, protocol=pickle.HIGHEST_PROTOCOL)
@@ -1059,6 +1593,10 @@ def _dump_split_solve_cache(
     time.sleep(0.001)
     log.info("Cache write: solution.solver_info done (%.2fs)",
              time.monotonic() - t)
+    # The Fixes tab's load ranking; small (two floats per SINK).
+    pickle.dump(dict(getattr(solution, "sensitivity", None) or {}),
+                writer, protocol=pickle.HIGHEST_PROTOCOL)
+    time.sleep(0.001)
     t = time.monotonic()
     n_ls = len(solution.layer_solutions)
     _dump_chunked_value(writer, solution.layer_solutions, chunk_size=1)
@@ -1077,23 +1615,32 @@ def _dump_split_solve_cache(
         if elapsed >= 0.1:
             log.info("Cache write: metadata[%s] done (%.2fs, len=%s)",
                      k, elapsed, size_hint)
-    log.info("Cache write [split-v3]: DONE in %.2fs", time.monotonic() - t0)
+    log.info("Cache write [%s]: DONE in %.2fs", _SPLIT_CACHE_MARKER,
+             time.monotonic() - t0)
 
 
-def _load_split_solve_cache(f) -> dict:
+def _load_split_solve_cache(f, marker: str = _SPLIT_CACHE_MARKER) -> dict:
     """Read a split-format solve cache. ``f`` must be positioned just
-    after the ``split-v3`` marker pickle (i.e. the caller already peeked
-    that marker to dispatch here)."""
+    after the ``marker`` pickle (i.e. the caller already peeked that
+    marker to dispatch here)."""
     from fypa.lean_solution import LeanSolution
     fingerprint = pickle.load(f)
     problem = pickle.load(f)
     solver_info = pickle.load(f)
+    has_sensitivity = marker != _SPLIT_CACHE_MARKER_V3
+    sensitivity = pickle.load(f) if has_sensitivity else {}
     layer_solutions = _load_chunked_value(f)
     solution = LeanSolution(
         problem=problem,
         layer_solutions=layer_solutions,
         solver_info=solver_info,
+        sensitivity=sensitivity,
     )
+    if not has_sensitivity:
+        # Read like a pickle from before the field existed, so
+        # _cache_predates_copper_roi re-solves it (default_factory
+        # leaves no class attribute to fall back on).
+        del solution.sensitivity
     keys = pickle.load(f)
     metadata = {k: _load_chunked_value(f) for k in keys}
     return {
@@ -1112,7 +1659,7 @@ def _save_cached_solution(
     True on success, False if the write failed.
 
     Writes go to a sibling ``*.tmp`` file first and are atomically
-    renamed into place on success — an interrupted or failed write
+    renamed into place on success - an interrupted or failed write
     therefore can never leave a truncated cache pickle behind to confuse
     the next load.
     """
@@ -1136,6 +1683,33 @@ def _save_cached_solution(
         return False
 
 
+def _design_cache_stat(cache_path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = cache_path.stat()
+    except OSError:
+        return None
+    return (str(cache_path), st.st_size, st.st_mtime_ns)
+
+
+def tag_design_cache_ref(loaded, ref: tuple[str, int, int] | None) -> None:
+    """Record on ``loaded`` that the design-info cache file ``ref`` describes
+    (``(path, size, mtime_ns)``) holds exactly this LoadedProject.
+
+    A solve subprocess uses it to read the design from that file instead of
+    having it pickled across (:func:`fypa.solve_subprocess._slim_job`), which
+    is only sound while the file is still that file - the reader re-checks
+    size and mtime - and ``loaded`` is the object as loaded / saved, which
+    the GUI keeps untouched and edits only clones of. ``None`` clears it.
+    """
+    try:
+        if ref is None:
+            loaded.__dict__.pop("_design_cache_ref", None)
+        else:
+            loaded._design_cache_ref = ref
+    except Exception:  # noqa: BLE001 - a missed tag only costs speed
+        pass
+
+
 def _try_load_cached_design_info(
     prjpcb_path: Path, current_fp: dict | None,
     pcbdoc_path: Path | None = None,
@@ -1146,7 +1720,7 @@ def _try_load_cached_design_info(
 
     Pass ``current_fp=None`` to skip the fingerprint comparison entirely
     and return the cached design info as-is (an absent / corrupt cache is
-    still a ``None`` miss). The editor 'Resolve' path uses this: a resolve
+    still a ``None`` miss). The editor 'Solve' path uses this: a resolve
     re-solves against the design that's already loaded, so re-stat'ing the
     Altium project files to revalidate the cache would be pointless work.
     """
@@ -1156,13 +1730,29 @@ def _try_load_cached_design_info(
     log = logging.getLogger(__name__)
     # Reusing the design extract = unpickling this cached LoadedProject.
     # On a big board (e.g. corvette) that single pickle.load runs well
-    # over a minute, so time it explicitly — file size + duration give a
+    # over a minute, so time it explicitly - file size + duration give a
     # reportable number independent of the GUI's stage breakdown.
+    from fypa.altium.extract import paused_gc
     try:
         size_mb = cache_path.stat().st_size / 1e6
+        _ref_before = _design_cache_stat(cache_path)
         _t0 = time.monotonic()
         with open(cache_path, "rb") as f:
-            blob = pickle.load(f)
+            first = pickle.load(f)
+            if isinstance(first, dict) and first.get("format") == _DESIGN_INFO_FORMAT:
+                # Fingerprint first, LoadedProject second: a stale cache is
+                # rejected after reading only the small header, instead of
+                # unpickling ~190 MB (18 s on a big board) to find out.
+                if (current_fp is not None
+                        and first.get("fingerprint") != current_fp):
+                    log.info("Design-info cache: fingerprint mismatch - "
+                             "re-extracting.")
+                    return None
+                with paused_gc():
+                    blob = {"fingerprint": first.get("fingerprint"),
+                            "loaded": pickle.load(f)}
+            else:
+                blob = first       # single-pickle file from an older build
         log.info(
             "Design-info cache: unpickled %s (%.1f MB) in %.2fs",
             cache_path.name, size_mb, time.monotonic() - _t0,
@@ -1176,14 +1766,22 @@ def _try_load_cached_design_info(
     if not isinstance(blob, dict):
         return None
     if current_fp is not None and blob.get("fingerprint") != current_fp:
-        log.info("Design-info cache: fingerprint mismatch — re-extracting.")
+        log.info("Design-info cache: fingerprint mismatch - re-extracting.")
         return None
-    log.info("Design-info cache hit — reusing the design extract.")
+    log.info("Design-info cache hit - reusing the design extract.")
     # Same as extract_project: drop resolvers memoized against a prior
     # ExtractedProject identity so a cache hit cannot reuse stale state.
     from fypa.altium.annotations import clear_annotation_caches
     clear_annotation_caches()
-    return blob.get("loaded")
+    loaded = blob.get("loaded")
+    if loaded is not None:
+        # Only if the file did not change under the read.
+        tag_design_cache_ref(
+            loaded,
+            _ref_before if (_ref_before is not None
+                            and _ref_before == _design_cache_stat(cache_path))
+            else None)
+    return loaded
 
 
 def _save_cached_design_info(
@@ -1192,19 +1790,85 @@ def _save_cached_design_info(
 ) -> None:
     """Write the LoadedProject + its design-info fingerprint to the
     cache. Failures are non-fatal."""
+    from fypa.altium.extract import paused_gc
     cache_path = _design_info_cache_path(prjpcb_path, pcbdoc_path)
+    tmp = cache_path.with_name(cache_path.name + ".tmp")
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(cache_path, "wb") as f:
-            pickle.dump({
-                "fingerprint": fingerprint,
-                "loaded": loaded,
-            }, _GilYieldingWriter(f), protocol=pickle.HIGHEST_PROTOCOL)
+        # Header (format tag + fingerprint) then the LoadedProject, as two
+        # pickles - see _try_load_cached_design_info. Written to a temp file
+        # and swapped in so an interrupted write can't leave a torn cache.
+        with open(tmp, "wb") as f, paused_gc():
+            w = _GilYieldingWriter(f)
+            pickle.dump({"format": _DESIGN_INFO_FORMAT,
+                         "fingerprint": fingerprint},
+                        w, protocol=pickle.HIGHEST_PROTOCOL)
+            # The tag describes a cache file, so it has no business inside
+            # one: drop any earlier tag before pickling.
+            tag_design_cache_ref(loaded, None)
+            pickle.dump(loaded, w, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, cache_path)
+        tag_design_cache_ref(loaded, _design_cache_stat(cache_path))
     except Exception as e:
         logging.getLogger(__name__).warning(
             "Couldn't write design-info cache at %s (%s); ignoring.",
             cache_path, e,
         )
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+_DESIGN_SAVE_LOCK = threading.Lock()
+
+
+def save_cached_design_info_in_background(
+    prjpcb_path: Path, loaded, *, pcbdoc_path: Path | None = None,
+) -> threading.Thread:
+    """Write the design-info cache on a background thread.
+
+    The cache only speeds up the *next* load, yet pickling a big board's
+    LoadedProject takes 10+ s (13 s on Mangala) - time a Solve used to make
+    the user wait for with the progress dialog up. Saving after the result is
+    handed over takes it off that path.
+
+    A shallow copy is pickled, so the viewer may use (and lazily extend) the
+    original meanwhile without changing the dict being pickled; its nested
+    design data is shared and never mutated in place (the GUI edits clones).
+    Once the file is written, the ORIGINAL is tagged with it, so a later
+    solve subprocess can read the design from the cache. Saves are
+    serialised: two in flight would share the temp file. Failures only log.
+    """
+    import copy
+
+    # Taken HERE, on the caller's thread: copying on the save thread could
+    # race the caller adding a lazily-built attribute to ``loaded.__dict__``.
+    snapshot = copy.copy(loaded)
+
+    def _save() -> None:
+        with _DESIGN_SAVE_LOCK:
+            try:
+                fp = _design_info_fingerprint(prjpcb_path, pcbdoc_path)
+                t0 = time.monotonic()
+                _save_cached_design_info(prjpcb_path, fp, snapshot,
+                                         pcbdoc_path=pcbdoc_path)
+                ref = getattr(snapshot, "_design_cache_ref", None)
+                if ref is not None:
+                    tag_design_cache_ref(loaded, ref)
+                logging.getLogger(__name__).info(
+                    "Design-info cache saved in the background in %.2fs",
+                    time.monotonic() - t0)
+            except Exception as e:  # noqa: BLE001 - only speeds later loads
+                logging.getLogger(__name__).warning(
+                    "Couldn't write design-info cache (%s); ignoring.", e)
+
+    # Daemon: quitting mid-write leaves only the temp file behind; the
+    # atomic replace means the real cache is never torn.
+    th = threading.Thread(target=_save, name="design-info-cache-save",
+                          daemon=True)
+    th.start()
+    return th
 
 
 def sanitize_metadata_for_pickle(metadata: dict | None) -> dict | None:
@@ -1239,7 +1903,8 @@ _PREPARED_GEOM_KEYS = frozenset({
 })
 
 
-def save_solution_file(path: Path, solution, metadata: dict | None) -> None:
+def save_solution_file(path: Path, solution, metadata: dict | None,
+                       status=None) -> None:
     """Write a user-saved solution snapshot to ``path``.
 
     Format is the same dict layout the auto-cache uses (and that
@@ -1247,16 +1912,39 @@ def save_solution_file(path: Path, solution, metadata: dict | None) -> None:
     fingerprint. ``metadata`` already carries ``prjpcb_path`` and
     ``pcbdoc_path`` (set by :func:`build_solve_metadata`), so reloading
     the file later re-attaches the solution to the right project +
-    board for Re-run / Reload Design Info."""
+    board for Re-run / Reload Design.
+
+    ``status`` (optional, a :class:`fypa.viewer.save_progress.SaveStatus`)
+    is fed the byte count as the pickle is written, for the save dialog.
+    The pickle goes to a temp name first so a failed write never clobbers
+    an existing good file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     safe_metadata = sanitize_metadata_for_pickle(metadata)
-    with open(path, "wb") as f:
-        pickle.dump({"solution": solution, "metadata": safe_metadata}, f,
-                    protocol=pickle.HIGHEST_PROTOCOL)
+    if status is not None:
+        status.begin(f"Writing solution ({path.name})…")
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "wb") as f:
+            out = f
+            if status is not None:
+                from fypa.viewer.save_progress import counting_writer
+                out = counting_writer(f, status)
+            pickle.dump({"solution": solution, "metadata": safe_metadata},
+                        out, protocol=pickle.HIGHEST_PROTOCOL)
+        tmp.replace(path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def do_solve(args: argparse.Namespace) -> int:
-    loaded = load_project(args.prjpcb, pcbdoc_selector=args.pcbdoc)
+    loaded = load_project(args.prjpcb, pcbdoc_selector=args.pcbdoc,
+                          pdn_json=getattr(args, "pdn_json", None),
+                          pdn_corner=getattr(args, "pdn_corner", "typ"),
+                          variant=getattr(args, "variant", None))
     solution, metadata = _solve_loaded(loaded, args)
     # ``mesh_failed``, not the records list: a failure whose geometry was too
     # degenerate to record leaves the list empty, and testing that would pickle
@@ -1269,7 +1957,7 @@ def do_solve(args: argparse.Namespace) -> int:
             print("Meshing failed; the offending copper could not be "
                   "localised.", file=sys.stderr)
         print(
-            "Meshing failed — solution not written. "
+            "Meshing failed - solution not written. "
             "Open the project with `gui` to inspect the bad copper.",
             file=sys.stderr,
         )
@@ -1300,7 +1988,7 @@ def do_gui(args: argparse.Namespace) -> int:
     failure stub, caches).
 
     Respects the persisted "Solve automatically on Altium import" preference
-    — when that is off, the design opens as a stub without meshing (same as
+    - when that is off, the design opens as a stub without meshing (same as
     File > Import). ``--no-cache`` maps to Import (Clean).
 
     PcbDoc selection stays non-interactive (first board, or ``--pcbdoc``) so
@@ -1312,7 +2000,7 @@ def do_gui(args: argparse.Namespace) -> int:
         return 2
     from fypa import altium_viewer
 
-    # Always resolve silently — never open the multi-PcbDoc GUI picker.
+    # Always resolve silently - never open the multi-PcbDoc GUI picker.
     pcbdoc_path = _resolve_pcbdoc(
         args.prjpcb, getattr(args, "pcbdoc", None),
     )
@@ -1326,6 +2014,10 @@ def do_gui(args: argparse.Namespace) -> int:
         # counterpart was passed; the launcher then uses the persisted
         # Settings-tab preference (same as File > Import).
         "adaptive_regulator_gain": adaptive,
+        "pdn_json": getattr(args, "pdn_json", None),
+        "pdn_corner": getattr(args, "pdn_corner", "typ"),
+        # None = follow Altium; "" = --no-variant; else --variant NAME.
+        "variant": getattr(args, "variant", None),
     }
     # Only override Settings-tab mesh values when the user passed the flags.
     if getattr(args, "mesh_angle", None) is not None:
@@ -1363,7 +2055,7 @@ def do_gerber_gui(args: argparse.Namespace) -> int:
 
 def do_paraview(args: argparse.Namespace) -> int:
     try:
-        import lxml.etree  # noqa: F401 — ensure the export dep is present
+        import lxml.etree  # noqa: F401 - ensure the export dep is present
     except ImportError as e:
         print(f"`paraview` needs the `lxml` package: {e}", file=sys.stderr)
         return 2
@@ -1373,10 +2065,14 @@ def do_paraview(args: argparse.Namespace) -> int:
     # longer built by the solver). ``lean_ify=True`` normalises both current
     # lean pickles and legacy padne pickles to that form. This is the same
     # writer File > Export > ParaView uses, so CLI and GUI output match.
+    from fypa.altium_geometry import solve_copper_conductivity
     from fypa.paraview_export import export_lean_solution
-    solution, _ = _load_solution_pickle(args.solution, lean_ify=True)
+    solution, metadata = _load_solution_pickle(args.solution, lean_ify=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    n_files = export_lean_solution(solution, args.output_dir)
+    n_files = export_lean_solution(
+        solution, args.output_dir,
+        copper_conductivity=solve_copper_conductivity(metadata),
+        metadata=metadata)
     print(f"ParaView export complete: {n_files} file(s) in {args.output_dir}")
     return 0
 
@@ -1391,12 +2087,12 @@ def do_report(args: argparse.Namespace) -> int:
         return 2
     settings = ReportSettings(
         via_limit_a=args.via_limit, margin_warn_pct=args.margin_warn_pct,
-        drop_budget_pct=args.drop_budget_pct, j_limit_a_per_mm=args.j_limit,
+        drop_budget_pct=args.drop_budget_pct, j_limit_a_per_mm2=args.j_limit,
         detail=args.detail, author=args.author, revision=args.revision)
     report = build_report(
         solution, metadata, settings,
         decoupling_note="Capacitor and impedance analysis runs in the viewer "
-                        "(File > Export > Report…), not from the command "
+                        "(Reports > Generate Report…), not from the command "
                         "line.")
     written = write_report(report, args.output, args.format,
                            json_sidecar=args.json)
@@ -1428,7 +2124,7 @@ def main(argv: list[str] | None = None) -> int:
     _force_utf8_console()
     parser = _build_parser()
     if argv is None and len(sys.argv) == 1:
-        # No arguments — open the empty viewer launcher so the user can
+        # No arguments - open the empty viewer launcher so the user can
         # pick a .PrjPcb (or .pkl) from the File menu.
         _setup_logging(False)
         if not _require_pyside6("gui"):
@@ -1437,7 +2133,53 @@ def main(argv: list[str] | None = None) -> int:
         return altium_viewer.main(None) or 0
     args = parser.parse_args(argv)
     _setup_logging(args.debug)
+    # A KiCad design is keyed by its board everywhere (caches, recents, the
+    # .fypa), so a picked .kicad_pro becomes the .kicad_pcb beside it.
+    prj = getattr(args, "prjpcb", None)
+    if isinstance(prj, Path) and prj.suffix.lower() == ".kicad_pro":
+        args.prjpcb = prj.with_suffix(".kicad_pcb")
+    if isinstance(prj, Path):
+        _warn_if_board_only(args)
     return _DISPATCH[args.command](args)
+
+
+def _warn_if_board_only(args: argparse.Namespace) -> None:
+    """A lone .PcbDoc on the command line: say what that leaves out (the GUI
+    asks; the command line never blocks, so it logs) and name the project
+    beside it when there is one. A KiCad board with no .kicad_sch beside it
+    gets its own, shorter warning."""
+    from fypa.design_source import (BOARD_ONLY_MISSING, BOARD_ONLY_STILL_READ,
+                                    KICAD_NO_SCHEMATIC_MISSING,
+                                    KICAD_NO_SCHEMATIC_STILL_READ,
+                                    find_owning_project, is_board_only_path,
+                                    is_kicad_without_schematic,
+                                    kicad_schematic_path)
+    log = logging.getLogger(__name__)
+    if is_kicad_without_schematic(args.prjpcb):
+        sch = kicad_schematic_path(args.prjpcb).name
+        lines = [f"No schematic: {sch} is not beside {args.prjpcb.name}, so "
+                 "the board is read on its own.", "  Not available:"]
+        lines += [f"    - {head}: {body}"
+                  for head, body in KICAD_NO_SCHEMATIC_MISSING]
+        lines.append(f"  {KICAD_NO_SCHEMATIC_STILL_READ}")
+        log.warning("\n".join(lines))
+        return
+    if not is_board_only_path(args.prjpcb):
+        return
+    if getattr(args, "pcbdoc", None):
+        log.warning("--pcbdoc is ignored: %s is the board itself.",
+                    args.prjpcb.name)
+        args.pcbdoc = None
+    owner = find_owning_project(args.prjpcb)
+    lines = [f"Board only: {args.prjpcb.name} is loaded without its .PrjPcb, so "
+             "it has no schematic."]
+    if owner is not None:
+        lines.append(f"  It belongs to {owner} - pass that instead to read the "
+                     "schematic PDN parameters and variants.")
+    lines.append("  Not available:")
+    lines += [f"    - {head}: {body}" for head, body in BOARD_ONLY_MISSING]
+    lines.append(f"  {BOARD_ONLY_STILL_READ}")
+    log.warning("\n".join(lines))
 
 
 if __name__ == "__main__":
@@ -1445,7 +2187,7 @@ if __name__ == "__main__":
     # pdnsolver runs the mesher in a ProcessPoolExecutor; on Windows the
     # workers re-launch the same .exe under the 'spawn' start method, and
     # without freeze_support() each child would re-enter main() instead
-    # of the worker bootstrap — infinite-loop GUI spawn. No-op in dev
+    # of the worker bootstrap - infinite-loop GUI spawn. No-op in dev
     # (uses Python interpreter directly), no-op on POSIX.
     import multiprocessing
     multiprocessing.freeze_support()

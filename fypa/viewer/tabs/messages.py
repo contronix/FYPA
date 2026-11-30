@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
+
 from fypa import log_buffer
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -28,7 +30,7 @@ class _MessagesSortItem(QTableWidgetItem):
     internally (Qt source: ``role = (role == Qt::EditRole ? Qt::DisplayRole
     : role)`` inside ``setData``), so the usual pattern of
     ``setData(Qt.EditRole, sort_key)`` overwrites the cell's display text
-    with the sort key — fine when the sort key happens to be the value
+    with the sort key - fine when the sort key happens to be the value
     you wanted to show, but in the Messages tab we need the cell to show
     an emoji or a formatted timestamp while still sorting by an int level
     or a float epoch.
@@ -56,13 +58,13 @@ class _MessagesTabMixin:
 
     # --- Messages tab ------------------------------------------------------
 
-    # Columns of the Messages-tab table. (display label, numeric?) — the
+    # Columns of the Messages-tab table. (display label, numeric?) - the
     # numeric flag is informational; sort keys are carried on the cell's
     # Qt.UserRole via :class:`_MessagesSortItem` so the Time column sorts
     # by epoch and the Level column by logging level number rather than
     # by the displayed string. (Setting Qt.EditRole on a QTableWidgetItem
-    # would clobber the DisplayRole text — Qt aliases EditRole to
-    # DisplayRole for this class — which is why we don't go that route.)
+    # would clobber the DisplayRole text - Qt aliases EditRole to
+    # DisplayRole for this class - which is why we don't go that route.)
     _MESSAGES_TABLE_COLUMNS: tuple[tuple[str, bool], ...] = (
         ("Time",    True),
         ("Level",   True),
@@ -99,7 +101,7 @@ class _MessagesTabMixin:
         return "🐛"
 
     def _build_messages_tab(self) -> QWidget:
-        """Build the Messages tab — a sortable, filterable table of every
+        """Build the Messages tab - a sortable, filterable table of every
         log record captured since the process started (see
         :mod:`fypa.log_buffer`). Errors, warnings, and info messages are
         all routed here so the user can audit what the loader / solver /
@@ -112,7 +114,7 @@ class _MessagesTabMixin:
         outer = QVBoxLayout(widget)
         outer.setContentsMargins(8, 8, 8, 8)
 
-        # Filter bar — one checkbox per level, plus an Auto-scroll toggle
+        # Filter bar - one checkbox per level, plus an Auto-scroll toggle
         # and a Clear button. The Clear button drops every buffered
         # record (process-wide) so the table reflects the current state
         # rather than the cumulative session log.
@@ -166,7 +168,7 @@ class _MessagesTabMixin:
         header = self.messages_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.Interactive)
         header.setStretchLastSection(True)
-        # Theme-driven styling — matches the Nodes / Vias tables.
+        # Theme-driven styling - matches the Nodes / Vias tables.
         _t = _T()
         self.messages_table.setStyleSheet(
             f"QTableWidget {{ background-color: {_t['bg']}; color: {_t['fg']};"
@@ -176,6 +178,17 @@ class _MessagesTabMixin:
             f"                       padding: 4px; border: 1px solid {_t['border']}; }}"
             f"QTableWidget::item:selected {{ background-color: {_t['bg_selection']}; }}"
         )
+        # The Level cell is a glyph; export the level's name (its tooltip).
+        # The level boxes rebuild the table, so "full table" asks for every
+        # record to be put in for the length of the export.
+        from fypa.viewer.table_export import viewer_table_export
+        self.messages_export = viewer_table_export(
+            self, self.messages_table, "Messages",
+            cell_text={1: lambda item: item.toolTip()},
+            full_view=self._messages_all_levels,
+            full_count=log_buffer.count)
+        filter_row.insertWidget(filter_row.indexOf(clear_btn),
+                                self.messages_export.make_button())
         outer.addWidget(self.messages_table, 1)
 
         # Seed the table with everything already in the buffer (e.g. solve
@@ -188,7 +201,7 @@ class _MessagesTabMixin:
 
     def _install_messages_signaller(self) -> None:
         """Create the QObject bridge that re-emits log records on the GUI
-        thread. Idempotent — called both from :meth:`_install_messages_listener`
+        thread. Idempotent - called both from :meth:`_install_messages_listener`
         and during the theme-driven tab rebuild so a fresh tab inherits
         the existing buffer feed."""
         if getattr(self, "_messages_signaller", None) is not None:
@@ -207,7 +220,7 @@ class _MessagesTabMixin:
 
     def _install_messages_listener(self) -> None:
         """Register the per-viewer listener with the global log buffer.
-        Safe to call repeatedly — the buffer dedupes by callable identity."""
+        Safe to call repeatedly - the buffer dedupes by callable identity."""
         self._install_messages_signaller()
         signaller = self._messages_signaller
         if getattr(self, "_messages_listener", None) is None:
@@ -217,7 +230,7 @@ class _MessagesTabMixin:
                 try:
                     signaller.recordReady.emit(rec)
                 except RuntimeError:
-                    # Underlying QObject destroyed — listener is stale;
+                    # Underlying QObject destroyed - listener is stale;
                     # remove ourselves so the buffer stops calling us.
                     log_buffer.remove_listener(_listener)
             self._messages_listener = _listener
@@ -230,16 +243,21 @@ class _MessagesTabMixin:
         table = getattr(self, "messages_table", None)
         if table is None:
             return
+        # The buffer already holds anything queued for the next flush;
+        # adding those again would duplicate them.
+        self._messages_pending = []
         records = log_buffer.records()
         # Snapshot allowed levels from the checkboxes so the loop doesn't
         # re-check the widgets per row.
-        allowed = self._messages_allowed_levels()
+        # None = every record, whatever its level (a full-table export).
+        allowed = (None if getattr(self, "_messages_show_all", False)
+                   else self._messages_allowed_levels())
 
         table.setSortingEnabled(False)
         table.setRowCount(0)
         visible = 0
         for rec in records:
-            if rec.level not in allowed:
+            if allowed is not None and rec.level not in allowed:
                 continue
             row = table.rowCount()
             table.setRowCount(row + 1)
@@ -257,42 +275,76 @@ class _MessagesTabMixin:
         table.resizeColumnToContents(2)
         self._update_messages_summary(visible, len(records))
 
+    @contextmanager
+    def _messages_all_levels(self):
+        """Every buffered record in the table, level boxes ignored, until
+        the block ends - what a full-table export reads."""
+        self._messages_show_all = True
+        self._populate_messages_table()
+        try:
+            yield
+        finally:
+            self._messages_show_all = False
+            self._populate_messages_table()
+
+    # Records arriving within this window are added to the table together.
+    _MESSAGES_FLUSH_MS: int = 150
+
     def _on_messages_record(self, rec: log_buffer.MessageRecord) -> None:
-        """Slot for the signaller — runs on the GUI thread thanks to the
-        QueuedConnection. Appends one row (if the filter accepts it) and
-        updates the summary label."""
+        """Slot for the signaller - runs on the GUI thread thanks to the
+        QueuedConnection. Only queues the record; :meth:`_flush_messages`
+        adds the queued batch to the table shortly after.
+
+        Adding each record as it arrived re-sorted the whole table and
+        recounted every row per record - ~16 ms each on a table of a few
+        thousand rows. A solve logs hundreds of records, and that GUI work
+        held the GIL against the solve worker: a Solve's annotation
+        warnings alone took 4 s to log instead of 30 ms.
+        """
+        pending = getattr(self, "_messages_pending", None)
+        if pending is None:
+            pending = self._messages_pending = []
+        pending.append(rec)
+        timer = getattr(self, "_messages_flush_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(self._MESSAGES_FLUSH_MS)
+            timer.timeout.connect(self._flush_messages)
+            self._messages_flush_timer = timer
+        if not timer.isActive():
+            timer.start()
+
+    def _flush_messages(self) -> None:
+        """Add every queued record to the table in one pass: one sort, one
+        visible-row count, one summary update per batch."""
+        pending = getattr(self, "_messages_pending", None) or []
+        self._messages_pending = []
         table = getattr(self, "messages_table", None)
-        if table is None:
+        if table is None or not pending:
             return
-        total = len(log_buffer.records())
         allowed = self._messages_allowed_levels()
-        if rec.level in allowed:
+        shown = [r for r in pending if r.level in allowed]
+        if shown:
             table.setSortingEnabled(False)
-            row = table.rowCount()
-            table.setRowCount(row + 1)
-            self._fill_messages_row(row, rec)
+            start = table.rowCount()
+            table.setRowCount(start + len(shown))
+            for i, rec in enumerate(shown):
+                self._fill_messages_row(start + i, rec)
             table.setSortingEnabled(True)
-            # Preserve the user's chosen sort order by re-sorting after
-            # the append. Without this, the new row stays at the bottom
-            # regardless of the current sort column.
+            # Preserve the user's chosen sort order: without a re-sort the
+            # new rows stay at the bottom whatever the sort column.
             header = table.horizontalHeader()
             table.sortByColumn(header.sortIndicatorSection(),
                                header.sortIndicatorOrder())
             if (getattr(self, "_messages_autoscroll_box", None) is not None
                     and self._messages_autoscroll_box.isChecked()):
                 table.scrollToBottom()
-            visible = sum(
-                1 for r in range(table.rowCount())
-                if not table.isRowHidden(r)
-            )
-            self._update_messages_summary(visible, total)
-        else:
-            # Record didn't pass the filter — only the totals change.
-            visible = sum(
-                1 for r in range(table.rowCount())
-                if not table.isRowHidden(r)
-            )
-            self._update_messages_summary(visible, total)
+        visible = sum(
+            1 for r in range(table.rowCount())
+            if not table.isRowHidden(r)
+        )
+        self._update_messages_summary(visible, log_buffer.count())
 
     def _fill_messages_row(self, row: int,
                            rec: log_buffer.MessageRecord) -> None:
@@ -300,7 +352,7 @@ class _MessagesTabMixin:
         Adds per-level colour to the Level cell so errors/warnings pop
         without needing to read the column text."""
         _t = _T()
-        # Time cell — displays the full local-time stamp, but sort key
+        # Time cell - displays the full local-time stamp, but sort key
         # is the raw epoch so a roll past midnight (or a re-ordering
         # after Clear) still sorts chronologically. Sort key lives on
         # UserRole rather than EditRole because QTableWidgetItem aliases
@@ -313,7 +365,7 @@ class _MessagesTabMixin:
 
         level_item = _MessagesSortItem(self._messages_level_glyph(rec.level))
         # Numeric sort key so ERROR sits above WARNING above INFO when
-        # the column is sorted descending — without it the alphabetical
+        # the column is sorted descending - without it the alphabetical
         # order of the emoji codepoints leaks through. See the
         # _MessagesSortItem docstring for the EditRole-vs-DisplayRole
         # trap that motivates using UserRole here.
@@ -355,7 +407,7 @@ class _MessagesTabMixin:
     def _apply_messages_filter(self, *_args) -> None:
         """Wholesale rebuild on filter change. The buffer is small
         (capped at 5 000 records), so a full rebuild stays well under
-        a frame — simpler than tracking per-row visibility deltas."""
+        a frame - simpler than tracking per-row visibility deltas."""
         self._populate_messages_table()
 
     def _on_messages_clear(self) -> None:
@@ -370,7 +422,7 @@ class _MessagesTabMixin:
         self._update_messages_summary(0, 0)
 
     def _update_messages_summary(self, visible: int, total: int) -> None:
-        """Footer counter — "N messages shown out of M total" — kept in
+        """Footer counter - "N messages shown out of M total" - kept in
         sync with the table state."""
         label = getattr(self, "messages_summary_label", None)
         if label is None:

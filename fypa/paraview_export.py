@@ -1,13 +1,13 @@
 """ParaView VTU export for the lean in-memory solution.
 
-The viewer holds a :class:`fypa.lean_solution.LeanSolution` — flat numpy
+The viewer holds a :class:`fypa.lean_solution.LeanSolution` - flat numpy
 arrays of per-vertex coordinates, per-vertex voltages, and per-triangle
 vertex indices. The upstream :mod:`pdnsolver.paraview` exporter walks
 padne's half-edge :class:`pdnsolver.mesh.Mesh`, which the lean format no
 longer carries, so File > Export > ParaView uses this writer instead.
 
 The output is the same VTK XML UnstructuredGrid format the CLI's
-``paraview`` subcommand produces — one ``.vtu`` per copper layer, with
+``paraview`` subcommand produces - one ``.vtu`` per copper layer, with
 per-vertex scalar fields for every viewer heatmap mode (voltage,
 voltage drop, current density, power density). Y is negated to match the
 orientation convention used by the upstream exporter so files from
@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 
+from fypa.altium_geometry import solve_copper_conductivity, stackup_layer_name
 from pdnsolver.vtu_fields import (
     VTK_HEADER_TYPE,
     global_voltage_max,
@@ -46,7 +47,7 @@ def _data_array(parent, data_type: str, values, *,
 
     The payload is base64 binary (``format="binary"``) rather than
     whitespace-separated decimal text: ~8x faster to serialise, roughly
-    half the bytes, and exact — Float64 values go out bit-for-bit instead
+    half the bytes, and exact - Float64 values go out bit-for-bit instead
     of through a ``repr()`` decimal round trip.
     """
     from lxml.etree import SubElement
@@ -137,7 +138,7 @@ def _write_vtu(root_children: list, out_path: Path) -> None:
 
 
 def _export_via_points(via_rows: list[dict], output_dir: Path) -> bool:
-    """Write ``vias.vtu`` — one vertex per via with ``via_current`` (A)."""
+    """Write ``vias.vtu`` - one vertex per via with ``via_current`` (A)."""
     from lxml.etree import Element, SubElement
 
     xs: list[float] = []
@@ -187,19 +188,32 @@ def export_lean_solution(
     *,
     via_rows: list[dict] | None = None,
     voltage_drop_reference: float | None = None,
+    voltage_drop_references: dict[int, float] | None = None,
+    copper_conductivity: float | None = None,
+    metadata: dict | None = None,
 ) -> int:
     """Write one ``.vtu`` per padne layer of ``solution`` into ``output_dir``.
 
     Each layer file carries per-vertex ``voltage``, ``voltage_drop``,
-    ``current_density`` and ``power_density`` arrays. When ``via_rows`` is
-    given, an extra ``vias.vtu`` point cloud is written.
+    ``current_density`` (A/mm²), ``sheet_current_density`` (A/mm) and
+    ``power_density`` arrays. When ``via_rows`` is given, an extra
+    ``vias.vtu`` point cloud is written.
 
-    ``voltage_drop`` is measured against ``voltage_drop_reference`` (pass the
-    viewer's drop reference so the export matches the interactive heatmap).
-    When unset it defaults to the global max potential across all layers — note
-    that on a multi-rail board this references every layer to the single
-    highest rail, so prefer passing the viewer reference when exporting a
-    specific rail.
+    ``copper_conductivity`` (S/mm) turns each layer's sheet conductance back
+    into its copper thickness for the A/mm² field; pass the solve's value
+    (:func:`fypa.altium_geometry.solve_copper_conductivity` of its metadata).
+    Unset, the current module value is used. Pass the solve's ``metadata``
+    as well and a layer with a per-layer resistivity override uses its own
+    conductivity instead; without it every layer uses
+    ``copper_conductivity``.
+
+    ``voltage_drop`` is measured per layer against
+    ``voltage_drop_references[layer index]`` - pass the viewer's per-rail
+    references so each rail reads its drop from its own source, as the
+    interactive heatmap does. A layer with no entry there is measured
+    against ``voltage_drop_reference``, which defaults to the global max
+    potential across all layers (on a multi-rail board that is the single
+    highest rail, so such a layer's drop is only meaningful on that rail).
 
     Returns the number of files written. Layers with no mesh components
     are skipped.
@@ -207,6 +221,11 @@ def export_lean_solution(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    if copper_conductivity is None:
+        copper_conductivity = solve_copper_conductivity(metadata)
+    layer_sigmas = (
+        (metadata or {}).get("physics_constants") or {}
+    ).get("layer_copper_conductivity_S_per_mm") or {}
     if voltage_drop_reference is None:
         all_pots = [
             pots
@@ -230,15 +249,21 @@ def export_lean_solution(
             pds_src if pds_src else [None] * len(layer_solution.vertex_xys),
         ))
         if not components:
-            log.warning("Skipping layer %r — no non-empty meshes", layer_name)
+            log.warning("Skipping layer %r - no non-empty meshes", layer_name)
             continue
 
+        layer_sigma = copper_conductivity
+        if stackup_layer_name(layer_name) in layer_sigmas:
+            layer_sigma = solve_copper_conductivity(metadata, layer_name)
+        layer_drop_reference = (voltage_drop_references or {}).get(
+            layer_idx, voltage_drop_reference)
         stem = sanitize_filename(layer_name, used_names)
         pieces = []
         for xys, tris, pots, pd in components:
             fields = per_vertex_fields(
                 tris, pots, pd, conductance,
-                voltage_drop_reference=voltage_drop_reference,
+                copper_conductivity=layer_sigma,
+                voltage_drop_reference=layer_drop_reference,
             )
             pieces.append(_write_piece(xys, tris, fields))
 

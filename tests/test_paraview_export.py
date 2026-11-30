@@ -1,4 +1,4 @@
-"""ParaView VTU export — scalar fields, vias, and voltage_drop reference."""
+"""ParaView VTU export - scalar fields, vias, and voltage_drop reference."""
 from __future__ import annotations
 
 import base64
@@ -47,7 +47,7 @@ def _read_field(vtu_text: str, name: str) -> list[float]:
 
     The writers emit VTK's base64 ``binary`` encoding (an 8-char base64
     UInt32 byte-count header followed by the base64 payload, each block
-    encoded independently), which is both far faster to write and exact —
+    encoded independently), which is both far faster to write and exact -
     no decimal round trip. Plain ASCII arrays are still accepted so this
     helper keeps working against a hand-written or legacy file.
     """
@@ -91,6 +91,7 @@ class TestPerVertexFields:
             np.array([[0, 1, 2]], dtype=np.int32),
             np.array([3.3, 3.2, 3.1]),
             None, 58.0,
+            copper_conductivity=5.95e4,
             voltage_drop_reference=5.0,
         )
         assert np.allclose(fields["voltage_drop"], [-1.7, -1.8, -1.9])
@@ -103,6 +104,7 @@ class TestPerVertexFields:
             np.array([[0, 1, 2]], dtype=np.int32),
             np.array([5.0, 4.0, 3.0]),
             None, 58.0,
+            copper_conductivity=5.95e4,
         )
         assert np.allclose(fields["voltage_drop"], [0.0, -1.0, -2.0])
 
@@ -113,8 +115,8 @@ class TestExportLeanSolution:
         n = export_lean_solution(sol, tmp_path)
         assert n == 1
         text = (tmp_path / "Top.vtu").read_text()
-        for field in ("voltage", "voltage_drop",
-                      "current_density", "power_density"):
+        for field in ("voltage", "voltage_drop", "current_density",
+                      "sheet_current_density", "power_density"):
             assert f'Name="{field}"' in text
 
     def test_explicit_reference_matches_heatmap(self, tmp_path):
@@ -128,6 +130,21 @@ class TestExportLeanSolution:
         export_lean_solution(sol, tmp_path)  # reference unset -> global 5.0
         drop = _read_field((tmp_path / "L3.vtu").read_text(), "voltage_drop")
         assert np.allclose(drop, [-1.7, -1.8, -1.9])
+
+    def test_per_layer_references_measure_each_rail_from_its_own_source(
+            self, tmp_path):
+        sol = _solution(("L12", [12.0, 11.98, 11.95]),
+                        ("L1", [1.0, 0.99, 0.97]),
+                        ("Sig", [3.3, 3.2, 3.1]))
+        export_lean_solution(sol, tmp_path,
+                             voltage_drop_references={0: 12.0, 1: 1.0})
+        drop = _read_field((tmp_path / "L12.vtu").read_text(), "voltage_drop")
+        assert np.allclose(drop, [0.0, -0.02, -0.05])
+        drop = _read_field((tmp_path / "L1.vtu").read_text(), "voltage_drop")
+        assert np.allclose(drop, [0.0, -0.01, -0.03])
+        # A layer with no reference of its own falls back to the global max.
+        drop = _read_field((tmp_path / "Sig.vtu").read_text(), "voltage_drop")
+        assert np.allclose(drop, [-8.7, -8.8, -8.9])
 
     def test_via_rows_emit_vias_vtu(self, tmp_path):
         sol = _solution(("Top", [1.0, 0.9, 0.8]))

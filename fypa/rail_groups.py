@@ -1,4 +1,4 @@
-"""Rail grouping for PDN net names — shared by the viewer and topology schematic."""
+"""Rail grouping for PDN net names - shared by the viewer and topology schematic."""
 
 from __future__ import annotations
 
@@ -26,12 +26,12 @@ def compute_rail_groups(
 
     * **RESISTOR** directives bridge their two terminal nets → union them.
     * **SOURCE / SINK / REGULATOR** directives mark their terminal's
-      *named* net (the ``PDN_*_NET`` value) as a "primary candidate" —
+      *named* net (the ``PDN_*_NET`` value) as a "primary candidate" -
       any group containing a primary is a rail worth showing in the
       dropdown; groups that don't (signal nets, unused bridges) are
       dropped.
 
-    The group's **display name** is a primary in it — i.e. a net a
+    The group's **display name** is a primary in it - i.e. a net a
     directive explicitly named, never a net that was only pulled into
     the group by a SERIES bridge. So a sink whose ``PDN_N_NET = GND``
     resolved (via the bridge) onto ``+DM_SW1`` still gives a rail named
@@ -174,11 +174,11 @@ def resistor_bridge_pairs(directive: dict) -> list[tuple[str, str]]:
 
     The one place that reads a SERIES part's terminals: the rail grouper
     (union), the rail-tree adjacency (edge) and the editor-SERIES dedupe
-    (key) all call this, so a change to how terminals are read — a terminal
-    with no resolved pins, a three-terminal part — cannot leave the three
+    (key) all call this, so a change to how terminals are read - a terminal
+    with no resolved pins, a three-terminal part - cannot leave the three
     disagreeing about which nets are bridged.
     """
-    if directive.get("role") != "RESISTOR":
+    if directive.get("role") != "RESISTOR" or directive.get("is_open"):
         return []
     terms = directive.get("terminals") or {}
     nets_per_term: list[set[str]] = []
@@ -211,7 +211,7 @@ def merge_rail_tree_metadata(
     aliases off directives of *every* role. Dropping the others made the
     pending tree nest differently from the solved one built straight from
     ``metadata``, so a subnet reachable only through such an alias jumped
-    levels the moment the user pressed Resolve.
+    levels the moment the user pressed Solve.
     """
     meta = dict(metadata) if isinstance(metadata, dict) else {}
     directives = list(meta.get("directives") or [])
@@ -319,7 +319,7 @@ def _spanning_tree_from_primary(
 
     Walks SERIES and alias edges. Any remaining connected components (nets
     with no path to the primary) are attached under the primary as their
-    own BFS subtrees — not flattened — so SERIES chains among orphans keep
+    own BFS subtrees - not flattened - so SERIES chains among orphans keep
     their nesting.
     """
     member_set = set(members)
@@ -390,6 +390,36 @@ def build_rail_trees(
         primary: _spanning_tree_from_primary(primary, members, adj)
         for primary, members in rail_to_members.items()
     }
+
+
+def attach_merged_children(
+    trees: dict[str, RailTreeNode],
+    children_by_net: dict[str, list[str]],
+) -> dict[str, RailTreeNode]:
+    """Hang each net's shorted (merged-away) nets under it as leaf nodes.
+
+    The low-Ω merge folds those nets into their survivor before the solve,
+    so they have no copper or eye of their own in ``rail_to_members``; the
+    Rails control shows them as switchable sections of the survivor. They
+    follow the node's SERIES children. A net already in the tree is never
+    added twice.
+    """
+    if not children_by_net:
+        return dict(trees)
+
+    def _rebuild(node: RailTreeNode, seen: set[str]) -> RailTreeNode:
+        kids = [_rebuild(c, seen) for c in node.children]
+        for extra in children_by_net.get(node.name, ()):
+            if extra not in seen:
+                seen.add(extra)
+                kids.append(RailTreeNode(name=extra))
+        return RailTreeNode(name=node.name, children=tuple(kids))
+
+    out: dict[str, RailTreeNode] = {}
+    for rail, tree in trees.items():
+        seen = {name for name, _d in flatten_rail_tree(tree)}
+        out[rail] = _rebuild(tree, seen)
+    return out
 
 
 def visible_rail_tree_rows(
@@ -490,14 +520,14 @@ def rail_tree_node_partial_flags(
     """Map each tree net to whether its eye should show the partial badge.
 
     A node is partial when any SERIES descendant's visibility differs from
-    its own — "my state does not describe this whole branch". That covers
+    its own - "my state does not describe this whole branch". That covers
     both mixed descendants and the node being hidden while descendants are
     drawn, and it stays purely informational: the badge never changes what a
     click does (plain click toggles this net, Ctrl+Click the branch), so
     there is no state it can trap the user in.
 
     Leaves, and nodes with no eye of their own, are always False. Single-pass
-    post-order — O(n).
+    post-order - O(n).
     """
     flags: dict[str, bool] = {}
     if root is None:
@@ -528,16 +558,13 @@ def resolve_rail_member_nets(
     rail_names: list[str],
     rail_to_members: dict[str, list[str]],
     subnet_visible: dict[str, dict[str, bool]] | None = None,
-    *,
-    rail_only: bool = False,
 ) -> list[str]:
     """Resolve visible rail names to the net names whose copper should draw.
 
     When ``subnet_visible`` is provided for a multi-net rail, only member nets
     marked visible are included. Members omitted from the per-rail map default
     to visible (so a partial map does not silently hide nets). Single-net
-    rails ignore ``subnet_visible`` entirely. ``rail_only`` further restricts
-    to each rail's primary name.
+    rails ignore ``subnet_visible`` entirely.
     """
     if not rail_names:
         return []
@@ -550,8 +577,6 @@ def resolve_rail_member_nets(
             picks = [n for n in full if subnets.get(n, True)]
         else:
             picks = list(full)
-        if rail_only:
-            picks = [rail_name] if rail_name in picks else []
         for net in picks:
             if net not in seen:
                 seen.add(net)

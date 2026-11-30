@@ -5,7 +5,7 @@ This is the high-performance replacement for the pyqtgraph
 rasterising the mesh to a CPU RGBA texture and uploading it every time
 the user zooms, the triangle mesh lives in a GPU vertex buffer and the
 fragment shader interpolates the colour per pixel using a 1-D colormap
-LUT texture. Pan and zoom become single matrix updates — no resampling,
+LUT texture. Pan and zoom become single matrix updates - no resampling,
 always pixel-sharp at any zoom level.
 
 Public API
@@ -13,42 +13,44 @@ Public API
 Construction: ``GLMeshViewer(parent=None)``.
 
 Data flow:
-* :meth:`set_mesh(xs, ys, tris)` — upload vertex positions + triangle
+* :meth:`set_mesh(xs, ys, tris)` - upload vertex positions + triangle
   indices once per (layer, rail, rail-only) change.
-* :meth:`set_values(values)` — push per-vertex scalar values for the
+* :meth:`set_values(values)` - push per-vertex scalar values for the
   current mode. Cheap (one buffer upload).
-* :meth:`set_levels(vmin, vmax)` — update colormap window. Free (one
-  uniform update — no GPU work until next paint).
-* :meth:`set_colormap(lut_rgba_256)` — change the colour ramp. Rare.
+* :meth:`set_levels(vmin, vmax)` - update colormap window. Free (one
+  uniform update - no GPU work until next paint).
+* :meth:`set_colormap(lut_rgba_256)` - change the colour ramp. Rare.
 
 View interaction:
-* :meth:`fit_to_data()` — reset view so the data fills the widget.
-* :meth:`set_view_center_scale(cx, cy, mm_per_pixel)` — explicit view.
-* :meth:`view_range()` — current visible mm rectangle.
+* :meth:`fit_to_data()` - reset view so the data fills the widget.
+* :meth:`set_view_center_scale(cx, cy, mm_per_pixel)` - explicit view.
+* :meth:`view_range()` - current visible mm rectangle.
 
 Signals:
-* :attr:`viewChanged` — emitted on pan / zoom / resize.
-* :attr:`mouseHoveredAt(world_x, world_y, inside)` — every mouse move.
+* :attr:`viewChanged` - emitted on pan / zoom / resize.
+* :attr:`mouseHoveredAt(world_x, world_y, inside)` - every mouse move.
 
 Overlays (drawn via :class:`QPainter` inside ``paintGL``):
-* :meth:`set_overlay_top_left(text_html)` — title chip top-left corner.
-* :meth:`set_overlay_top_right(text_html)` — legend top-right corner.
-* :meth:`set_markers(list_of_marker_groups)` — scatter overlays.
+* :meth:`set_overlay_top_left(text_html)` - title chip top-left corner.
+* :meth:`set_overlay_top_right(text_html)` - legend top-right corner.
+* :meth:`set_markers(list_of_marker_groups)` - scatter overlays.
 
 Vector-field arrows (drawn via the line shader, in world space):
-* :meth:`set_arrows(positions, color)` — push GL_LINES vertices that
+* :meth:`set_arrows(positions, color)` - push GL_LINES vertices that
   encode arrow shafts + arrowheads.
 * :meth:`clear_arrows()`.
 """
 from __future__ import annotations
 
+import ctypes
+import logging
 import math
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from OpenGL import GL
-from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QElapsedTimer, QEvent, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -57,6 +59,7 @@ from PySide6.QtGui import (
     QFontMetricsF,
     QMatrix4x4,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
@@ -88,13 +91,26 @@ layout(location = 2) in float a_alpha;
 layout(location = 3) in float a_neutral;
 uniform mat4 u_mvp;
 uniform vec2 u_levels;
+// Relief view: each vertex is lifted by u_relief * (its normalised value),
+// so the copper becomes a height field whose height matches the colour bar
+// (a value clamped at the scale's Min / Max clamps the height too).
+// u_relief is in pre-exaggeration world z; 0 leaves the mesh flat.
+uniform float u_relief;
+// "Ignoring layers" relief: every layer plane is squashed toward u_z_pivot
+// (the top copper layer) by u_z_scale, so height comes from the value alone;
+// the tiny residual keeps stack order as a tie-break between layers at the
+// same value. u_z_scale = 1 leaves layer positions untouched.
+uniform float u_z_pivot;
+uniform float u_z_scale;
 out float v_norm;
 out float v_alpha;
 out float v_neutral;
 void main() {
-    gl_Position = u_mvp * vec4(a_position, 1.0);
     float span = max(u_levels.y - u_levels.x, 1e-30);
     v_norm = clamp((a_value - u_levels.x) / span, 0.0, 1.0);
+    vec3 p = a_position;
+    p.z = u_z_pivot + u_z_scale * (p.z - u_z_pivot) + u_relief * v_norm;
+    gl_Position = u_mvp * vec4(p, 1.0);
     v_alpha = a_alpha;
     v_neutral = a_neutral;
 }
@@ -112,12 +128,19 @@ in float v_norm;
 in float v_alpha;
 in float v_neutral;
 uniform sampler1D u_cmap;
+// 0: every fragment (the normal scene pass). 1: opaque copper only (the
+// marker layer's occluder depth). 2: see-through copper only, premultiplied
+// (laid over the markers it sits above - see _render_marker_layer).
+uniform int u_alpha_pass;
 out vec4 frag_color;
 const vec3 NO_CURRENT_GREY = vec3(0.376, 0.376, 0.376);
 void main() {
+    if (u_alpha_pass == 1 && v_alpha < 0.999) discard;
+    if (u_alpha_pass == 2 && v_alpha >= 0.999) discard;
     vec4 c = texture(u_cmap, v_norm);
     vec3 rgb = mix(c.rgb, NO_CURRENT_GREY, clamp(v_neutral, 0.0, 1.0));
     frag_color = vec4(rgb, c.a * v_alpha);
+    if (u_alpha_pass == 2) frag_color.rgb *= frag_color.a;
 }
 """
 
@@ -145,7 +168,7 @@ void main() {
 }
 """
 
-# Flat-colour overlay shader — same MVP-only transform as the line shader
+# Flat-colour overlay shader - same MVP-only transform as the line shader
 # but the per-vertex colour carries a fourth alpha channel so Board
 # Features / per-layer all-copper rows can be drawn with partial
 # transparency without affecting any of the other line-shader batches.
@@ -170,20 +193,61 @@ void main() {
 }
 """
 
+# Per-layer copper shader. Each physical layer's all-copper geometry lives in
+# its own vertex buffer of bare xy positions; the layer's z, colour and
+# transparency are uniforms. Showing or hiding a layer is then just drawing or
+# skipping its buffer, and recolouring / dimming / fading it changes two
+# uniforms - nothing is rebuilt or re-uploaded.
+_COPPER_VERTEX_SHADER_SRC = """
+#version 330 core
+layout(location = 0) in vec2 a_xy;
+uniform mat4 u_mvp;
+uniform float u_z;
+void main() {
+    gl_Position = u_mvp * vec4(a_xy, u_z, 1.0);
+}
+"""
+
+_COPPER_FRAGMENT_SHADER_SRC = """
+#version 330 core
+uniform vec4 u_color;
+out vec4 frag_color;
+void main() {
+    frag_color = u_color;
+}
+"""
+
 # Thick-line shader for the layer / pad / stub outline batch. The vertex
 # stage just MVP-transforms (same inputs as the flat line shader); the
 # geometry stage widens each GL_LINES segment into a screen-space quad of
 # constant pixel width. glLineWidth past 1.0 is rejected on Core profile
-# drivers, so the width has to be real geometry — and doing it per-segment
+# drivers, so the width has to be real geometry - and doing it per-segment
 # in clip space keeps it a constant pixel width at any zoom.
+#
+# Relief view: the outlines follow the lifted copper with the same mapping as
+# the mesh vertex shader. a_relief = (value, weight): ``value`` is in the
+# same (gl-scaled) space as the mesh values and ``weight`` is 1 for an
+# outline of solved copper, 0 for one that must stay flat (stub copper).
+# The pivot / scale squash of the ignoring-layers relief applies to every
+# vertex (identity otherwise), so flat outlines still land on the base.
 _THICK_LINE_VERTEX_SHADER_SRC = """
 #version 330 core
 layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec3 a_color;
+layout(location = 2) in vec2 a_relief;
 uniform mat4 u_mvp;
+uniform vec2 u_levels;
+uniform float u_relief;
+uniform float u_z_pivot;
+uniform float u_z_scale;
 out vec3 v_color;
 void main() {
-    gl_Position = u_mvp * vec4(a_position, 1.0);
+    float span = max(u_levels.y - u_levels.x, 1e-30);
+    float t = clamp((a_relief.x - u_levels.x) / span, 0.0, 1.0);
+    vec3 p = a_position;
+    p.z = u_z_pivot + u_z_scale * (p.z - u_z_pivot)
+          + u_relief * t * a_relief.y;
+    gl_Position = u_mvp * vec4(p, 1.0);
     v_color = a_color;
 }
 """
@@ -230,8 +294,8 @@ void main() {
 """
 
 # Fullscreen-pass shader for the supersampling (SSAA) downsample. A single
-# clip-space-covering triangle is generated from gl_VertexID alone — no VBO
-# needed — and the fragment shader samples the resolved oversize colour
+# clip-space-covering triangle is generated from gl_VertexID alone - no VBO
+# needed - and the fragment shader samples the resolved oversize colour
 # buffer through hardware LINEAR filtering. At the fixed 2:1 ratio that
 # averages each 2x2 source block, i.e. an exact box downsample.
 _SS_BLIT_VERTEX_SHADER_SRC = """
@@ -255,7 +319,7 @@ void main() {
 """
 
 
-# Viewport background (clear) colour when editor mode is active — a light
+# Viewport background (clear) colour when editor mode is active - a light
 # bluish tone so it's unmistakable which mode the user is in. Coder-tunable:
 # any "#rrggbb" hex string. Viewer mode keeps the dark substrate below.
 _EDITOR_BG_HEX = "#272735"
@@ -270,7 +334,7 @@ _EDITOR_SELECTION_BOX_PX = 2.0 #3.6
 # Width (device px) of the layer / pad / stub outline overlay. glLineWidth
 # past 1.0 raises GL_INVALID_VALUE on Core profile drivers, so the width
 # is produced by the thick-line geometry shader, which expands each
-# GL_LINES segment into a screen-space quad of this constant pixel width —
+# GL_LINES segment into a screen-space quad of this constant pixel width -
 # uniform at every zoom (a world-space ribbon would turn finely
 # tessellated copper outlines spiky). Coder-tunable.
 _OUTLINE_WIDTH_PX = 2.0
@@ -346,7 +410,7 @@ def _windows_arrow_image(px: int):
             return None
         try:
             if not ii.hbmColor:
-                return None  # monochrome scheme — use the drawn arrow
+                return None  # monochrome scheme - use the drawn arrow
             hdr = BITMAPINFOHEADER()
             hdr.biSize = ctypes.sizeof(hdr)
             hdc = user32.GetDC(None)
@@ -365,7 +429,7 @@ def _windows_arrow_image(px: int):
             finally:
                 user32.ReleaseDC(None, hdc)
             if not any(buf[3::4]):
-                return None  # colour cursor without alpha — rare; fall back
+                return None  # colour cursor without alpha - rare; fall back
             # BGRA bytes == QImage.Format_ARGB32 on little-endian.
             img = QImage(bytes(buf), w, h, w * 4,
                          QImage.Format_ARGB32).copy()
@@ -378,7 +442,8 @@ def _windows_arrow_image(px: int):
         return None
 
 
-def _marker_drop_cursor(color: str, up: bool, dpr: float) -> QCursor:
+def _marker_drop_cursor(color: str, up: bool, dpr: float,
+                        via: bool = False) -> QCursor:
     """Arrow cursor badged with a small filled role triangle (up for
     SOURCE, down for SINK) below-right of the tip, so an armed free-marker
     drop reads at the pointer. The badge sits clear of the hotspot so it
@@ -390,10 +455,10 @@ def _marker_drop_cursor(color: str, up: bool, dpr: float) -> QCursor:
 
     Built at the platform pointer's *physical* size: Qt scales a cursor
     pixmap's logical size by the screen's ``dpr``, so the pixmap carries
-    that ratio to cancel it out — otherwise it comes out ``dpr`` times
+    that ratio to cancel it out - otherwise it comes out ``dpr`` times
     larger than the arrow it stands in for."""
     px = _system_cursor_px()
-    key = (color, up, round(dpr, 2), px)
+    key = (color, up, round(dpr, 2), px, via)
     cur = _MARKER_DROP_CURSOR_CACHE.get(key)
     if cur is not None:
         return cur
@@ -421,14 +486,22 @@ def _marker_drop_cursor(color: str, up: bool, dpr: float) -> QCursor:
         p.setPen(QPen(QColor("#000000"), 1.0))
         p.setBrush(QColor("#ffffff"))
         p.drawPolygon(QPolygonF(arrow))
-    # Role badge, the same red / blue triangle as the viewport buttons.
-    if up:
-        tri = [QPointF(18.5, 14), QPointF(25, 25), QPointF(12, 25)]
+    # Role badge, the same red / blue triangle as the viewport buttons -
+    # or, for a What-If via punch, a via: a ring around a dark drill.
+    if via:
+        p.setPen(QPen(QColor("#101010"), 1.2))
+        p.setBrush(QColor(color))
+        p.drawEllipse(QPointF(18.5, 20.0), 6.0, 6.0)
+        p.setBrush(QColor("#101010"))
+        p.drawEllipse(QPointF(18.5, 20.0), 2.4, 2.4)
     else:
-        tri = [QPointF(12, 14.5), QPointF(25, 14.5), QPointF(18.5, 25.5)]
-    p.setPen(QPen(QColor("#101010"), 1.2))
-    p.setBrush(QColor(color))
-    p.drawPolygon(QPolygonF(tri))
+        if up:
+            tri = [QPointF(18.5, 14), QPointF(25, 25), QPointF(12, 25)]
+        else:
+            tri = [QPointF(12, 14.5), QPointF(25, 14.5), QPointF(18.5, 25.5)]
+        p.setPen(QPen(QColor("#101010"), 1.2))
+        p.setBrush(QColor(color))
+        p.drawPolygon(QPolygonF(tri))
     p.end()
     # Qt takes the hotspot in logical pixels and multiplies it by ``dpr``
     # on the way to the platform, so hand it the physical hotspot divided
@@ -446,7 +519,7 @@ class LegendRow:
     row is clicked; the host uses it to identify which marker group to
     toggle. ``glyph`` is the single-character symbol drawn in ``color``
     in the swatch column. ``hidden`` styles the row as "visibility off"
-    — a diagonal slash drawn across the row, matching the off-state of
+    - a diagonal slash drawn across the row, matching the off-state of
     the eye-icon toggle elsewhere in the UI.
     """
     key: str
@@ -458,14 +531,20 @@ class LegendRow:
 
 @dataclass
 class MarkerGroup:
-    """A batch of identically-styled markers — one per directive role.
+    """A batch of identically-styled markers - one per directive role.
 
     ``xs``/``ys`` are world-space (mm). ``color`` is the fill (HTML hex).
     ``symbol`` is one of ``"o"``, ``"s"``, ``"d"``, ``"star"``. ``size``
     is the diameter in pixels at any zoom level (pxMode-equivalent).
-    ``zs`` is the optional per-marker world-z (mm, pre-exaggeration);
-    only consulted in 3D mode — if None or omitted, every marker is
-    treated as z=0.
+    ``zs`` is the optional per-marker world-z (mm, pre-exaggeration) -
+    the z of the copper the marker sits on, as submitted to GL (so in 2D
+    the selected layer's lifted z). It places the marker in 3D and, unless
+    markers are set always on top, decides where copper drawn above hides
+    it (2D and 3D). If None or omitted, every marker is treated as z=0
+    for placement and the group is never hidden.
+
+    ``occludable`` set False keeps the group above everything even when
+    markers are not always on top (e.g. a jump-highlight ring).
 
     ``world_diameters_mm`` opts the marker into world-space sizing:
     when set, each marker's pixel diameter is
@@ -475,7 +554,7 @@ class MarkerGroup:
     zoom-out. ``size`` is ignored in that mode.
 
     ``ring_colors`` adds a second, outer outline per marker in the given
-    HTML colour — used to show the copper layer a source / sink / series
+    HTML colour - used to show the copper layer a source / sink / series
     marker sits on. It's one entry per marker (``None``/``""`` skips that
     marker's ring); the glyph is drawn ``ring_width`` px larger behind the
     normal marker so the layer colour reads as a band hugging its edge.
@@ -494,16 +573,236 @@ class MarkerGroup:
     ring_width: float = 0.0
     # Per-marker slot override: when set, entry ``i`` is the marker's
     # ``(length_mm, width_mm, rotation_deg, rounded)`` capsule (a slotted
-    # drill) — ``rounded`` picks an obround vs a square-cornered rectangle —
+    # drill) - ``rounded`` picks an obround vs a square-cornered rectangle -
     # or ``None`` to fall back to the normal symbol. The short axis (width)
     # is still floored at ``min_pixel_diameter`` so a tiny slot stays visible.
     world_obrounds: (list[tuple[float, float, float, bool] | None]
                      | None) = None
+    occludable: bool = True
+
+
+# GL marker pass. Each marker is one instance of a screen-facing quad
+# placed at its world point; the fragment shader shades the glyph from a
+# signed distance field (px, negative inside) with the same layering the
+# QPainter path used: layer-colour ring stroke, then the fill, then the
+# edge stroke centred on the outline (then the target's centre dot).
+#
+# Instance row layout (float32, _MARKER_STRIDE wide):
+#   0-2  world x, y, z (z = the marker's copper plane, pre-exaggeration)
+#   3-4  shape-centre offset from the projected point (logical px, y down)
+#   5    quad half-extent (logical px)    6  shape id    7  glyph radius r
+#   8-11 fill rgba   12-15 edge rgba   16-19 ring rgba
+#   20   edge half-width   21 ring width (0 = none)
+#   22-24 rect / capsule half-length, half-width, angle (rad, y-down)
+#   25   occludable (1 / 0)
+_MARKER_STRIDE = 26
+# (attribute location, component count, float offset)
+_MARKER_ATTRIBS = (
+    (0, 3, 0), (1, 2, 3), (2, 2, 5), (3, 1, 7), (4, 4, 8), (5, 4, 12),
+    (6, 4, 16), (7, 2, 20), (8, 4, 22),
+)
+_MARKER_SHAPES = {
+    "o": 0, "s": 1, "d": 2, "star": 3, "tri_up": 4, "tri_down": 5,
+    "_rect": 6, "_capsule": 7, "bolt": 8, "target": 9,
+}
+# Farthest the glyph reaches from its centre, in units of r (square
+# corners; the bolt's top corners sit at (+/-0.5, -1)).
+_MARKER_SHAPE_REACH = {1: 1.415, 8: 1.12}
+
+_MARKER_VERTEX_SHADER_SRC = """
+#version 330 core
+layout(location = 0) in vec3 a_world;
+layout(location = 1) in vec2 a_offset;
+layout(location = 2) in vec2 a_extent_shape;   // half-extent, shape id
+layout(location = 3) in float a_r;
+layout(location = 4) in vec4 a_fill;
+layout(location = 5) in vec4 a_edge;
+layout(location = 6) in vec4 a_ring;
+layout(location = 7) in vec2 a_widths;         // edge half-width, ring
+layout(location = 8) in vec4 a_params;         // hl, hw, angle, occludable
+uniform mat4 u_mvp;
+uniform vec2 u_viewport;                       // logical px
+out vec2 v_local;
+flat out vec3 v_world;
+flat out int v_shape;
+flat out float v_r;
+flat out vec4 v_fill;
+flat out vec4 v_edge;
+flat out vec4 v_ring;
+flat out vec2 v_widths;
+flat out vec4 v_params;
+void main() {
+    vec2 corner = vec2(float(gl_VertexID & 1),
+                       float((gl_VertexID >> 1) & 1)) * 2.0 - 1.0;
+    vec2 local = corner * a_extent_shape.x;
+    vec4 c = u_mvp * vec4(a_world, 1.0);
+    vec2 ndc = c.xy / c.w;
+    vec2 pix = local + a_offset;
+    ndc += vec2(pix.x, -pix.y) * 2.0 / u_viewport;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    v_local = local;
+    v_world = a_world;
+    v_shape = int(a_extent_shape.y + 0.5);
+    v_r = a_r;
+    v_fill = a_fill;
+    v_edge = a_edge;
+    v_ring = a_ring;
+    v_widths = a_widths;
+    v_params = a_params;
+}
+"""
+
+_MARKER_FRAGMENT_SHADER_SRC = """
+#version 330 core
+in vec2 v_local;
+flat in vec3 v_world;
+flat in int v_shape;
+flat in float v_r;
+flat in vec4 v_fill;
+flat in vec4 v_edge;
+flat in vec4 v_ring;
+flat in vec2 v_widths;
+flat in vec4 v_params;
+uniform mat4 u_mvp;
+uniform mat4 u_inv_mvp;
+uniform vec2 u_dev_viewport;   // device px of the target framebuffer
+uniform float u_px;            // device px per logical px
+uniform int u_occlude;
+uniform int u_persp;
+uniform float u_near;
+uniform float u_far;
+uniform float u_tol;
+out vec4 frag_color;
+
+const vec2 DIAMOND[4] = vec2[4](vec2(0.0, -1.0), vec2(1.0, 0.0),
+                                vec2(0.0, 1.0), vec2(-1.0, 0.0));
+const vec2 TRI_UP[3] = vec2[3](vec2(0.0, -1.0), vec2(0.866, 0.5),
+                               vec2(-0.866, 0.5));
+const vec2 TRI_DOWN[3] = vec2[3](vec2(0.0, 1.0), vec2(0.866, -0.5),
+                                 vec2(-0.866, -0.5));
+const vec2 BOLT[7] = vec2[7](vec2(-0.5, -1.0), vec2(-0.2, -0.2),
+                             vec2(0.1, -0.2), vec2(0.5, -1.0),
+                             vec2(0.2, 0.1), vec2(0.5, 0.1),
+                             vec2(-0.2, 1.0));
+
+vec2 vtx(int shape, int i) {
+    if (shape == 2) return DIAMOND[i];
+    if (shape == 4) return TRI_UP[i];
+    if (shape == 5) return TRI_DOWN[i];
+    if (shape == 8) return BOLT[i];
+    // 3: 5-pointed star, outer radius 1, inner 0.4, first point up.
+    float a = -1.5707963 + float(i) * 0.6283185;
+    float rad = (i % 2 == 0) ? 1.0 : 0.4;
+    return vec2(cos(a), sin(a)) * rad;
+}
+
+int vcount(int shape) {
+    if (shape == 2) return 4;
+    if (shape == 3) return 10;
+    if (shape == 8) return 7;
+    return 3;
+}
+
+// Signed distance to a simple (possibly concave) polygon - Inigo Quilez.
+float sd_polygon(int shape, vec2 p) {
+    int n = vcount(shape);
+    vec2 v0 = vtx(shape, 0);
+    float d = dot(p - v0, p - v0);
+    float s = 1.0;
+    int j = n - 1;
+    for (int i = 0; i < n; i++) {
+        vec2 vi = vtx(shape, i);
+        vec2 vj = vtx(shape, j);
+        vec2 e = vj - vi;
+        vec2 w = p - vi;
+        vec2 b = w - e * clamp(dot(w, e) / dot(e, e), 0.0, 1.0);
+        d = min(d, dot(b, b));
+        bvec3 c = bvec3(p.y >= vi.y, p.y < vj.y, e.x * w.y > e.y * w.x);
+        if (all(c) || all(not(c))) s = -s;
+        j = i;
+    }
+    return s * sqrt(d);
+}
+
+float sd_box(vec2 p, vec2 b) {
+    vec2 d = abs(p) - b;
+    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+}
+
+float glyph_sd(vec2 p) {
+    if (v_shape == 0 || v_shape == 9) return length(p) - v_r;
+    if (v_shape == 1) return sd_box(p, vec2(v_r));
+    if (v_shape == 6 || v_shape == 7) {
+        float ca = cos(v_params.z);
+        float sa = sin(v_params.z);
+        vec2 lp = vec2(ca * p.x + sa * p.y, -sa * p.x + ca * p.y);
+        if (v_shape == 6) return sd_box(lp, v_params.xy);
+        vec2 q = vec2(max(abs(lp.x) - (v_params.x - v_params.y), 0.0), lp.y);
+        return length(q) - v_params.y;
+    }
+    return sd_polygon(v_shape, p / max(v_r, 1e-6)) * v_r;
+}
+
+// Coverage of the inside of a boundary at signed distance x (logical px),
+// antialiased over one device pixel.
+float cov(float x) {
+    return clamp(0.5 - x * u_px, 0.0, 1.0);
+}
+
+vec4 over(vec4 dst, vec4 c, float a) {
+    float sa = c.a * a;
+    return vec4(c.rgb * sa + dst.rgb * (1.0 - sa), sa + dst.a * (1.0 - sa));
+}
+
+float marker_depth() {
+    if (u_occlude == 0 || v_params.w < 0.5) return 0.0;
+    vec3 p = v_world;
+    if (u_persp == 1) {
+        // Where this pixel's view ray meets the marker's copper plane, so
+        // the whole glyph lies on that plane: its own layer can't cut it
+        // at an oblique angle, copper above the plane still does.
+        vec2 ndc = gl_FragCoord.xy / u_dev_viewport * 2.0 - 1.0;
+        vec4 a = u_inv_mvp * vec4(ndc, -1.0, 1.0);
+        vec4 b = u_inv_mvp * vec4(ndc, 1.0, 1.0);
+        a /= a.w;
+        b /= b.w;
+        float dz = b.z - a.z;
+        if (abs(dz) > 1e-9) {
+            float t = (v_world.z - a.z) / dz;
+            if (t >= 0.0 && t <= 1.0) p = mix(a.xyz, b.xyz, t);
+        }
+    }
+    vec4 c = u_mvp * vec4(p, 1.0);
+    float ndc_z;
+    if (u_persp == 1) {
+        float w = max(c.w - u_tol, u_near);
+        ndc_z = (u_far + u_near) / (u_far - u_near)
+                - 2.0 * u_far * u_near / ((u_far - u_near) * w);
+    } else {
+        ndc_z = c.z / c.w - u_tol;
+    }
+    return clamp(0.5 * ndc_z + 0.5, 0.0, 1.0);
+}
+
+void main() {
+    float d = glyph_sd(v_local);
+    float eh = v_widths.x;
+    float ring_w = v_widths.y;
+    vec4 col = vec4(0.0);
+    if (ring_w > 0.0) col = over(col, v_ring, cov(abs(d) - ring_w));
+    col = over(col, v_fill, cov(d));
+    col = over(col, v_edge, cov(abs(d) - eh));
+    if (v_shape == 9) col = over(col, v_edge, cov(length(v_local) - 0.35 * v_r));
+    gl_FragDepth = marker_depth();
+    if (col.a < 0.002) discard;
+    frag_color = col;
+}
+"""
 
 
 def _install_default_surface_format() -> None:
     """Request an OpenGL 3.3 Core context BEFORE the first QOpenGLWidget
-    is constructed. Idempotent — call from the module that creates the
+    is constructed. Idempotent - call from the module that creates the
     widget once at application startup."""
     fmt = QSurfaceFormat()
     fmt.setVersion(3, 3)
@@ -514,24 +813,42 @@ def _install_default_surface_format() -> None:
     fmt.setStencilBufferSize(0)
     # 4x MSAA. Copper is world-scaled filled triangles; zoomed far out a
     # thin trace shrinks below a pixel and a single-sample rasteriser only
-    # keeps it where a triangle happens to cover the pixel centre — the
+    # keeps it where a triangle happens to cover the pixel centre - the
     # trace breaks up / partly vanishes. Multisampling tests 4 sub-samples
     # per pixel, so sub-pixel copper renders as a (coverage-weighted)
     # antialiased fragment instead of dropping out. QOpenGLWidget honours
     # this by allocating a multisample FBO and resolving on composition.
     fmt.setSamples(4)
-    fmt.setSwapInterval(1)  # vsync on — smoother and easier on the GPU
+    fmt.setSwapInterval(1)  # vsync on - smoother and easier on the GPU
     QSurfaceFormat.setDefaultFormat(fmt)
+
+
+@dataclass
+class CopperDraw:
+    """One physical layer's all-copper geometry, as drawn this frame.
+
+    ``key`` names a vertex buffer previously handed to
+    :meth:`GLMeshViewer.set_copper_geometry`. ``passes`` is a list of
+    ``(rgba, firsts, counts)``: each pass draws the vertex ranges
+    ``firsts[i] .. firsts[i] + counts[i]`` in one flat colour (``firsts`` of
+    ``None`` draws the whole buffer). ``under`` routes the layer to the
+    depth-sorted pass drawn before the heatmap mesh (2D, opaque copper);
+    otherwise it draws after the mesh.
+    """
+    key: object
+    z: float
+    under: bool
+    passes: list = field(default_factory=list)
 
 
 class GLMeshViewer(QOpenGLWidget):
     """OpenGL-backed FEM mesh viewer with pan/zoom and overlays."""
 
     viewChanged = Signal()
-    # x_mm, y_mm, inside_widget — emitted on mouseMove (throttling is
+    # x_mm, y_mm, inside_widget - emitted on mouseMove (throttling is
     # the caller's responsibility; widget always emits per-event).
     mouseHoveredAt = Signal(float, float, bool)
-    # x_mm, y_mm — emitted on a left-click WITHOUT meaningful drag (i.e.
+    # x_mm, y_mm - emitted on a left-click WITHOUT meaningful drag (i.e.
     # press + release with the cursor moving < a few pixels). Useful for
     # "click empty space to clear a highlight" interactions.
     clicked = Signal(float, float)
@@ -551,6 +868,11 @@ class GLMeshViewer(QOpenGLWidget):
     # (past the drag threshold the click is already suppressed).
     #   x0_mm, y0_mm, x1_mm, y1_mm, additive, toggle
     editorMarqueeSelected = Signal(float, float, float, float, bool, bool)
+    # The same rubber band in What-If punch mode (set_punch_mode): the box
+    # in world mm, press corner first, and whether Shift was held at the
+    # press (remove the punched vias in the box rather than add a grid).
+    # x0_mm, y0_mm, x1_mm, y1_mm, shift
+    punchBandSwept = Signal(float, float, float, float, bool)
     # Top-right legend chip row clicked. Carries the row's ``key`` as
     # supplied via :meth:`set_overlay_top_right_legend`. The host uses it
     # to toggle the corresponding marker category's visibility.
@@ -579,17 +901,29 @@ class GLMeshViewer(QOpenGLWidget):
         super().__init__(parent)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
+        # Frame reuse: the overlay buttons (Edit, What-If, the hover-
+        # expanding Auto / Manual setup squares...) are children of this
+        # widget, so every move / resize / repaint of one makes Qt repaint
+        # the area under it - and QOpenGLWidget answers any paint with a
+        # full paintGL. A button animation then re-rendered the whole
+        # (supersampled) scene every frame and stuttered. PartialUpdate
+        # keeps the framebuffer between frames, so paintGL can return
+        # untouched when nothing in the scene asked for a redraw: every
+        # scene change goes through update() (overridden below), resizeGL
+        # or initializeGL, which set the flag.
+        self._frame_dirty = True
+        self.setUpdateBehavior(QOpenGLWidget.UpdateBehavior.PartialUpdate)
 
         # --- GPU resources, populated in initializeGL ---
         self._program: QOpenGLShaderProgram | None = None
         self._vao: QOpenGLVertexArrayObject | None = None
         self._pos_vbo: QOpenGLBuffer | None = None
         self._val_vbo: QOpenGLBuffer | None = None
-        # Per-vertex alpha (editor-mode copper dimming). Optional — when no
+        # Per-vertex alpha (editor-mode copper dimming). Optional - when no
         # alpha array is uploaded, attribute 2 is fed a constant 1.0 so the
         # mesh draws fully opaque exactly as before.
         self._alpha_vbo: QOpenGLBuffer | None = None
-        # Per-vertex "neutral" mask (0/1). Optional — when no mask is
+        # Per-vertex "neutral" mask (0/1). Optional - when no mask is
         # uploaded, attribute 3 is fed a constant 0.0 so no copper is greyed.
         # A 1.0 entry blends that vertex toward the no-current grey (used by
         # the "Grey no current copper" toggle for solved dead-end islands).
@@ -604,8 +938,10 @@ class GLMeshViewer(QOpenGLWidget):
         self._line_vao: QOpenGLVertexArrayObject | None = None
         self._line_pos_vbo: QOpenGLBuffer | None = None
         self._line_col_vbo: QOpenGLBuffer | None = None
+        # Per-vertex (value, weight) for the relief-view lift (attribute 2).
+        self._line_relief_vbo: QOpenGLBuffer | None = None
         self._line_u_mvp_loc: int = -1
-        # Thick-line program — the outline batch's geometry shader widens
+        # Thick-line program - the outline batch's geometry shader widens
         # each GL_LINES segment to a constant pixel width (the _line_vao /
         # VBOs above are reused; only the shader program differs).
         self._thick_line_program: QOpenGLShaderProgram | None = None
@@ -619,13 +955,19 @@ class GLMeshViewer(QOpenGLWidget):
         self._cyl_col_vbo: QOpenGLBuffer | None = None
         # Current-arrow rendering (GL_LINES). Shares the line shader.
         # A separate batch so it doesn't collide with the layer-outline
-        # batch — they're toggled independently from the side panel.
+        # batch - they're toggled independently from the side panel.
         self._arrow_vao: QOpenGLVertexArrayObject | None = None
         self._arrow_pos_vbo: QOpenGLBuffer | None = None
         self._arrow_col_vbo: QOpenGLBuffer | None = None
+        # Via-current pole centre lines (GL_LINES, per-vertex colour).
+        # Shares the line shader. A hairline down each relief pole so a
+        # pole still reads when its barrel is sub-pixel (see set_pole_lines).
+        self._pole_vao: QOpenGLVertexArrayObject | None = None
+        self._pole_pos_vbo: QOpenGLBuffer | None = None
+        self._pole_col_vbo: QOpenGLBuffer | None = None
         # Stub-copper rendering (GL_TRIANGLES). Shares the line shader.
         # These are flat-coloured polygons representing copper that was
-        # excluded from the FEM (dead-end stubs) — drawn so the user can
+        # excluded from the FEM (dead-end stubs) - drawn so the user can
         # still SEE the copper exists, even though no heatmap value is
         # computed for it. Drawn in both 2D and 3D modes.
         self._stub_vao: QOpenGLVertexArrayObject | None = None
@@ -640,13 +982,13 @@ class GLMeshViewer(QOpenGLWidget):
         # Board-outline rendering (GL_TRIANGLES). Shares the line shader.
         # The PCB's mechanical outline drawn as a thick ribbon of triangles
         # so it's bold and visible at any zoom (and uniformly thick across
-        # drivers — glLineWidth past 1.0 is unreliable on Core profiles).
+        # drivers - glLineWidth past 1.0 is unreliable on Core profiles).
         self._bdrl_vao: QOpenGLVertexArrayObject | None = None
         self._bdrl_pos_vbo: QOpenGLBuffer | None = None
         self._bdrl_col_vbo: QOpenGLBuffer | None = None
         # Overlay-fill rendering (GL_TRIANGLES). Shares the line shader.
-        # Flat-coloured polygons for the Heatmap tab's Overlays control
-        # when an overlay is set to solid (rather than wire-mesh) fill —
+        # Flat-coloured polygons for the Board tab's Overlays control
+        # when an overlay is set to solid (rather than wire-mesh) fill -
         # filled pads, vias and component bodies. Drawn on top of the
         # heatmap mesh in both 2D and 3D modes.
         self._ovl_vao: QOpenGLVertexArrayObject | None = None
@@ -664,24 +1006,30 @@ class GLMeshViewer(QOpenGLWidget):
         # --- CPU-side cached mesh data (re-uploaded when changed) ---
         self._n_indices: int = 0
         self._n_vertices: int = 0
+        # Index-buffer runs to draw (see set_mesh_draw_ranges); None = all.
+        self._mesh_ranges: tuple[list[int], list[int]] | None = None
         self._pending_positions: np.ndarray | None = None
         self._pending_indices: np.ndarray | None = None
         self._pending_values: np.ndarray | None = None
         self._pending_cmap: np.ndarray | None = None
-        # Per-vertex alpha batch — None means "draw fully opaque". When set,
+        # Per-vertex alpha batch - None means "draw fully opaque". When set,
         # its length matches the vertex count and _draw_mesh enables
         # blending so dimmed copper (alpha < 1) shows the background through.
         self._pending_alpha: np.ndarray | None = None
         self._n_alpha: int = 0
         self._pending_neutral: np.ndarray | None = None
         self._n_neutral: int = 0
-        # Outline batch — the layer / pad / stub outlines. Packed (N, 3)
+        # Outline batch - the layer / pad / stub outlines. Packed (N, 3)
         # positions + (N, 3) colours, vertices in pairs (GL_LINES), so
         # N == 2 * num_segments. The thick-line geometry shader widens
         # each segment at draw time (see _draw_lines).
         self._n_line_vertices: int = 0
         self._pending_line_positions: np.ndarray | None = None
         self._pending_line_colors: np.ndarray | None = None
+        # Relief (value, weight) per outline vertex; only used while it
+        # matches _n_line_vertices, else attribute 2 is fed (0, 0) = flat.
+        self._n_line_relief: int = 0
+        self._pending_line_relief: np.ndarray | None = None
         # Via cylinder triangles batch (GL_TRIANGLES). Vertex triples
         # (every 3 = 1 triangle). Drawn in 3D mode only.
         self._n_cyl_vertices: int = 0
@@ -693,6 +1041,10 @@ class GLMeshViewer(QOpenGLWidget):
         self._n_arrow_vertices: int = 0
         self._pending_arrow_positions: np.ndarray | None = None
         self._pending_arrow_colors: np.ndarray | None = None
+        # Pole centre-line batch (GL_LINES). Vertex pairs, one per pole.
+        self._n_pole_vertices: int = 0
+        self._pending_pole_positions: np.ndarray | None = None
+        self._pending_pole_colors: np.ndarray | None = None
         # Stub-copper batch (GL_TRIANGLES). Vertex triples; flat-coloured
         # polygons of copper that the FEM stub filter dropped.
         self._n_stub_vertices: int = 0
@@ -715,12 +1067,23 @@ class GLMeshViewer(QOpenGLWidget):
         # Overlay-fill batch (GL_TRIANGLES). Vertex triples; flat-coloured
         # solid-fill polygons for the Overlays control. The leading
         # ``_n_ovl_under_vertices`` are drawn BEFORE the heatmap mesh (2D
-        # mode — bottom-side board features behind the bottom copper); the
+        # mode - bottom-side board features behind the bottom copper); the
         # rest after, on top.
         self._n_ovl_vertices: int = 0
         self._n_ovl_under_vertices: int = 0
         self._pending_ovl_positions: np.ndarray | None = None
         self._pending_ovl_colors: np.ndarray | None = None
+        # Per-layer all-copper buffers (see CopperDraw). ``_copper_bufs`` maps
+        # a geometry key to ``{"vbo", "n", "version", "pending"}``; the draw
+        # list says which of them are on screen this frame and how.
+        self._copper_program: QOpenGLShaderProgram | None = None
+        self._copper_vao: QOpenGLVertexArrayObject | None = None
+        self._copper_u_mvp_loc: int = -1
+        self._copper_u_z_loc: int = -1
+        self._copper_u_color_loc: int = -1
+        self._copper_bufs: dict = {}
+        self._copper_trash: list = []
+        self._copper_draws: list[CopperDraw] = []
 
         # Wireframe overlay over the main heatmap mesh. Off by default;
         # toggled by :meth:`set_show_mesh_edges`. When on, paintGL redraws
@@ -741,6 +1104,18 @@ class GLMeshViewer(QOpenGLWidget):
         self._ss_ms_fbo: QOpenGLFramebufferObject | None = None
         self._ss_resolve_fbo: QOpenGLFramebufferObject | None = None
         self._ss_fbo_size: tuple[int, int] = (0, 0)
+        # Marker layer (see _render_marker_layer): markers drawn offscreen
+        # with the see-through copper above them laid over, then composited.
+        # Only used while some copper is see-through; native resolution.
+        self._mk_ms_fbo: QOpenGLFramebufferObject | None = None
+        self._mk_resolve_fbo: QOpenGLFramebufferObject | None = None
+        self._mk_fbo_size: tuple[int, int] = (0, 0)
+        self._mk_layer_ready: bool = False
+        self._mk_inst: np.ndarray | None = None
+        self._mesh_alpha_partial: bool = False
+        # Set while _render_scene fills the marker layer's occluder depth:
+        # see-through copper is left out, so it can't hide a marker.
+        self._opaque_depth_only: bool = False
 
         # --- Data extents ---
         self._data_bounds: tuple[float, float, float, float] | None = None
@@ -777,6 +1152,27 @@ class GLMeshViewer(QOpenGLWidget):
         # separation is visually distinguishable on a 1-2 mm thick
         # stackup vs a 200+ mm wide board.
         self._vertical_exaggeration: float = 10.0
+        # Relief view: full-scale height (world mm, as displayed - i.e.
+        # independent of the layer-spacing exaggeration) that the copper
+        # mesh is lifted by at the top of the colour scale. 0 = flat.
+        # Only applied in 3D mode; see :meth:`relief_z_span`.
+        self._relief_height_mm: float = 0.0
+        self._u_relief_loc: int = -1
+        # "Ignoring layers" relief variant: layer planes collapse onto
+        # ``_relief_pivot_z`` (pre-exaggeration z of the top copper layer);
+        # ``_relief_stack_depth`` is the top-to-bottom layer z distance, used
+        # to size the stack-order tie-break. See :meth:`relief_layer_z`.
+        self._relief_ignore_layers: bool = False
+        self._relief_pivot_z: float = 0.0
+        self._relief_stack_depth: float = 0.0
+        # Relief axis: a vertical ruler beside the copper in the
+        # ignoring-layers relief (see set_relief_axis). ``_relief_axis`` is
+        # ``(ticks, unit, bounds)`` or None; ``_relief_axis_on`` is the
+        # user's show / hide choice.
+        self._relief_axis_on: bool = False
+        self._relief_axis: tuple | None = None
+        self._u_z_pivot_loc: int = -1
+        self._u_z_scale_loc: int = -1
         # Perspective field-of-view (vertical), in degrees.
         self._cam_fov_deg: float = 35.0
 
@@ -785,7 +1181,7 @@ class GLMeshViewer(QOpenGLWidget):
         self._press_origin: QPointF | None = None
         self._press_center: tuple[float, float] = (0.0, 0.0)
         self._is_panning: bool = False
-        # Right-button press: pan (both modes) / rotate (3D + Shift) —
+        # Right-button press: pan (both modes) / rotate (3D + Shift) -
         # snapshots the view state at press time so dx/dy are cumulative
         # from the press point rather than incremental.
         self._right_press_origin: QPointF | None = None
@@ -805,7 +1201,7 @@ class GLMeshViewer(QOpenGLWidget):
         self._middle_press_world: tuple[float, float] = (0.0, 0.0)
         self._middle_press_mpp: float = 1.0
         self._middle_press_distance: float = 1.0
-        # Last hover position in widget-logical pixels — kept so the host
+        # Last hover position in widget-logical pixels - kept so the host
         # can re-unproject the cursor against an arbitrary z-plane (used
         # by the 3D-mode probe to pick the layer under the cursor without
         # round-tripping through ``screen_to_world``'s 2D-only path).
@@ -825,12 +1221,22 @@ class GLMeshViewer(QOpenGLWidget):
         # Hit-test rects for the structured legend, rebuilt each paint by
         # :meth:`_draw_legend_chip`. Each entry: (widget-pixel rect, key).
         self._legend_row_rects: list[tuple[QRectF, str]] = []
-        # Set when a left press lands on a legend row — the matching
+        # Set when a left press lands on a legend row - the matching
         # release is then swallowed so the host's empty-space ``clicked``
         # handler doesn't also fire (which would e.g. clear the Vias-tab
         # jump highlight as a side effect of toggling a legend row).
         self._legend_press_consumed: bool = False
         self._markers: list[MarkerGroup] = []
+        # Markers always on top (Settings > Display options). When False,
+        # the GL marker pass depth-tests each glyph pixel against the scene,
+        # so copper drawn above a marker's layer hides the part it covers.
+        self._markers_always_on_top: bool = False
+        # GL marker pass (see _MARKER_VERTEX_SHADER_SRC); built in
+        # initializeGL. ``None`` (link failure) falls back to the QPainter
+        # glyphs, always on top.
+        self._marker_program: QOpenGLShaderProgram | None = None
+        self._marker_vao: QOpenGLVertexArrayObject | None = None
+        self._marker_vbo: QOpenGLBuffer | None = None
         # Overlay text labels (reference designators for the Overlays
         # control). Each entry: ``{"x", "y", "z", "text", "color",
         # "height_mm", "rotation_deg"}``. Drawn by the QPainter overlay
@@ -840,8 +1246,12 @@ class GLMeshViewer(QOpenGLWidget):
         # ``None`` when no measurement is active. Drawn by the QPainter
         # overlay pass as a thin white line on top of everything else.
         self._measurement_line: tuple[float, float, float, float] | None = None
+        # View > Board origin: draw a fixed-size circle-and-cross glyph at
+        # world (0 mm, 0 mm) - the board's user origin, since every
+        # coordinate is already relative to it.
+        self._show_board_origin: bool = False
 
-        # --- Background (clear) colour — dark theme to match the rest ---
+        # --- Background (clear) colour - dark theme to match the rest ---
         self._bg_r = 0x1f / 255.0
         self._bg_g = 0x1f / 255.0
         self._bg_b = 0x1f / 255.0
@@ -865,6 +1275,10 @@ class GLMeshViewer(QOpenGLWidget):
         self._marquee_px: tuple[float, float, float, float] | None = None
         # Modifiers held when the marquee drag began: (additive, toggle).
         self._marquee_mods: tuple[bool, bool] = (False, False)
+        # What-If via punching (see set_punch_mode).
+        self._punch_mode = False
+        # What-If punched vias can be dragged (see set_punch_drag_enabled).
+        self._punch_drag_enabled = False
         # World-mm closed rings outlining a click-selected copper primitive
         # (viewer mode). Drawn as a dashed yellow polygon over the copper.
         # ``None`` when nothing is selected. A track / arc gets one ring; a
@@ -875,10 +1289,14 @@ class GLMeshViewer(QOpenGLWidget):
         # index, so the draw projects every point in one numpy pass.
         self._primitive_selection_xy: np.ndarray | None = None
         self._primitive_selection_starts: np.ndarray | None = None
-        # Red dashed rings around copper that failed FEM meshing — set by the
+        # Red dashed rings around copper that failed FEM meshing - set by the
         # host when a solve aborts on invalid geometry.
         self._mesh_failure_rings: list[
             list[tuple[float, float]]] | None = None
+        # Unsolved SERIES links (see set_pending_links); None when none.
+        self._pending_links: list[dict] | None = None
+        # SERIES pad-to-pad links (see set_series_links); None when none.
+        self._series_links: list[tuple] | None = None
         # Copper ROI suggestions drawn over the heatmap (see
         # set_roi_highlights); None when the mode is off.
         self._roi_highlights: list[dict] | None = None
@@ -890,7 +1308,7 @@ class GLMeshViewer(QOpenGLWidget):
         self._editor_drag_hit_test = None
         self._editor_drag_active: bool = False
         self._editor_cursor_state: str = "default"
-        # Armed free-marker drop — ``(role, colour)`` while the host's
+        # Armed free-marker drop - ``(role, colour)`` while the host's
         # SOURCE / SINK button (or S / L hotkey) waits for a copper click,
         # else ``None``. Swaps the idle cursor for an arrow badged with the
         # role's triangle so the armed state is visible at the pointer.
@@ -939,11 +1357,13 @@ class GLMeshViewer(QOpenGLWidget):
         self._pending_indices = indices
         self._n_vertices = positions.shape[0]
         self._n_indices = indices.size
+        # A new mesh draws whole until the host narrows it again.
+        self._mesh_ranges = None
         # A new mesh invalidates any per-vertex alpha (vertex count and
         # ordering changed); the host re-pushes it via set_vertex_alpha.
         self._pending_alpha = None
         self._n_alpha = 0
-        # Same for the per-vertex neutral mask — re-pushed via
+        # Same for the per-vertex neutral mask - re-pushed via
         # set_vertex_neutral after each set_mesh.
         self._pending_neutral = None
         self._n_neutral = 0
@@ -957,6 +1377,54 @@ class GLMeshViewer(QOpenGLWidget):
         # the mesh render in the lowest colormap entry rather than crash.
         self._pending_values = np.zeros(self._n_vertices, dtype=np.float32)
         self.update()
+
+    def set_mesh_draw_ranges(self, firsts, counts) -> None:
+        """Draw only these runs of the uploaded mesh's index buffer.
+
+        ``firsts`` / ``counts`` are in indices (three per triangle). The
+        host uploads every layer of the visible rails once and then shows or
+        hides a layer by leaving its run in or out of this list, so a layer
+        toggle moves no vertex data. ``None`` for ``firsts`` draws the whole
+        buffer; empty arrays draw nothing while keeping the mesh uploaded.
+        """
+        if firsts is None:
+            self._mesh_ranges = None
+        else:
+            self._mesh_ranges = (
+                [int(f) for f in np.asarray(firsts).ravel()],
+                [int(c) for c in np.asarray(counts).ravel()],
+            )
+        self.update()
+
+    def set_mesh_extent(self, data_bounds, z_max: float) -> None:
+        """The xy bounds and top z of the part of the mesh being drawn -
+        what fit-to-data and the 3D framing work from."""
+        if data_bounds is None:
+            self._data_bounds = None
+        else:
+            self._data_bounds = (float(data_bounds[0]), float(data_bounds[1]),
+                                 float(data_bounds[2]), float(data_bounds[3]))
+        self._data_z_max = float(z_max)
+
+    def _mesh_has_visible(self) -> bool:
+        if self._n_indices <= 0:
+            return False
+        return self._mesh_ranges is None or bool(self._mesh_ranges[0])
+
+    def _draw_mesh_elements(self) -> None:
+        """Issue the indexed draw for the mesh (the index buffer is bound):
+        the whole buffer, or just the runs the host left visible."""
+        if self._mesh_ranges is None:
+            GL.glDrawElements(GL.GL_TRIANGLES, self._n_indices,
+                              GL.GL_UNSIGNED_INT, None)
+            return
+        n = self._n_indices
+        for first, count in zip(*self._mesh_ranges):
+            if first < 0 or count <= 0 or first + count > n:
+                continue
+            # The offset is in bytes into the uint32 index buffer.
+            GL.glDrawElements(GL.GL_TRIANGLES, count, GL.GL_UNSIGNED_INT,
+                              ctypes.c_void_p(first * 4))
 
     def set_view_mode(self, mode: str) -> None:
         """Switch between ``"2d"`` (orthographic top-down) and ``"3d"``
@@ -1032,6 +1500,175 @@ class GLMeshViewer(QOpenGLWidget):
     def vertical_exaggeration(self) -> float:
         return self._vertical_exaggeration
 
+    def set_relief_height(self, height_mm: float) -> None:
+        """Set the relief-view height: the copper mesh vertex at the top of
+        the colour scale is lifted by ``height_mm`` (displayed world mm),
+        the one at the bottom by 0, linearly in between. 0 turns the
+        relief off. Cheap - one uniform, no mesh re-upload."""
+        h = float(height_mm)
+        if not math.isfinite(h) or h < 0.0:
+            h = 0.0
+        if h == self._relief_height_mm:
+            return
+        self._relief_height_mm = h
+        if self._view_mode == "3d":
+            self.viewChanged.emit()
+            self.update()
+
+    def relief_z_span(self) -> float:
+        """Full-scale relief lift in the host's PRE-exaggeration z units
+        (the same units as the per-vertex z and :meth:`screen_to_world_at_z`),
+        or 0.0 when the relief is off or the view is 2D. A vertex with
+        normalised value ``t`` sits at ``layer_z + t * relief_z_span()``."""
+        if self._view_mode != "3d" or self._relief_height_mm <= 0.0:
+            return 0.0
+        return self._relief_height_mm / max(self._vertical_exaggeration,
+                                            1e-9)
+
+    # Whole-stack tie-break in the "ignoring layers" relief, as a fraction
+    # of the full relief height: layers at the same value stay in stackup
+    # order (top layer highest) over this sliver, so coincident surfaces
+    # don't z-fight, while being too small to read as layer position.
+    _RELIEF_TIEBREAK_FRAC: float = 0.02
+
+    def set_relief_layers_ignored(self, ignored: bool, pivot_z: float = 0.0,
+                                  stack_depth: float = 0.0) -> None:
+        """Choose the relief variant. ``ignored=False`` (default): each
+        layer is lifted from its own plane. ``ignored=True``: every layer is
+        lifted from ``pivot_z`` (the top copper layer's pre-exaggeration z),
+        so a higher value is always drawn higher whatever its layer.
+        ``stack_depth`` is the top-to-bottom layer z distance (≥ 0)."""
+        ignored = bool(ignored)
+        pivot_z = float(pivot_z) if math.isfinite(pivot_z) else 0.0
+        stack_depth = (abs(float(stack_depth))
+                       if math.isfinite(stack_depth) else 0.0)
+        state = (ignored, pivot_z, stack_depth)
+        if state == (self._relief_ignore_layers, self._relief_pivot_z,
+                     self._relief_stack_depth):
+            return
+        (self._relief_ignore_layers, self._relief_pivot_z,
+         self._relief_stack_depth) = state
+        if self._view_mode == "3d":
+            self.viewChanged.emit()
+            self.update()
+
+    def relief_ignores_layers(self) -> bool:
+        """True while the "ignoring layers" relief is actually in effect."""
+        return self._relief_ignore_layers and self.relief_z_span() > 0.0
+
+    def _relief_layer_scale(self) -> float:
+        """``u_z_scale``: 1 normally; in the ignoring-layers relief, the
+        factor that squeezes the whole stack into the tie-break sliver."""
+        if not self.relief_ignores_layers():
+            return 1.0
+        depth = self._relief_stack_depth
+        if depth <= 1e-12:
+            return 0.0
+        return min(1.0, self._RELIEF_TIEBREAK_FRAC * self.relief_z_span()
+                   / depth)
+
+    def relief_layer_z(self, layer_z: float) -> float:
+        """Where the flat plane of a layer at ``layer_z`` is drawn (the
+        surface's zero-value level) - ``layer_z`` itself except in the
+        ignoring-layers relief. A vertex of normalised value ``t`` sits at
+        ``relief_layer_z(layer_z) + t * relief_z_span()``; this is the CPU
+        mirror of the vertex shader."""
+        s = self._relief_layer_scale()
+        if s == 1.0:
+            return float(layer_z)
+        p = self._relief_pivot_z
+        return p + s * (float(layer_z) - p)
+
+    def set_relief_axis_visible(self, on: bool) -> None:
+        """Show or hide the relief axis (it only ever draws in the
+        ignoring-layers relief; see :meth:`set_relief_axis`)."""
+        on = bool(on)
+        if on == self._relief_axis_on:
+            return
+        self._relief_axis_on = on
+        self.update()
+
+    def relief_axis_visible(self) -> bool:
+        return self._relief_axis_on
+
+    def set_relief_axis(self, ticks, unit: str, bounds) -> None:
+        """Describe the relief axis: a vertical ruler standing just outside
+        the copper, as tall as the relief, so a height can be read as a
+        value. Only the ignoring-layers relief has one base for every
+        layer, so that is the only relief it is drawn in.
+
+        ``ticks`` is ``[(t, text), ...]`` with ``t`` the 0..1 position
+        between the bottom and the top of the colour scale (the same
+        normalised value the mesh shader lifts by); ``unit`` heads the
+        ruler; ``bounds`` is ``(x_min, x_max, y_min, y_max)`` of the copper
+        it stands beside, in mm. The height itself is read from the relief
+        state at paint time, so the relief-height slider needs no re-push.
+        """
+        self._relief_axis = (
+            [(float(t), str(text)) for t, text in ticks],
+            str(unit or ""),
+            tuple(float(b) for b in bounds),
+        )
+        self.update()
+
+    def clear_relief_axis(self) -> None:
+        if self._relief_axis is not None:
+            self._relief_axis = None
+            self.update()
+
+    # How far outside the copper's bounding box the relief axis stands, as
+    # a fraction of the box's larger side.
+    _RELIEF_AXIS_MARGIN_FRAC: float = 0.03
+
+    def relief_axis_world(self) -> tuple | None:
+        """Where the relief axis stands right now: ``(x, y, z_base, z_top)``
+        in world mm (z pre-exaggeration), or ``None`` when it is not drawn
+        (hidden, no ticks, or not the ignoring-layers relief).
+
+        Of the four corners of the copper's bounding box (each pushed a
+        little outward) it takes the one that projects furthest left on
+        screen. That vertical edge is on the box's silhouette, so the
+        ruler - whose ticks and labels point away from the copper - never
+        has the copper behind it, whatever the camera angle. A corner
+        whose ruler would fall outside the view (zoomed in on part of the
+        board) is passed over for the leftmost one that is in view."""
+        if (not self._relief_axis_on or self._relief_axis is None
+                or not self.relief_ignores_layers()):
+            return None
+        ticks, _unit, (x_min, x_max, y_min, y_max) = self._relief_axis
+        if not ticks:
+            return None
+        z_base = self._relief_pivot_z
+        z_top = z_base + self.relief_z_span()
+        m = self._RELIEF_AXIS_MARGIN_FRAC * max(x_max - x_min,
+                                                 y_max - y_min, 1e-9)
+        corners = ((x_min - m, y_min - m), (x_max + m, y_min - m),
+                   (x_max + m, y_max + m), (x_min - m, y_max + m))
+        w, h = float(self.width()), float(self.height())
+        best = None
+        for cx, cy in corners:
+            bx, by = self.world_to_screen(cx, cy, z_base)
+            tx, ty = self.world_to_screen(cx, cy, z_top)
+            if min(bx, by, tx, ty) < -1e8:
+                continue        # behind the camera
+            in_view = (0.0 <= bx <= w and 0.0 <= tx <= w
+                       and 0.0 <= by <= h and 0.0 <= ty <= h)
+            # In-view corners first, then furthest left.
+            key = (not in_view, 0.5 * (bx + tx))
+            if best is None or key < best[0]:
+                best = (key, cx, cy)
+        if best is None:
+            return None
+        return best[1], best[2], z_base, z_top
+
+    def relief_flat_z(self, layer_z: float) -> float:
+        """z for unsolved, value-less copper (stubs) on a layer at
+        ``layer_z``: the layer plane normally, the common base level (the
+        pivot) in the ignoring-layers relief."""
+        if self.relief_ignores_layers():
+            return self._relief_pivot_z
+        return float(layer_z)
+
     # --- 3Dconnexion NavLib camera bridge --------------------------------
 
     def navlib_camera_matrix(self) -> list[list[float]]:
@@ -1062,7 +1699,7 @@ class GLMeshViewer(QOpenGLWidget):
         return self._view_center_x, self._view_center_y, 0.0
 
     def apply_navlib_pivot(self, x: float, y: float, z: float) -> None:
-        """NavLib pivot move — 3D pan is applied via :meth:`apply_navlib_3d_pose`."""
+        """NavLib pivot move - 3D pan is applied via :meth:`apply_navlib_3d_pose`."""
         return
 
     def apply_navlib_3d_pose(
@@ -1155,7 +1792,8 @@ class GLMeshViewer(QOpenGLWidget):
         in_3d = self._view_mode == "3d"
         z_max = self._data_z_max
         if in_3d:
-            z_max = self._data_z_max * self._vertical_exaggeration
+            z_max = (self._data_z_max * self._vertical_exaggeration
+                     + self._relief_height_mm)
         return model_extents_from_bounds(
             self._frame_bounds(),
             z_max,
@@ -1216,7 +1854,7 @@ class GLMeshViewer(QOpenGLWidget):
         wx, wy = self.screen_to_world(hx, hy)
         return wx, wy, 0.0
 
-    # SpaceMouse axis motion (Linux spnav path) — normalized device axes
+    # SpaceMouse axis motion (Linux spnav path) - normalized device axes
     # in roughly [-1, 1], integrated per frame.
     _SPACEMOUSE_PAN_SPEED_2D: float = 800.0
     _SPACEMOUSE_ZOOM_SPEED: float = 1.8
@@ -1305,7 +1943,7 @@ class GLMeshViewer(QOpenGLWidget):
         self.update()
 
     def set_levels(self, vmin: float, vmax: float) -> None:
-        """Set the colormap window. Cheap — just changes a uniform."""
+        """Set the colormap window. Cheap - just changes a uniform."""
         if vmax <= vmin:
             vmax = vmin + 1e-12
         self._levels = (float(vmin), float(vmax))
@@ -1328,6 +1966,9 @@ class GLMeshViewer(QOpenGLWidget):
             )
         self._pending_alpha = arr
         self._n_alpha = arr.size
+        # Whether any copper is see-through - the marker pass then lays it
+        # over the markers beneath it (see _render_marker_layer).
+        self._mesh_alpha_partial = bool(arr.size and float(arr.min()) < 0.999)
         self.update()
 
     def set_vertex_neutral(self, neutral: np.ndarray | None) -> None:
@@ -1360,9 +2001,10 @@ class GLMeshViewer(QOpenGLWidget):
         self.update()
 
     def clear_mesh(self) -> None:
-        """Drop all mesh data — the canvas paints background only."""
+        """Drop all mesh data - the canvas paints background only."""
         self._n_indices = 0
         self._n_vertices = 0
+        self._mesh_ranges = None
         self._pending_positions = None
         self._pending_indices = None
         self._pending_values = None
@@ -1372,7 +2014,7 @@ class GLMeshViewer(QOpenGLWidget):
 
     def set_show_mesh_edges(self, enabled: bool) -> None:
         """Toggle drawing the FEM triangle edges on top of the filled
-        heatmap. No mesh re-upload — just flips a flag that paintGL reads
+        heatmap. No mesh re-upload - just flips a flag that paintGL reads
         to decide whether to do a second wireframe pass over the same
         index buffer."""
         flag = bool(enabled)
@@ -1388,7 +2030,7 @@ class GLMeshViewer(QOpenGLWidget):
         :data:`_SS_FACTOR` x the device resolution and box-downsampled into
         the widget, so sub-pixel copper survives zoom-out as a faint
         averaged tint instead of being dropped by the rasteriser. Costs GPU
-        memory + fill rate while enabled — hence a user-facing toggle. The
+        memory + fill rate while enabled - hence a user-facing toggle. The
         offscreen buffers are freed (on the next paint) when turned off."""
         flag = bool(enabled)
         if flag == self._supersample:
@@ -1397,7 +2039,8 @@ class GLMeshViewer(QOpenGLWidget):
         self.update()
 
     def set_outlines(self, positions: np.ndarray,
-                     colors: np.ndarray) -> None:
+                     colors: np.ndarray,
+                     relief: np.ndarray | None = None) -> None:
         """Push a batch of outline line segments to the GPU.
 
         ``positions`` is an (N, 2) OR (N, 3) float array; vertices come
@@ -1407,12 +2050,18 @@ class GLMeshViewer(QOpenGLWidget):
 
         The segments are widened to a visible line at draw time by the
         thick-line geometry shader (see :meth:`_draw_lines`).
+
+        ``relief`` is an optional (N, 2) float array of per-vertex
+        ``(value, weight)`` for the relief view: ``value`` in the same
+        space as :meth:`set_values` (so :meth:`set_levels` re-lifts the
+        outline for free), ``weight`` 1 to follow the lifted copper or 0
+        to stay flat. ``None`` draws every vertex flat.
         """
         pos2_or_3 = np.ascontiguousarray(positions, dtype=np.float32)
         if pos2_or_3.ndim != 2 or pos2_or_3.shape[1] not in (2, 3):
             raise ValueError("positions must be (N, 2) or (N, 3)")
         if pos2_or_3.shape[1] == 2:
-            # Promote to (N, 3) with z=0 — the shader expects vec3.
+            # Promote to (N, 3) with z=0 - the shader expects vec3.
             pos = np.zeros((pos2_or_3.shape[0], 3), dtype=np.float32)
             pos[:, :2] = pos2_or_3
         else:
@@ -1422,17 +2071,27 @@ class GLMeshViewer(QOpenGLWidget):
             raise ValueError("colors must be (N, 3)")
         if pos.shape[0] != col.shape[0]:
             raise ValueError("positions and colors length mismatch")
+        if relief is not None:
+            rel = np.ascontiguousarray(relief, dtype=np.float32)
+            if rel.shape != (pos.shape[0], 2):
+                raise ValueError("relief must be (N, 2) matching positions")
+        else:
+            rel = np.zeros((0, 2), dtype=np.float32)
         self._pending_line_positions = pos
         self._pending_line_colors = col
+        self._pending_line_relief = rel
         self._n_line_vertices = pos.shape[0]
+        self._n_line_relief = rel.shape[0]
         self.update()
 
     def clear_outlines(self) -> None:
-        """Drop all outline data — the canvas paints just the heatmap
+        """Drop all outline data - the canvas paints just the heatmap
         and any markers / overlay text."""
         self._n_line_vertices = 0
         self._pending_line_positions = None
         self._pending_line_colors = None
+        self._n_line_relief = 0
+        self._pending_line_relief = None
         self.update()
 
     def set_cylinders(self, positions: np.ndarray,
@@ -1469,10 +2128,12 @@ class GLMeshViewer(QOpenGLWidget):
         self.update()
 
     def clear_cylinders(self) -> None:
+        """Clear the via cylinders, and the relief-pole centre lines that
+        are only ever drawn with them."""
         self._n_cyl_vertices = 0
         self._pending_cyl_positions = None
         self._pending_cyl_colors = None
-        self.update()
+        self.clear_pole_lines()
 
     def set_arrows(self, positions: np.ndarray,
                    color: tuple[float, float, float] = (1.0, 1.0, 1.0),
@@ -1483,7 +2144,7 @@ class GLMeshViewer(QOpenGLWidget):
         vertices, so N must be even. Each arrow contributes 6 vertices
         (shaft + two head wings, three segments). A (N, 2) array is
         broadcast to z=0. ``color`` is a single RGB tuple in [0..1]
-        applied to every vertex — arrows are drawn flat-coloured so the
+        applied to every vertex - arrows are drawn flat-coloured so the
         underlying heatmap colour stays readable.
         """
         pos2_or_3 = np.ascontiguousarray(positions, dtype=np.float32)
@@ -1511,6 +2172,32 @@ class GLMeshViewer(QOpenGLWidget):
         self._pending_arrow_colors = None
         self.update()
 
+    def set_pole_lines(self, positions: np.ndarray,
+                       colors: np.ndarray) -> None:
+        """Push the centre lines of the via-current relief poles.
+
+        ``positions`` is an (N, 3) array of GL_LINES vertices (N even, one
+        pair per pole, base then tip); ``colors`` an (N, 3) RGB array in
+        [0..1]. Drawn one pixel wide in 3D only, after the cylinders, so a
+        pole whose barrel is thinner than a pixel at the current zoom still
+        shows as a coloured line."""
+        pos = np.ascontiguousarray(positions, dtype=np.float32)
+        col = np.ascontiguousarray(colors, dtype=np.float32)
+        if pos.ndim != 2 or pos.shape[1] != 3 or pos.shape[0] % 2 != 0:
+            raise ValueError("positions must be (2*k, 3)")
+        if col.shape != pos.shape:
+            raise ValueError("colors must be (N, 3) matching positions")
+        self._pending_pole_positions = pos
+        self._pending_pole_colors = col
+        self._n_pole_vertices = pos.shape[0]
+        self.update()
+
+    def clear_pole_lines(self) -> None:
+        self._n_pole_vertices = 0
+        self._pending_pole_positions = None
+        self._pending_pole_colors = None
+        self.update()
+
     def set_stub_triangles(self, positions: np.ndarray,
                            colors: np.ndarray) -> None:
         """Push a batch of stub-copper triangles to the GPU.
@@ -1520,7 +2207,7 @@ class GLMeshViewer(QOpenGLWidget):
         of 3. ``colors`` is an (N, 3) RGB array in [0..1] matching
         ``positions`` length.
 
-        Drawn in both 2D and 3D modes — the user wants to see this
+        Drawn in both 2D and 3D modes - the user wants to see this
         copper exists even though no FEM result is computed for it.
         """
         pos = np.ascontiguousarray(positions, dtype=np.float32)
@@ -1545,17 +2232,17 @@ class GLMeshViewer(QOpenGLWidget):
                           under_mesh_count: int = 0) -> None:
         """Push a batch of solid-fill overlay triangles to the GPU.
 
-        Used by the Heatmap tab's Overlays control for overlays set to
-        solid (rather than wire-mesh) fill — filled pads, vias and
+        Used by the Board tab's Overlays control for overlays set to
+        solid (rather than wire-mesh) fill - filled pads, vias and
         component bodies. ``positions`` is an (N, 3) float array of vertex
         triples (consecutive triples form one triangle), so N must be a
         multiple of 3. ``colors`` is an (N, 4) RGBA array in [0..1] of
-        matching length — the alpha channel drives the per-row
+        matching length - the alpha channel drives the per-row
         transparency control. An (N, 3) RGB array is also accepted and
         treated as fully opaque.
 
         ``under_mesh_count`` (must be a multiple of 3) selects how many
-        leading vertices are drawn BEFORE the heatmap mesh — used in 2D
+        leading vertices are drawn BEFORE the heatmap mesh - used in 2D
         mode to push bottom-side board features behind the bottom copper.
         The remaining vertices are drawn after the mesh, on top.
         """
@@ -1587,6 +2274,62 @@ class GLMeshViewer(QOpenGLWidget):
         self._pending_ovl_colors = None
         self.update()
 
+    # --- Per-layer all-copper buffers --------------------------------------
+
+    def has_copper_geometry(self, key, version=None) -> bool:
+        """True when ``key``'s buffer is held (or queued for upload) at
+        ``version``."""
+        buf = self._copper_bufs.get(key)
+        return buf is not None and buf["version"] == version
+
+    def set_copper_geometry(self, key, xy: np.ndarray, version=None) -> None:
+        """Hand over one layer's copper triangles: an ``(N, 2)`` array of
+        vertex positions, N a multiple of 3. Uploaded on the next paint and
+        kept on the GPU until dropped, whether or not it is being drawn."""
+        arr = np.ascontiguousarray(xy, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != 2 or arr.shape[0] % 3 != 0:
+            raise ValueError("xy must be (3*k, 2)")
+        buf = self._copper_bufs.get(key)
+        if buf is None:
+            buf = self._copper_bufs[key] = {"vbo": None}
+        buf["n"] = int(arr.shape[0])
+        buf["version"] = version
+        buf["pending"] = arr
+        self.update()
+
+    def retain_copper_geometry(self, keep) -> None:
+        """Free every copper buffer whose key is not in ``keep``."""
+        for key in [k for k in self._copper_bufs if k not in keep]:
+            vbo = self._copper_bufs.pop(key)["vbo"]
+            if vbo is not None:
+                # Destroyed on the next paint, with the context current.
+                self._copper_trash.append(vbo)
+        self.update()
+
+    def clear_copper_geometry(self) -> None:
+        self._copper_draws = []
+        self.retain_copper_geometry(())
+
+    def set_copper_draws(self, draws: list[CopperDraw]) -> None:
+        """Set which copper layers are drawn, in draw order (bottom of the
+        stackup first). Cheap: no geometry is touched."""
+        self._copper_draws = list(draws)
+        self.update()
+
+    def copper_vertex_count(self, *, drawn_only: bool = False) -> int:
+        """Vertices held in copper buffers (or, with ``drawn_only``, in the
+        ranges actually drawn this frame)."""
+        if not drawn_only:
+            return sum(b["n"] for b in self._copper_bufs.values())
+        total = 0
+        for d in self._copper_draws:
+            buf = self._copper_bufs.get(d.key)
+            if buf is None:
+                continue
+            for _rgba, firsts, counts in d.passes:
+                total += buf["n"] if firsts is None else int(np.sum(counts))
+        return total
+
     def set_overlay_labels(self, labels: list[dict]) -> None:
         """Set the overlay text labels (reference designators).
 
@@ -1613,7 +2356,7 @@ class GLMeshViewer(QOpenGLWidget):
         is (N, 3) RGB float32. Both must have matching N and N % 6 == 0.
 
         ``under_mesh_count`` (must be a multiple of 3) selects how many
-        leading vertices are drawn BEFORE the heatmap mesh — used in 2D
+        leading vertices are drawn BEFORE the heatmap mesh - used in 2D
         mode to push bottom-side bars behind the bottom copper. The
         remaining vertices are drawn after the mesh, on top.
         """
@@ -1732,9 +2475,9 @@ class GLMeshViewer(QOpenGLWidget):
 
     # --- 3D camera helpers -------------------------------------------------
 
-    # Default 3D camera angles — restored by :meth:`reset_3d_view`.
+    # Default 3D camera angles - restored by :meth:`reset_3d_view`.
     # Default 3D view = essentially top-down so it visually matches 2D
-    # mode on first entry / reset. 89° (not 90°) avoids gimbal lock —
+    # mode on first entry / reset. 89° (not 90°) avoids gimbal lock -
     # at exactly 90° the world-up (0, 0, 1) would be parallel to the
     # view direction and lookAt becomes degenerate. The 1° tilt is
     # imperceptible at typical viewer distances.
@@ -1782,7 +2525,7 @@ class GLMeshViewer(QOpenGLWidget):
         """New camera distance for a wheel/middle-drag zoom step.
 
         Naive ``base_distance * factor`` is what the old code did, and it
-        feels like the zoom slows down as the camera gets close — because
+        feels like the zoom slows down as the camera gets close - because
         the camera target sits at z=0 while the copper is some way above
         it (more so with vertical exaggeration), so the apparent
         magnification asymptotes well before the camera actually reaches
@@ -1798,7 +2541,8 @@ class GLMeshViewer(QOpenGLWidget):
         to horizontal that "height above copper" stops mapping cleanly
         onto camera distance.
         """
-        z_top_scaled = self._data_z_max * self._vertical_exaggeration
+        z_top_scaled = (self._data_z_max * self._vertical_exaggeration
+                        + self._relief_height_mm)
         pitch_rad = math.radians(self._cam_pitch_deg)
         sin_p = math.sin(pitch_rad)
         if z_top_scaled <= 0.0 or sin_p < 0.2:
@@ -1829,7 +2573,7 @@ class GLMeshViewer(QOpenGLWidget):
             self.update()
             return
         # Compute the reset target/distance without disturbing the
-        # live camera — we'll animate towards them.
+        # live camera - we'll animate towards them.
         saved_target = self._cam_target
         saved_distance = self._cam_distance
         self._fit_3d_to_data()
@@ -1921,6 +2665,12 @@ class GLMeshViewer(QOpenGLWidget):
         z = tz + self._cam_distance * math.sin(pitch)
         return x, y, z
 
+    def _clip_planes_3d(self) -> tuple[float, float]:
+        """Near / far planes of the 3D perspective projection."""
+        near = max(self._cam_distance * 0.01, 0.1)
+        far = max(self._cam_distance * 100.0, near + 1.0)
+        return near, far
+
     def _current_mvp(self) -> QMatrix4x4:
         """Compute the MVP matrix for the current view mode. In 2D this
         is a straight orthographic projection of the visible rect (with
@@ -1932,8 +2682,7 @@ class GLMeshViewer(QOpenGLWidget):
             w_px = max(1, self.width())
             h_px = max(1, self.height())
             aspect = w_px / h_px
-            near = max(self._cam_distance * 0.01, 0.1)
-            far = max(self._cam_distance * 100.0, near + 1.0)
+            near, far = self._clip_planes_3d()
             mvp.perspective(self._cam_fov_deg, aspect, near, far)
             cam_x, cam_y, cam_z = self._camera_position()
             tx, ty, tz = self._cam_target
@@ -1961,7 +2710,7 @@ class GLMeshViewer(QOpenGLWidget):
 
     def set_overlay_top_right(self, html: str) -> None:
         self._overlay_top_right_html = html or ""
-        # Plain-HTML and structured legend share the same corner — setting
+        # Plain-HTML and structured legend share the same corner - setting
         # one clears the other so we never render both stacked.
         self._overlay_top_right_legend = []
         self._legend_row_rects = []
@@ -1997,8 +2746,32 @@ class GLMeshViewer(QOpenGLWidget):
         self._markers = []
         self.update()
 
+    def set_markers_always_on_top(self, on: bool) -> None:
+        """``True`` paints every marker over every layer; ``False`` hides
+        the parts of a marker (with ``zs`` and ``occludable``) that copper
+        drawn above its layer covers, in 2D and 3D."""
+        on = bool(on)
+        if on == self._markers_always_on_top:
+            return
+        self._markers_always_on_top = on
+        self.update()
+
+    def markers_always_on_top(self) -> bool:
+        return self._markers_always_on_top
+
+    def set_show_board_origin(self, on: bool) -> None:
+        """Show or hide the board origin glyph at (0 mm, 0 mm)."""
+        on = bool(on)
+        if on == self._show_board_origin:
+            return
+        self._show_board_origin = on
+        self.update()
+
+    def show_board_origin(self) -> bool:
+        return self._show_board_origin
+
     def set_editor_mode(self, on: bool) -> None:
-        """Toggle the editor-mode look — bluish background + faint world-mm
+        """Toggle the editor-mode look - bluish background + faint world-mm
         grid. Pure display state; does not touch any mesh data."""
         on = bool(on)
         if on == self._editor_mode:
@@ -2012,12 +2785,41 @@ class GLMeshViewer(QOpenGLWidget):
         self._apply_editor_cursor("default")
         self.update()
 
+    def set_punch_mode(self, on: bool) -> None:
+        """What-If via punching (viewer mode): like editor mode for the
+        armed cursor and the 2D left-drag rubber band, which then fires
+        :attr:`punchBandSwept` instead of :attr:`editorMarqueeSelected`.
+        Arm the cursor with ``set_armed_marker("VIA", colour)``."""
+        on = bool(on)
+        if on == self._punch_mode:
+            return
+        self._punch_mode = on
+        self._marquee_px = None
+        # Leaving punch mode cancels an in-progress punched-via drag.
+        if not on and not self._editor_mode:
+            self._editor_drag_active = False
+        self._apply_editor_cursor("default")
+        self.update()
+
+    def set_punch_drag_enabled(self, on: bool) -> None:
+        """Let a 2D left press on a What-If punched via drag it (through
+        the editor-drag hit test and signals) outside editor and punch
+        mode - like an editor SOURCE / SINK marker."""
+        self._punch_drag_enabled = bool(on)
+        if not on and not (self._editor_mode or self._punch_mode):
+            self._editor_drag_active = False
+
+    def _marker_drag_allowed(self) -> bool:
+        return (self._editor_mode or self._punch_mode
+                or self._punch_drag_enabled)
+
     def set_armed_marker(self, role: str | None,
                          color: str | None = None) -> None:
         """Show (``role`` + ``color``) or clear (``None``) the armed
         free-marker drop cursor: the arrow with a small SOURCE up-triangle
-        or SINK down-triangle at its lower right. Only shown in editor
-        mode and only when no other cursor (legend chip hover) applies."""
+        or SINK down-triangle at its lower right (``"VIA"``: a via ring,
+        for What-If punching). Only shown in editor or punch mode and only
+        when no other cursor (legend chip hover) applies."""
         armed = (role, color or "#ffffff") if role else None
         if armed == self._armed_marker:
             return
@@ -2028,7 +2830,7 @@ class GLMeshViewer(QOpenGLWidget):
             self._apply_editor_cursor("default")
 
     def set_editor_drag_hit_test(self, hit_test) -> None:
-        """Register the host's free-marker hit-test — a callable
+        """Register the host's free-marker hit-test - a callable
         ``(world_x, world_y) -> bool`` that reports whether a draggable
         free marker sits under the point. Pass ``None`` to disable
         editor-mode marker dragging."""
@@ -2040,7 +2842,8 @@ class GLMeshViewer(QOpenGLWidget):
         dragging one) and for the top-right legend chip (``"pointing"``
         hovering a clickable row). ``"default"`` resets to the inherited
         cursor. A no-op when unchanged so per-move calls don't churn."""
-        if (state == "default" and self._editor_mode
+        if (state == "default"
+                and (self._editor_mode or self._punch_mode)
                 and self._armed_marker is not None):
             state = "armed:" + self._armed_marker[0]
         if state == self._editor_cursor_state:
@@ -2049,7 +2852,8 @@ class GLMeshViewer(QOpenGLWidget):
         if state.startswith("armed:"):
             role, color = self._armed_marker
             self.setCursor(_marker_drop_cursor(
-                color, role != "SINK", self.devicePixelRatioF()))
+                color, role != "SINK", self.devicePixelRatioF(),
+                via=(role == "VIA")))
         elif state == "open":
             self.setCursor(Qt.OpenHandCursor)
         elif state == "closed":
@@ -2117,11 +2921,123 @@ class GLMeshViewer(QOpenGLWidget):
         self._mesh_failure_rings = new
         self.update()
 
+    def set_pending_links(self, links) -> None:
+        """Set (or clear, with ``None`` / empty) the unsolved SERIES links:
+        a dashed amber line between the two sides of a part set up as a
+        series element (e.g. a FET modelled as switched on) that no solve has
+        included yet, with a small ring on each of its pads and a label.
+
+        Each link is ``{"a": [(x, y, z), ...], "b": [...], "label": str}`` in
+        world mm - ``a`` / ``b`` are the pads of each side. No-op when
+        unchanged so a redundant push doesn't repaint."""
+        new = None
+        if links:
+            new = [{"a": [tuple(map(float, p)) for p in ln.get("a") or ()],
+                    "b": [tuple(map(float, p)) for p in ln.get("b") or ()],
+                    "label": str(ln.get("label") or "")}
+                   for ln in links if ln.get("a") and ln.get("b")] or None
+        if new == self._pending_links:
+            return
+        self._pending_links = new
+        self.update()
+
+    def _draw_pending_links(self, painter: QPainter) -> None:
+        """Dashed amber link per unsolved SERIES part (see
+        :meth:`set_pending_links`), drawn centroid to centroid of its two
+        sides, with each pad ringed and the label at the midpoint."""
+        links = self._pending_links
+        if not links:
+            return
+        painter.save()
+        color = QColor("#ffb300")
+        line_pen = QPen(color)
+        line_pen.setWidthF(2.0)
+        line_pen.setStyle(Qt.DashLine)
+        line_pen.setCosmetic(True)
+        ring_pen = QPen(color)
+        ring_pen.setWidthF(1.5)
+        ring_pen.setCosmetic(True)
+
+        def _screen(pts):
+            out = []
+            for x, y, z in pts:
+                px, py = self.world_to_screen(x, y, z)
+                if px > -1e8 and py > -1e8:
+                    out.append((px, py))
+            return out
+
+        for ln in links:
+            a, b = _screen(ln["a"]), _screen(ln["b"])
+            if not a or not b:
+                continue
+            ax = sum(p[0] for p in a) / len(a)
+            ay = sum(p[1] for p in a) / len(a)
+            bx = sum(p[0] for p in b) / len(b)
+            by = sum(p[1] for p in b) / len(b)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(ring_pen)
+            for px, py in a + b:
+                painter.drawEllipse(QPointF(px, py), 5.0, 5.0)
+            painter.setPen(line_pen)
+            painter.drawLine(QPointF(ax, ay), QPointF(bx, by))
+            if ln["label"]:
+                painter.setPen(color)
+                painter.drawText(QPointF((ax + bx) / 2 + 8,
+                                         (ay + by) / 2 - 8), ln["label"])
+        painter.restore()
+
+    def set_series_links(self, links) -> None:
+        """Set (or clear, with ``None`` / empty) the dashed links that pair
+        the two sides of each SERIES part, so neighbouring series parts
+        don't read as one blob of green squares.
+
+        Each link is ``((x1, y1, z1), (x2, y2, z2), color)`` in world mm -
+        the centroids of the P-side and N-side markers. Drawn before the
+        markers, so the squares cover the line ends. No-op when unchanged."""
+        new = None
+        if links:
+            new = [(tuple(map(float, a)), tuple(map(float, b)), str(c))
+                   for a, b, c in links] or None
+        if new == self._series_links:
+            return
+        self._series_links = new
+        self.update()
+
+    def _draw_series_links(self, painter: QPainter) -> None:
+        """Dashed link per SERIES part (see :meth:`set_series_links`): a
+        dark solid under-stroke so it reads on any copper colour, then the
+        marker-green dashes on top."""
+        links = self._series_links
+        if not links:
+            return
+        painter.save()
+        under_pen = QPen(QColor(0, 0, 0, 170))
+        under_pen.setWidthF(3.5)
+        under_pen.setCosmetic(True)
+        under_pen.setCapStyle(Qt.FlatCap)
+        dash_pen = QPen()
+        dash_pen.setWidthF(2.0)
+        dash_pen.setCosmetic(True)
+        dash_pen.setCapStyle(Qt.FlatCap)
+        dash_pen.setDashPattern([3.0, 2.0])
+        for a, b, color in links:
+            ax, ay = self.world_to_screen(*a)
+            bx, by = self.world_to_screen(*b)
+            if ax <= -1e8 or ay <= -1e8 or bx <= -1e8 or by <= -1e8:
+                continue
+            p1, p2 = QPointF(ax, ay), QPointF(bx, by)
+            painter.setPen(under_pen)
+            painter.drawLine(p1, p2)
+            dash_pen.setColor(QColor(color))
+            painter.setPen(dash_pen)
+            painter.drawLine(p1, p2)
+        painter.restore()
+
     def set_roi_highlights(self, items) -> None:
         """Set (or clear, with ``None``) the Copper ROI suggestions drawn
-        over the heatmap. Each item is a dict with ``kind`` ("widen" — an
-        open polyline along the copper edge, in ``coords``; "parallel" —
-        closed outlines of a region, in ``rings``; "via" — a point),
+        over the heatmap. Each item is a dict with ``kind`` ("widen" - an
+        open polyline along the copper edge, in ``coords``; "parallel" -
+        closed outlines of a region, in ``rings``; "via" - a point),
         ``x`` / ``y`` (the label anchor), ``rank`` (1-based, drawn as the
         label), ``selected`` and ``blocked``."""
         self._roi_highlights = list(items) if items else None
@@ -2151,7 +3067,7 @@ class GLMeshViewer(QOpenGLWidget):
 
         In 2D this is the orthographic-projection inverse. In 3D, where a
         single screen pixel corresponds to a whole world-space ray, the
-        return value is the ray's intersection with the z=0 plane — use
+        return value is the ray's intersection with the z=0 plane - use
         :meth:`screen_to_world_at_z` to pick a different z (e.g. an inner
         layer's stackup height) so the cursor lands on the copper the
         user is actually looking at."""
@@ -2168,7 +3084,7 @@ class GLMeshViewer(QOpenGLWidget):
         """Unproject a widget-local pixel to the world-space (x, y) where
         the camera ray meets the plane z = ``z_world``.
 
-        In 2D mode the z plane is irrelevant — returns the same
+        In 2D mode the z plane is irrelevant - returns the same
         coordinates as :meth:`screen_to_world` would. In 3D mode the
         ray is built from the inverse MVP (so ``z_world`` is in the
         same un-exaggerated mm as the host's stackup z values; the
@@ -2226,7 +3142,7 @@ class GLMeshViewer(QOpenGLWidget):
         return self._last_hover_pixel
 
     def set_last_hover_pixel(self, x_px: float, y_px: float) -> None:
-        """Seed the last-hover pixel from outside the move-event path —
+        """Seed the last-hover pixel from outside the move-event path -
         used when the host wants to synthesize a hover without a real
         mouse event (e.g. on toggling the cursor tooltip on)."""
         self._last_hover_pixel = (float(x_px), float(y_px))
@@ -2272,8 +3188,8 @@ class GLMeshViewer(QOpenGLWidget):
     ) -> tuple[np.ndarray, np.ndarray]:
         """Vectorised :meth:`world_to_screen` for a whole point array.
 
-        Same formula per point — 2D affine, or one MVP matmul + perspective
-        divide in 3D — so results match ``world_to_screen`` element-for-element.
+        Same formula per point - 2D affine, or one MVP matmul + perspective
+        divide in 3D - so results match ``world_to_screen`` element-for-element.
         Behind-camera points (3D) get the ``-1e9`` sentinel so viewport culling
         drops them. Used by ``_draw_markers`` to project + cull thousands of
         via/PTH markers in numpy instead of a per-marker Python call (and to
@@ -2306,10 +3222,11 @@ class GLMeshViewer(QOpenGLWidget):
     # ------------------------------------------------------------------
 
     def initializeGL(self) -> None:
+        self._frame_dirty = True   # fresh context: nothing kept to reuse
         # Re-entering initializeGL means Qt recreated the GL context (reparent
         # to a new top-level, driver reset, …). Every VBO/IBO/VAO built by the
         # previous context is gone, but the host-set ``_n_*`` vertex counts
-        # survive — so without this guard paintGL would draw against the fresh,
+        # survive - so without this guard paintGL would draw against the fresh,
         # never-allocated buffers built below (garbage or a crash). Drop the
         # counts whose data was already consumed by the old context's upload;
         # any batch still holding a pending array re-uploads through the normal
@@ -2318,7 +3235,7 @@ class GLMeshViewer(QOpenGLWidget):
         if self._gl_initialized:
             self._reset_gpu_state_for_new_context()
         self._max_renderbuffer_size = None
-        # Background colour — the bare-substrate look outside the mesh.
+        # Background colour - the bare-substrate look outside the mesh.
         GL.glClearColor(self._bg_r, self._bg_g, self._bg_b, 1.0)
         # Build & link the shader program.
         prog = QOpenGLShaderProgram()
@@ -2332,6 +3249,10 @@ class GLMeshViewer(QOpenGLWidget):
         self._u_mvp_loc = prog.uniformLocation("u_mvp")
         self._u_levels_loc = prog.uniformLocation("u_levels")
         self._u_cmap_loc = prog.uniformLocation("u_cmap")
+        self._u_relief_loc = prog.uniformLocation("u_relief")
+        self._u_z_pivot_loc = prog.uniformLocation("u_z_pivot")
+        self._u_z_scale_loc = prog.uniformLocation("u_z_scale")
+        self._u_alpha_pass_loc = prog.uniformLocation("u_alpha_pass")
 
         # VAO + VBOs. We allocate Qt wrappers (cleanup at destruction)
         # and use raw GL calls through them for the actual data uploads.
@@ -2363,7 +3284,7 @@ class GLMeshViewer(QOpenGLWidget):
         self._cmap_tex.setData(0, QOpenGLTexture.RGBA, QOpenGLTexture.UInt8,
                                 placeholder.tobytes())
 
-        # Line / outline shader program — vec2 position + vec3 colour,
+        # Line / outline shader program - vec2 position + vec3 colour,
         # MVP-transformed, no texture lookup. Used for per-layer copper
         # outlines drawn on top of the heatmap mesh.
         line_prog = QOpenGLShaderProgram()
@@ -2383,7 +3304,7 @@ class GLMeshViewer(QOpenGLWidget):
         self._line_col_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
         self._line_col_vbo.create()
 
-        # Overlay shader — same MVP-only transform as the line shader, but
+        # Overlay shader - same MVP-only transform as the line shader, but
         # the per-vertex colour carries alpha so Board Features rows can
         # fade out without disturbing any other batch.
         overlay_prog = QOpenGLShaderProgram()
@@ -2398,7 +3319,7 @@ class GLMeshViewer(QOpenGLWidget):
         self._overlay_program = overlay_prog
         self._overlay_u_mvp_loc = overlay_prog.uniformLocation("u_mvp")
 
-        # Thick-line program for the outline batch — a geometry shader
+        # Thick-line program for the outline batch - a geometry shader
         # widens each GL_LINES segment into a constant-pixel-width quad.
         # Separate from the flat line program because a `layout(lines)`
         # geometry shader only accepts line primitives, while the line
@@ -2418,8 +3339,14 @@ class GLMeshViewer(QOpenGLWidget):
         self._thick_u_mvp_loc = thick_prog.uniformLocation("u_mvp")
         self._thick_u_viewport_loc = thick_prog.uniformLocation("u_viewport")
         self._thick_u_half_px_loc = thick_prog.uniformLocation("u_half_px")
+        self._thick_u_levels_loc = thick_prog.uniformLocation("u_levels")
+        self._thick_u_relief_loc = thick_prog.uniformLocation("u_relief")
+        self._thick_u_z_pivot_loc = thick_prog.uniformLocation("u_z_pivot")
+        self._thick_u_z_scale_loc = thick_prog.uniformLocation("u_z_scale")
+        self._line_relief_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
+        self._line_relief_vbo.create()
 
-        # Via cylinder VAO/VBOs — share the line shader.
+        # Via cylinder VAO/VBOs - share the line shader.
         self._cyl_vao = QOpenGLVertexArrayObject()
         self._cyl_vao.create()
         self._cyl_pos_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
@@ -2427,7 +3354,7 @@ class GLMeshViewer(QOpenGLWidget):
         self._cyl_col_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
         self._cyl_col_vbo.create()
 
-        # Current-arrow VAO/VBOs — share the line shader.
+        # Current-arrow VAO/VBOs - share the line shader.
         self._arrow_vao = QOpenGLVertexArrayObject()
         self._arrow_vao.create()
         self._arrow_pos_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
@@ -2435,7 +3362,24 @@ class GLMeshViewer(QOpenGLWidget):
         self._arrow_col_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
         self._arrow_col_vbo.create()
 
-        # Stub-copper VAO/VBOs — share the line shader.
+        # Relief-pole centre-line VAO/VBOs - share the line shader.
+        self._pole_vao = QOpenGLVertexArrayObject()
+        self._pole_vao.create()
+        self._pole_pos_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
+        self._pole_pos_vbo.create()
+        self._pole_col_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
+        self._pole_col_vbo.create()
+
+        # Editor-grid VAO/VBOs - share the line shader. Rebuilt every
+        # frame from the current view (a few hundred vertices at most).
+        self._grid_vao = QOpenGLVertexArrayObject()
+        self._grid_vao.create()
+        self._grid_pos_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
+        self._grid_pos_vbo.create()
+        self._grid_col_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
+        self._grid_col_vbo.create()
+
+        # Stub-copper VAO/VBOs - share the line shader.
         self._stub_vao = QOpenGLVertexArrayObject()
         self._stub_vao.create()
         self._stub_pos_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
@@ -2443,7 +3387,7 @@ class GLMeshViewer(QOpenGLWidget):
         self._stub_col_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
         self._stub_col_vbo.create()
 
-        # Series-bar VAO/VBOs — share the line shader.
+        # Series-bar VAO/VBOs - share the line shader.
         self._sbar_vao = QOpenGLVertexArrayObject()
         self._sbar_vao.create()
         self._sbar_pos_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
@@ -2451,7 +3395,7 @@ class GLMeshViewer(QOpenGLWidget):
         self._sbar_col_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
         self._sbar_col_vbo.create()
 
-        # Board-outline VAO/VBOs — share the line shader.
+        # Board-outline VAO/VBOs - share the line shader.
         self._bdrl_vao = QOpenGLVertexArrayObject()
         self._bdrl_vao.create()
         self._bdrl_pos_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
@@ -2459,7 +3403,7 @@ class GLMeshViewer(QOpenGLWidget):
         self._bdrl_col_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
         self._bdrl_col_vbo.create()
 
-        # Overlay-fill VAO/VBOs — share the line shader.
+        # Overlay-fill VAO/VBOs - share the line shader.
         self._ovl_vao = QOpenGLVertexArrayObject()
         self._ovl_vao.create()
         self._ovl_pos_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
@@ -2467,7 +3411,25 @@ class GLMeshViewer(QOpenGLWidget):
         self._ovl_col_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
         self._ovl_col_vbo.create()
 
-        # Supersampling (SSAA) downsample shader — a textured fullscreen
+        # Per-layer copper program + VAO. The vertex buffers themselves are
+        # created per layer as geometry arrives.
+        copper_prog = QOpenGLShaderProgram()
+        copper_prog.addShaderFromSourceCode(QOpenGLShader.Vertex,
+                                            _COPPER_VERTEX_SHADER_SRC)
+        copper_prog.addShaderFromSourceCode(QOpenGLShader.Fragment,
+                                            _COPPER_FRAGMENT_SHADER_SRC)
+        if not copper_prog.link():
+            log = copper_prog.log()
+            raise RuntimeError(
+                f"GLMeshViewer: copper shader link failed: {log}")
+        self._copper_program = copper_prog
+        self._copper_u_mvp_loc = copper_prog.uniformLocation("u_mvp")
+        self._copper_u_z_loc = copper_prog.uniformLocation("u_z")
+        self._copper_u_color_loc = copper_prog.uniformLocation("u_color")
+        self._copper_vao = QOpenGLVertexArrayObject()
+        self._copper_vao.create()
+
+        # Supersampling (SSAA) downsample shader - a textured fullscreen
         # triangle that resolves the oversized offscreen buffer into the
         # widget. An empty VAO satisfies the core-profile rule that a VAO
         # be bound for any draw; the triangle's three vertices come from
@@ -2486,6 +3448,31 @@ class GLMeshViewer(QOpenGLWidget):
         self._ss_blit_vao = QOpenGLVertexArrayObject()
         self._ss_blit_vao.create()
 
+        # GL marker pass - instanced SDF glyphs, depth-tested against the
+        # scene. A link failure is not fatal: the QPainter glyphs (always on
+        # top) take over.
+        mk_prog = QOpenGLShaderProgram()
+        mk_prog.addShaderFromSourceCode(QOpenGLShader.Vertex,
+                                        _MARKER_VERTEX_SHADER_SRC)
+        mk_prog.addShaderFromSourceCode(QOpenGLShader.Fragment,
+                                        _MARKER_FRAGMENT_SHADER_SRC)
+        if mk_prog.link():
+            self._marker_program = mk_prog
+            for name in ("mvp", "inv_mvp", "viewport", "dev_viewport", "px",
+                         "occlude", "persp", "near", "far", "tol"):
+                setattr(self, f"_mk_u_{name}_loc",
+                        mk_prog.uniformLocation(f"u_{name}"))
+            self._marker_vao = QOpenGLVertexArrayObject()
+            self._marker_vao.create()
+            self._marker_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
+            self._marker_vbo.setUsagePattern(QOpenGLBuffer.DynamicDraw)
+            self._marker_vbo.create()
+        else:
+            logging.getLogger(__name__).warning(
+                "GL marker shader failed to link; markers draw on top "
+                "via QPainter. %s", mk_prog.log())
+            self._marker_program = None
+
         self._gl_initialized = True
 
     def _reset_gpu_state_for_new_context(self) -> None:
@@ -2496,7 +3483,7 @@ class GLMeshViewer(QOpenGLWidget):
         VBO is gone with the old context; with no pending array to re-upload,
         the only safe state is "empty" so paintGL skips it until the host
         pushes fresh geometry. Batches that still hold a pending array are left
-        untouched — the flush re-uploads them into the new context.
+        untouched - the flush re-uploads them into the new context.
 
         This makes the scene survive a context loss as *blank until the next
         push* rather than fully re-rendering the last data; full survival would
@@ -2511,10 +3498,14 @@ class GLMeshViewer(QOpenGLWidget):
             self._n_neutral = 0
         if self._pending_line_positions is None:
             self._n_line_vertices = 0
+        if self._pending_line_relief is None:
+            self._n_line_relief = 0
         if self._pending_cyl_positions is None:
             self._n_cyl_vertices = 0
         if self._pending_arrow_positions is None:
             self._n_arrow_vertices = 0
+        if self._pending_pole_positions is None:
+            self._n_pole_vertices = 0
         if self._pending_stub_positions is None:
             self._n_stub_vertices = 0
         if self._pending_sbar_positions is None:
@@ -2525,27 +3516,63 @@ class GLMeshViewer(QOpenGLWidget):
         if self._pending_ovl_positions is None:
             self._n_ovl_vertices = 0
             self._n_ovl_under_vertices = 0
+        # Copper buffers died with the old context. Forget the uploaded ones
+        # so the host (which asks has_copper_geometry before each refresh)
+        # hands them over again; ones still pending upload just need a VBO.
+        self._copper_trash.clear()
+        for key in list(self._copper_bufs):
+            buf = self._copper_bufs[key]
+            buf["vbo"] = None
+            if buf.get("pending") is None:
+                del self._copper_bufs[key]
+
+    def update(self, *args) -> None:  # noqa: D401 (Qt override)
+        """Ask for a redraw, marking the frame as needing a real render
+        (see ``_frame_dirty`` in ``__init__``)."""
+        self._frame_dirty = True
+        super().update(*args)
+
+    # Events after which the kept framebuffer may be stale or gone.
+    _FRAME_INVALIDATING_EVENTS = tuple(
+        t for t in (getattr(QEvent.Type, n, None) for n in (
+            "Show", "Resize", "ScreenChangeInternal", "WindowChangeInternal",
+            "DevicePixelRatioChange", "PaletteChange", "StyleChange"))
+        if t is not None)
+
+    def event(self, e) -> bool:  # noqa: N802 (Qt override)
+        if e.type() in self._FRAME_INVALIDATING_EVENTS:
+            self._frame_dirty = True
+        return super().event(e)
 
     def resizeGL(self, w: int, h: int) -> None:
+        self._frame_dirty = True
         # Use device pixels for the GL viewport on Hi-DPI displays.
         dpr = self.devicePixelRatio()
         GL.glViewport(0, 0, int(w * dpr), int(h * dpr))
-        # Resize doesn't change centre/scale — that's the CAD-style fixed
+        # Resize doesn't change centre/scale - that's the CAD-style fixed
         # zoom; the visible area grows or shrinks instead. Host can call
         # fit_to_data if it wants a re-fit.
         self.viewChanged.emit()
 
     def paintGL(self) -> None:
+        # Nothing changed since the last frame - this paint is Qt
+        # re-exposing the area under a child overlay widget. The kept
+        # framebuffer (PartialUpdate) already holds the right image.
+        if not self._frame_dirty:
+            return
+        # Cleared before rendering so an update() raised mid-frame (e.g.
+        # by the overlay pass) still gets its own frame.
+        self._frame_dirty = False
         # Reset the GL state the previous frame's QPainter overlay pass may
         # have left behind. QPainter on a QOpenGLWidget renders through the
-        # GL paint engine, which — on some drivers — leaves GL_SCISSOR_TEST
+        # GL paint engine, which - on some drivers - leaves GL_SCISSOR_TEST
         # enabled (clipped to the last thing it drew) and the colour/depth
         # write masks altered when it ends. That state is global to the
         # context and survives into this paintGL, so the next glClear and
         # every draw get clipped/masked to a stale rect, leaving the frame
         # partially updated ("transformed/illegible") until enough repaints
         # (e.g. dragging the mouse) happen to scrub in every region. Drivers
-        # that scrub this state on QPainter.end() never show it — hence it
+        # that scrub this state on QPainter.end() never show it - hence it
         # only reproduces on some machines. Reset before we touch the
         # framebuffer so glClear and the depth-sorted passes start clean.
         # See https://github.com/anarthrous-eda/FYPA/issues/1
@@ -2554,23 +3581,58 @@ class GLMeshViewer(QOpenGLWidget):
         GL.glColorMask(GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE)
         GL.glDepthMask(GL.GL_TRUE)
         # Render straight to the widget's framebuffer, unless supersampling
-        # is enabled AND its offscreen buffers are available this frame —
+        # is enabled AND its offscreen buffers are available this frame -
         # then render oversized and downsample. The QPainter overlay pass
         # always runs last, at native resolution, so text / markers / chips
         # stay crisp regardless of the supersample factor.
-        if (self._supersample
-                and self._ss_blit_program is not None
-                and self._ensure_ss_fbos()):
+        supersampled = (self._supersample
+                        and self._ss_blit_program is not None
+                        and self._ensure_ss_fbos())
+        if supersampled:
             self._render_scene_supersampled()
         else:
             if self._ss_resolve_fbo is not None:
                 self._release_ss_fbos()
             self._render_scene()
-        # Overlays (markers + text chips) drawn via QPainter — works on
+        # Markers. With see-through copper on screen they are drawn into
+        # their own layer (occluded by opaque copper only, with the see-
+        # through copper above each one laid over it); otherwise straight
+        # into the widget, depth-tested against the scene left there.
+        self._mk_layer_ready = False
+        self._mk_inst = (self._build_marker_instances()
+                         if self._marker_program is not None else None)
+        has_markers = self._mk_inst is not None and self._mk_inst.shape[0] > 0
+        need_depth = has_markers and self._markers_need_depth()
+        if need_depth and self._has_see_through_copper():
+            self._mk_layer_ready = self._render_marker_layer(self._mk_inst)
+        elif self._mk_resolve_fbo is not None:
+            self._release_marker_fbos()
+        if need_depth and supersampled and not self._mk_layer_ready:
+            self._render_scene_depth_only()
+        # Overlays (markers + text chips) drawn via QPainter - works on
         # the QOpenGLWidget because QPainter uses the GL paint engine.
         # MUST be called outside the active program's bind to avoid
-        # state corruption from the painter.
+        # state corruption from the painter. The markers themselves are
+        # drawn in GL from inside that pass (native painting), depth-tested
+        # against the scene depth left in the widget framebuffer.
         self._draw_overlays()
+
+    def _render_scene_depth_only(self) -> None:
+        """Re-render the scene into the widget framebuffer with colour
+        writes off, so its depth buffer holds the scene for the GL marker
+        pass. Only needed after a supersampled frame: that scene's depth
+        lives in the oversized multisample FBO, which can't be scaled into
+        the widget's (multisample) buffer by a blit."""
+        dpr = self.devicePixelRatio()
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER,
+                             int(self.defaultFramebufferObject()))
+        GL.glViewport(0, 0, max(1, int(self.width() * dpr)),
+                      max(1, int(self.height() * dpr)))
+        GL.glColorMask(GL.GL_FALSE, GL.GL_FALSE, GL.GL_FALSE, GL.GL_FALSE)
+        try:
+            self._render_scene()
+        finally:
+            GL.glColorMask(GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE)
 
     def _render_scene_supersampled(self) -> None:
         """Render the scene oversized into the MSAA supersample FBO, then
@@ -2595,8 +3657,8 @@ class GLMeshViewer(QOpenGLWidget):
         #    with a textured fullscreen triangle. The resolve texture is
         #    LINEAR-filtered, so sampling it at the (smaller) widget
         #    resolution averages each 2x2 oversize block. A blit can't be
-        #    used here — scaling into the widget's own multisample FBO is
-        #    a GL error — but drawing a quad into it is ordinary rendering.
+        #    used here - scaling into the widget's own multisample FBO is
+        #    a GL error - but drawing a quad into it is ordinary rendering.
         dpr = self.devicePixelRatio()
         w = max(1, int(self.width() * dpr))
         h = max(1, int(self.height() * dpr))
@@ -2671,27 +3733,395 @@ class GLMeshViewer(QOpenGLWidget):
 
     def _release_ss_fbos(self) -> None:
         """Drop the offscreen supersample FBOs, freeing their GPU memory.
-        Runs from the paint path only — releasing the last Python
+        Runs from the paint path only - releasing the last Python
         reference fires the QOpenGLFramebufferObject destructor, which
         needs a current GL context to delete its renderbuffers."""
         self._ss_ms_fbo = None
         self._ss_resolve_fbo = None
         self._ss_fbo_size = (0, 0)
 
+    def _release_marker_fbos(self) -> None:
+        """Drop the marker layer's FBOs (paint path only, as above)."""
+        self._mk_ms_fbo = None
+        self._mk_resolve_fbo = None
+        self._mk_fbo_size = (0, 0)
+
+    def _has_see_through_copper(self) -> bool:
+        """Whether any copper drawn this frame is partly transparent - the
+        rail mesh (per-vertex alpha) or a layer's all-copper colour."""
+        if (self._mesh_alpha_partial and self._n_alpha > 0
+                and self._n_alpha == self._n_vertices
+                and self._mesh_has_visible()):
+            return True
+        return any(float(rgba[3]) < 0.999
+                   for d in self._copper_draws
+                   for rgba, _f, _c in d.passes)
+
+    def _ensure_marker_fbos(self) -> bool:
+        """Create or resize the marker layer's FBOs at the widget's device
+        size: a multisample colour + depth target (same sample count as the
+        widget, so occlusion edges antialias as the copper does) and a
+        single-sample texture it resolves into for compositing."""
+        dpr = self.devicePixelRatio()
+        w = max(1, int(self.width() * dpr))
+        h = max(1, int(self.height() * dpr))
+        if (self._mk_ms_fbo is not None and self._mk_resolve_fbo is not None
+                and self._mk_fbo_size == (w, h)):
+            return True
+        self._release_marker_fbos()
+        ms_fmt = QOpenGLFramebufferObjectFormat()
+        ms_fmt.setSamples(max(0, int(self.format().samples())))
+        ms_fmt.setAttachment(QOpenGLFramebufferObject.Attachment.Depth)
+        ms_fbo = QOpenGLFramebufferObject(w, h, ms_fmt)
+        resolve_fbo = QOpenGLFramebufferObject(
+            w, h, QOpenGLFramebufferObjectFormat())
+        if not (ms_fbo.isValid() and resolve_fbo.isValid()):
+            return False
+        GL.glBindTexture(GL.GL_TEXTURE_2D, resolve_fbo.texture())
+        for pname, val in ((GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST),
+                           (GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST),
+                           (GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE),
+                           (GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)):
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, pname, val)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+        self._mk_ms_fbo = ms_fbo
+        self._mk_resolve_fbo = resolve_fbo
+        self._mk_fbo_size = (w, h)
+        return True
+
+    def _render_marker_layer(self, inst: np.ndarray) -> bool:
+        """Render the markers into their own layer, for frames where some
+        copper is see-through. Returns ``False`` (caller falls back to the
+        direct pass) when the FBOs can't be had.
+
+        1. Depth of the scene's *opaque* copper only - see-through copper
+           must not hide a marker outright the way it would in the scene's
+           own depth buffer (rail mesh), nor be ignored (all-copper, which
+           draws without depth in 2D).
+        2. The markers, depth-tested against that and leaving their depth.
+        3. The see-through copper again, depth-tested against the markers'
+           depth so only copper above a marker passes, blended onto the
+           marker colour alone (the layer's own alpha as coverage): each
+           marker comes out as "that copper over the marker".
+        The layer (premultiplied) is composited by _composite_marker_layer
+        where the direct pass would draw; there, a fully covered marker
+        pixel reads as copper-over-marker and the rest is untouched."""
+        if self._ss_blit_program is None or not self._ensure_marker_fbos():
+            return False
+        w, h = self._mk_fbo_size
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._mk_ms_fbo.handle())
+        GL.glViewport(0, 0, w, h)
+        # 1. Opaque-only occluder depth (colour writes off; _render_scene
+        #    clears depth, the colour is cleared to transparent below).
+        GL.glColorMask(GL.GL_FALSE, GL.GL_FALSE, GL.GL_FALSE, GL.GL_FALSE)
+        self._opaque_depth_only = True
+        try:
+            self._render_scene()
+        finally:
+            self._opaque_depth_only = False
+            GL.glColorMask(GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE)
+        GL.glClearColor(0.0, 0.0, 0.0, 0.0)
+        GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+        # 2. Markers, writing their depth.
+        self._draw_markers_gl(inst, fbo=int(self._mk_ms_fbo.handle()),
+                              write_depth=True)
+        # 3. See-through copper strictly above each marker. Colour:
+        #    src (premultiplied) x marker coverage + dst x (1 - src alpha);
+        #    the layer's alpha (marker coverage) is kept.
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._mk_ms_fbo.handle())
+        GL.glViewport(0, 0, w, h)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+        GL.glDepthFunc(GL.GL_LESS)
+        GL.glDepthMask(GL.GL_FALSE)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFuncSeparate(GL.GL_DST_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA,
+                               GL.GL_ZERO, GL.GL_ONE)
+        try:
+            # Same order as the scene: in 2D the transparent all-copper
+            # draws after the mesh; in 3D too (after-mesh pass).
+            if self._mesh_has_visible() and self._program is not None:
+                self._draw_mesh(cover=True)
+            if self._copper_draws:
+                self._draw_copper(under=None, cover=True)
+        finally:
+            GL.glDisable(GL.GL_BLEND)
+            GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+            GL.glDisable(GL.GL_DEPTH_TEST)
+            GL.glDepthFunc(GL.GL_LESS)
+            GL.glDepthMask(GL.GL_TRUE)
+        # Resolve the multisample layer into the texture.
+        GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, self._mk_ms_fbo.handle())
+        GL.glBindFramebuffer(GL.GL_DRAW_FRAMEBUFFER,
+                             self._mk_resolve_fbo.handle())
+        GL.glBlitFramebuffer(0, 0, w, h, 0, 0, w, h,
+                             GL.GL_COLOR_BUFFER_BIT, GL.GL_NEAREST)
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER,
+                             int(self.defaultFramebufferObject()))
+        GL.glViewport(0, 0, w, h)
+        return True
+
+    def _composite_marker_layer(self) -> None:
+        """Blend the marker layer (premultiplied) over the widget - the
+        stand-in for :meth:`_draw_markers_gl` on see-through frames."""
+        if self._mk_resolve_fbo is None or self._ss_blit_program is None:
+            return
+        w, h = self._mk_fbo_size
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER,
+                             int(self.defaultFramebufferObject()))
+        GL.glViewport(0, 0, w, h)
+        GL.glDisable(GL.GL_SCISSOR_TEST)
+        GL.glDisable(GL.GL_STENCIL_TEST)
+        GL.glDisable(GL.GL_DEPTH_TEST)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFunc(GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+        self._ss_blit_program.bind()
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self._mk_resolve_fbo.texture())
+        self._ss_blit_program.setUniformValue(self._ss_blit_u_tex_loc, 0)
+        self._ss_blit_vao.bind()
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+        self._ss_blit_vao.release()
+        GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+        self._ss_blit_program.release()
+        GL.glDisable(GL.GL_BLEND)
+
+    def _markers_need_depth(self) -> bool:
+        """Whether the GL marker pass will depth-test this frame: markers
+        not always on top, the GL marker program available, and at least
+        one group that can be hidden (per-marker z and occludable)."""
+        if self._markers_always_on_top or self._marker_program is None:
+            return False
+        return any(g.occludable and g.zs is not None and g.xs.size
+                   for g in self._markers)
+
+    def _build_marker_instances(self) -> np.ndarray:
+        """Per-marker instance rows (``_MARKER_STRIDE`` float32 each) for the
+        GL marker pass, in draw order: groups in list order, markers in
+        group order - so blending stacks them as the QPainter path did.
+
+        Projection, sizing and viewport culling run vectorised per group,
+        exactly as the QPainter path; the shader then only places a quad at
+        each world point and shades the glyph's signed-distance field."""
+        rows: list[np.ndarray] = []
+        mpp = max(float(self._mm_per_pixel), 1e-9)
+        dpr = max(float(self.devicePixelRatio()), 1e-6)
+        w_px = float(self.width())
+        h_px = float(self.height())
+        color_cache: dict[str, tuple[float, float, float, float]] = {}
+
+        def _rgba(c) -> tuple[float, float, float, float]:
+            key = str(c)
+            v = color_cache.get(key)
+            if v is None:
+                v = color_cache[key] = QColor(key).getRgbF()
+            return v
+
+        for group in self._markers:
+            n_all = int(group.xs.size)
+            if n_all == 0:
+                continue
+            zs = group.zs
+            px_arr, py_arr = self._project_points_screen(group.xs, group.ys,
+                                                         zs)
+            min_px = float(group.min_pixel_diameter)
+            if group.world_diameters_mm is not None:
+                sizes = np.maximum(np.asarray(group.world_diameters_mm,
+                                              dtype=np.float64) / mpp, min_px)
+            else:
+                sizes = np.full(n_all, float(group.size), dtype=np.float64)
+            vis = ((px_arr >= -sizes) & (px_arr <= w_px + sizes)
+                   & (py_arr >= -sizes) & (py_arr <= h_px + sizes))
+            idx = np.nonzero(vis)[0]
+            n = int(idx.size)
+            if n == 0:
+                continue
+            out = np.zeros((n, _MARKER_STRIDE), dtype=np.float32)
+            out[:, 0] = np.asarray(group.xs, dtype=np.float64)[idx]
+            out[:, 1] = np.asarray(group.ys, dtype=np.float64)[idx]
+            if zs is not None:
+                out[:, 2] = np.asarray(zs, dtype=np.float64)[idx]
+            r = 0.5 * sizes[idx]
+            # Edge: a QPainter pen is centred on the outline; width 0 is a
+            # cosmetic one-device-pixel pen.
+            ew = float(group.edge_width)
+            eh = 0.5 * ew if ew > 0.0 else 0.5 / dpr
+            out[:, 20] = eh
+            out[:, 8:12] = _rgba(group.color)
+            out[:, 12:16] = _rgba(group.edge_color)
+            shape = _MARKER_SHAPES.get(group.symbol, 0)
+            out[:, 6] = shape
+            out[:, 7] = r
+            reach = r * _MARKER_SHAPE_REACH.get(shape, 1.0)
+            if group.symbol in ("tri_up_box", "tri_down_box"):
+                # The triangle's true bounding rect plus a 2 px pad (see the
+                # QPainter _draw_symbol) - drawn as a rect off-centre.
+                pad = 2.0
+                half_w = r * 0.866 + pad
+                if group.symbol == "tri_up_box":
+                    y0, y1 = -r - pad, r * 0.5 + pad
+                else:
+                    y0, y1 = -r * 0.5 - pad, r + pad
+                out[:, 6] = _MARKER_SHAPES["_rect"]
+                out[:, 4] = 0.5 * (y0 + y1)
+                out[:, 22] = half_w
+                out[:, 23] = 0.5 * (y1 - y0)
+                reach = np.hypot(half_w, 0.5 * (y1 - y0))
+            if group.ring_width > 0.0 and group.ring_colors is not None:
+                ring_w = float(group.ring_width)
+                for k, i in enumerate(idx):
+                    rc = group.ring_colors[int(i)]
+                    if rc:
+                        out[k, 16:20] = _rgba(rc)
+                        out[k, 21] = ring_w
+            reach = np.broadcast_to(np.asarray(reach, dtype=np.float64),
+                                    (n,)).copy()
+            obs = group.world_obrounds
+            if obs is not None:
+                ob_k = [k for k, i in enumerate(idx)
+                        if obs[int(i)] is not None]
+                if ob_k:
+                    ob_k = np.asarray(ob_k, dtype=np.int64)
+                    ob_i = idx[ob_k]
+                    params = np.asarray([obs[int(i)][:3] for i in ob_i],
+                                        dtype=np.float64)
+                    rounded = np.asarray([bool(obs[int(i)][3]) for i in ob_i])
+                    th = np.radians(params[:, 2])
+                    hx = 0.5 * params[:, 0] * np.cos(th)
+                    hy = 0.5 * params[:, 0] * np.sin(th)
+                    wx = np.asarray(group.xs, dtype=np.float64)[ob_i]
+                    wy = np.asarray(group.ys, dtype=np.float64)[ob_i]
+                    wz = (np.asarray(zs, dtype=np.float64)[ob_i]
+                          if zs is not None else None)
+                    sx1, sy1 = self._project_points_screen(wx + hx, wy + hy,
+                                                           wz)
+                    sx2, sy2 = self._project_points_screen(wx - hx, wy - hy,
+                                                           wz)
+                    width_px = np.maximum(params[:, 1] / mpp, min_px)
+                    length_px = np.maximum(np.hypot(sx1 - sx2, sy1 - sy2),
+                                           width_px)
+                    out[ob_k, 6] = np.where(rounded,
+                                            _MARKER_SHAPES["_capsule"],
+                                            _MARKER_SHAPES["_rect"])
+                    out[ob_k, 22] = 0.5 * length_px
+                    out[ob_k, 23] = 0.5 * width_px
+                    out[ob_k, 24] = np.arctan2(sy1 - sy2, sx1 - sx2)
+                    out[ob_k, 21] = 0.0     # slots never carry a ring
+                    reach[ob_k] = np.hypot(0.5 * length_px, 0.5 * width_px)
+            # Quad half-extent: the glyph plus whatever strokes reach past
+            # its outline, plus a couple of pixels for the antialiased edge.
+            out[:, 5] = reach + np.maximum(eh, out[:, 21]) + 2.0
+            out[:, 25] = 1.0 if (group.occludable and zs is not None) else 0.0
+            rows.append(out)
+        if not rows:
+            return np.zeros((0, _MARKER_STRIDE), dtype=np.float32)
+        return np.concatenate(rows)
+
+    def _draw_markers_gl(self, inst: np.ndarray, *, fbo: int | None = None,
+                         write_depth: bool = False) -> None:
+        """Draw the marker instances (see :meth:`_build_marker_instances`)
+        into the widget framebuffer. Called inside the QPainter overlay pass
+        between ``beginNativePainting`` / ``endNativePainting``, after the
+        scene left its depth in that framebuffer.
+
+        Not always on top: each fragment takes the depth of the marker's own
+        copper plane under that pixel (nudged a little toward the eye), and
+        the depth test (LEQUAL, no depth write) cuts it wherever copper above
+        that plane was drawn - a partial cover hides just that part.
+
+        ``fbo`` draws into the marker layer instead of the widget, and
+        ``write_depth`` leaves each glyph's depth there, so the see-through
+        copper laid over afterwards covers only the markers it is above."""
+        prog = self._marker_program
+        n = int(inst.shape[0])
+        if prog is None or n == 0:
+            return
+        dpr = self.devicePixelRatio()
+        dev_w = max(1, int(self.width() * dpr))
+        dev_h = max(1, int(self.height() * dpr))
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER,
+                             int(self.defaultFramebufferObject()
+                                 if fbo is None else fbo))
+        GL.glViewport(0, 0, dev_w, dev_h)
+        GL.glDisable(GL.GL_SCISSOR_TEST)
+        GL.glDisable(GL.GL_STENCIL_TEST)
+        GL.glDisable(GL.GL_CULL_FACE)
+        occlude = self._markers_need_depth()
+        if occlude:
+            GL.glEnable(GL.GL_DEPTH_TEST)
+            GL.glDepthFunc(GL.GL_LEQUAL)
+        else:
+            GL.glDisable(GL.GL_DEPTH_TEST)
+        GL.glDepthMask(GL.GL_TRUE if (write_depth and occlude)
+                       else GL.GL_FALSE)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFunc(GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+
+        mvp = self._current_mvp()
+        inv, ok = mvp.inverted()
+        persp = self._view_mode == "3d"
+        if persp:
+            near, far = self._clip_planes_3d()
+            # Eye-space allowance: the marker rides its copper's top face.
+            tol = (0.02 * float(self._vertical_exaggeration)
+                   + 0.001 * float(self._cam_distance))
+        else:
+            near, far = -1e6, 1e6
+            # NDC allowance in 2D: ~1.25 steps of the 24-bit depth buffer
+            # over the +/-1e6 mm ortho range (~0.15 mm of layer z), so the
+            # marker's own layer never hides it.
+            tol = 1.5e-7
+
+        prog.bind()
+        prog.setUniformValue(self._mk_u_mvp_loc, mvp)
+        prog.setUniformValue(self._mk_u_inv_mvp_loc, inv)
+        # Raw glUniform* for scalars / vec2: see _draw_lines.
+        GL.glUniform2f(self._mk_u_viewport_loc, float(max(1, self.width())),
+                       float(max(1, self.height())))
+        GL.glUniform2f(self._mk_u_dev_viewport_loc, float(dev_w),
+                       float(dev_h))
+        GL.glUniform1f(self._mk_u_px_loc, float(dpr))
+        GL.glUniform1i(self._mk_u_occlude_loc, 1 if occlude else 0)
+        GL.glUniform1i(self._mk_u_persp_loc, 1 if (persp and ok) else 0)
+        GL.glUniform1f(self._mk_u_near_loc, float(near))
+        GL.glUniform1f(self._mk_u_far_loc, float(far))
+        GL.glUniform1f(self._mk_u_tol_loc, float(tol))
+
+        self._marker_vao.bind()
+        self._marker_vbo.bind()
+        data = np.ascontiguousarray(inst, dtype=np.float32)
+        self._marker_vbo.allocate(data.tobytes(), data.nbytes)
+        stride = _MARKER_STRIDE * 4
+        for loc, size, off in _MARKER_ATTRIBS:
+            GL.glEnableVertexAttribArray(loc)
+            GL.glVertexAttribPointer(loc, size, GL.GL_FLOAT, GL.GL_FALSE,
+                                     stride, ctypes.c_void_p(off * 4))
+            GL.glVertexAttribDivisor(loc, 1)
+        GL.glDrawArraysInstanced(GL.GL_TRIANGLE_STRIP, 0, 4, n)
+        for loc, _size, _off in _MARKER_ATTRIBS:
+            GL.glVertexAttribDivisor(loc, 0)
+            GL.glDisableVertexAttribArray(loc)
+        self._marker_vbo.release()
+        self._marker_vao.release()
+        prog.release()
+        GL.glDisable(GL.GL_BLEND)
+        GL.glDisable(GL.GL_DEPTH_TEST)
+        GL.glDepthMask(GL.GL_TRUE)
+        GL.glDepthFunc(GL.GL_LESS)
+
     def _render_scene(self) -> None:
-        """Draw the full GL scene — copper mesh, stubs, overlays, outlines,
-        arrows — into whichever framebuffer is currently bound. Split out
+        """Draw the full GL scene - copper mesh, stubs, overlays, outlines,
+        arrows - into whichever framebuffer is currently bound. Split out
         of :meth:`paintGL` so it can target either the widget directly or
         the oversized supersample buffer."""
-        # Clear colour follows the editor/viewer mode — set per-frame here
+        # Clear colour follows the editor/viewer mode - set per-frame here
         # (rather than once in initializeGL) so set_editor_mode takes effect
         # without needing the GL context made current off the paint path.
         bg = self._bg_editor if self._editor_mode else self._bg_normal
         GL.glClearColor(bg[0], bg[1], bg[2], 1.0)
         # In 3D every pass uses depth testing for correct front/back
         # ordering. In 2D depth testing is selectively enabled on the
-        # layered fills (the under-mesh overlay batch — which carries the
-        # all-copper geometry — plus the rail mesh itself plus the outline
+        # layered fills (the under-mesh overlay batch - which carries the
+        # all-copper geometry - plus the rail mesh itself plus the outline
         # pass) so they sort by their per-vertex layer-z: rail mesh sits
         # above same-layer all-copper, top layers sit above bottom layers
         # both for fills and for outlines. The other passes (stubs,
@@ -2705,7 +4135,12 @@ class GLMeshViewer(QOpenGLWidget):
             GL.glDisable(GL.GL_DEPTH_TEST)
         GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
         self._flush_pending_uploads()
-        # Stubs first — flat-grey copper polygons drawn underneath the
+        # Editor grid straight onto the cleared background, so every
+        # copper / feature pass below paints over it.
+        if (in_2d and self._editor_mode
+                and self._line_program is not None):
+            self._draw_editor_grid()
+        # Stubs first - flat-grey copper polygons drawn underneath the
         # heatmap mesh. If a stub happens to overlap a solved layer
         # piece (unlikely after the filter, but possible), the heatmap
         # paints on top.
@@ -2719,7 +4154,7 @@ class GLMeshViewer(QOpenGLWidget):
         if (self._n_sbar_under_vertices > 0
                 and self._line_program is not None):
             self._draw_series_bars(0, self._n_sbar_under_vertices)
-        # Under-mesh overlay batch (2D) — bottom-side board features plus
+        # Under-mesh overlay batch (2D) - bottom-side board features plus
         # every layer's all-copper geometry. Enable depth test + write
         # with GL_LEQUAL so the layers sort by their per-vertex z (top
         # all-copper paints above bottom all-copper above bottom-side
@@ -2734,7 +4169,15 @@ class GLMeshViewer(QOpenGLWidget):
             if in_2d:
                 GL.glDisable(GL.GL_DEPTH_TEST)
                 GL.glDepthFunc(GL.GL_LESS)
-        if self._n_indices > 0 and self._program is not None:
+        # Opaque per-layer all-copper (2D): same depth-sorted treatment as
+        # the under-mesh batch above, drawn right after it.
+        if self._copper_draws and in_2d:
+            GL.glEnable(GL.GL_DEPTH_TEST)
+            GL.glDepthFunc(GL.GL_LEQUAL)
+            self._draw_copper(under=True)
+            GL.glDisable(GL.GL_DEPTH_TEST)
+            GL.glDepthFunc(GL.GL_LESS)
+        if self._mesh_has_visible() and self._program is not None:
             # Rail mesh in 2D draws with GL_LEQUAL + write so a top-layer
             # rail triangle covers the (lower-z) under-mesh all-copper at
             # its pixel while a bottom-layer rail triangle is rejected
@@ -2760,9 +4203,19 @@ class GLMeshViewer(QOpenGLWidget):
         # outlines (and the pad / layer outlines) sit crisply on top.
         ovl_over_first = self._n_ovl_under_vertices
         ovl_over_count = self._n_ovl_vertices - ovl_over_first
+        # After-mesh per-layer copper (transparent layers in 2D; every layer
+        # in 3D). In 2D nothing here is depth-tested, so it must come before
+        # the overlay batch for the board features and markers to paint over
+        # it. In 3D depth sorts the opaque geometry and the copper blends, so
+        # it comes after - otherwise a see-through layer would depth-reject
+        # the features behind it.
+        if self._copper_draws and in_2d:
+            self._draw_copper(under=False)
         if (ovl_over_count > 0
                 and self._line_program is not None):
             self._draw_overlay_fills(ovl_over_first, ovl_over_count)
+        if self._copper_draws and not in_2d:
+            self._draw_copper(under=False)
         if (self._n_line_vertices > 0
                 and self._line_program is not None):
             # In 2D, test AND write depth so the outlines sort correctly
@@ -2783,11 +4236,15 @@ class GLMeshViewer(QOpenGLWidget):
                 and self._n_cyl_vertices > 0
                 and self._overlay_program is not None):
             self._draw_cylinders()
+        if (self._view_mode == "3d"
+                and self._n_pole_vertices > 0
+                and self._line_program is not None):
+            self._draw_pole_lines()
         if (self._n_arrow_vertices > 0
                 and self._line_program is not None):
             self._draw_arrows()
         # Board outline last so it always paints on top of the heatmap,
-        # outlines, stubs, and arrows — the user uses this overlay to see
+        # outlines, stubs, and arrows - the user uses this overlay to see
         # the PCB boundary against all the other visuals.
         if (self._n_bdrl_vertices > 0
                 and self._line_program is not None):
@@ -2852,6 +4309,15 @@ class GLMeshViewer(QOpenGLWidget):
             )
             self._line_col_vbo.release()
             self._pending_line_colors = None
+        if self._pending_line_relief is not None:
+            if self._pending_line_relief.size:
+                self._line_relief_vbo.bind()
+                self._line_relief_vbo.allocate(
+                    self._pending_line_relief.tobytes(),
+                    self._pending_line_relief.nbytes,
+                )
+                self._line_relief_vbo.release()
+            self._pending_line_relief = None
         if self._pending_cyl_positions is not None:
             self._cyl_pos_vbo.bind()
             self._cyl_pos_vbo.allocate(
@@ -2884,6 +4350,22 @@ class GLMeshViewer(QOpenGLWidget):
             )
             self._arrow_col_vbo.release()
             self._pending_arrow_colors = None
+        if self._pending_pole_positions is not None:
+            self._pole_pos_vbo.bind()
+            self._pole_pos_vbo.allocate(
+                self._pending_pole_positions.tobytes(),
+                self._pending_pole_positions.nbytes,
+            )
+            self._pole_pos_vbo.release()
+            self._pending_pole_positions = None
+        if self._pending_pole_colors is not None:
+            self._pole_col_vbo.bind()
+            self._pole_col_vbo.allocate(
+                self._pending_pole_colors.tobytes(),
+                self._pending_pole_colors.nbytes,
+            )
+            self._pole_col_vbo.release()
+            self._pending_pole_colors = None
         if self._pending_stub_positions is not None:
             self._stub_pos_vbo.bind()
             self._stub_pos_vbo.allocate(
@@ -2948,14 +4430,44 @@ class GLMeshViewer(QOpenGLWidget):
             )
             self._ovl_col_vbo.release()
             self._pending_ovl_colors = None
+        for vbo in self._copper_trash:
+            vbo.destroy()
+        self._copper_trash.clear()
+        for buf in self._copper_bufs.values():
+            pending = buf.get("pending")
+            if pending is None:
+                continue
+            if buf["vbo"] is None:
+                buf["vbo"] = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
+                buf["vbo"].create()
+            buf["vbo"].bind()
+            buf["vbo"].allocate(pending.tobytes(), pending.nbytes)
+            buf["vbo"].release()
+            buf["pending"] = None
 
-    def _draw_mesh(self) -> None:
+    def _draw_mesh(self, *, cover: bool = False) -> None:
+        """Draw the heatmap mesh. ``cover`` draws only its see-through
+        copper, premultiplied and under the caller's blend state (the marker
+        layer's cover pass); the occluder-depth pass of that layer
+        (``_opaque_depth_only``) draws only its opaque copper."""
         prog = self._program
         prog.bind()
+        alpha_pass = 2 if cover else (1 if self._opaque_depth_only else 0)
+        if self._u_alpha_pass_loc >= 0:
+            GL.glUniform1i(self._u_alpha_pass_loc, alpha_pass)
         prog.setUniformValue(self._u_mvp_loc, self._current_mvp())
         prog.setUniformValue(self._u_levels_loc,
                               float(self._levels[0]),
                               float(self._levels[1]))
+        # Raw glUniform1f: PySide6's lone-scalar setUniformValue overload
+        # resolves to the int path (GL_INVALID_OPERATION on a float uniform).
+        if self._u_relief_loc >= 0:
+            GL.glUniform1f(self._u_relief_loc, float(self.relief_z_span()))
+        if self._u_z_pivot_loc >= 0:
+            GL.glUniform1f(self._u_z_pivot_loc, float(self._relief_pivot_z))
+        if self._u_z_scale_loc >= 0:
+            GL.glUniform1f(self._u_z_scale_loc,
+                           float(self._relief_layer_scale()))
         # Colormap on texture unit 0.
         GL.glActiveTexture(GL.GL_TEXTURE0)
         self._cmap_tex.bind()
@@ -2981,8 +4493,9 @@ class GLMeshViewer(QOpenGLWidget):
             GL.glEnableVertexAttribArray(2)
             GL.glVertexAttribPointer(2, 1, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
             self._alpha_vbo.release()
-            GL.glEnable(GL.GL_BLEND)
-            GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+            if not cover:
+                GL.glEnable(GL.GL_BLEND)
+                GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
         else:
             GL.glDisableVertexAttribArray(2)
             GL.glVertexAttrib1f(2, 1.0)
@@ -3000,8 +4513,7 @@ class GLMeshViewer(QOpenGLWidget):
             GL.glDisableVertexAttribArray(3)
             GL.glVertexAttrib1f(3, 0.0)
         self._ibo.bind()
-        GL.glDrawElements(GL.GL_TRIANGLES, self._n_indices,
-                          GL.GL_UNSIGNED_INT, None)
+        self._draw_mesh_elements()
         self._ibo.release()
         GL.glDisableVertexAttribArray(0)
         GL.glDisableVertexAttribArray(1)
@@ -3009,7 +4521,8 @@ class GLMeshViewer(QOpenGLWidget):
             GL.glDisableVertexAttribArray(3)
         if use_alpha:
             GL.glDisableVertexAttribArray(2)
-            GL.glDisable(GL.GL_BLEND)
+            if not cover:
+                GL.glDisable(GL.GL_BLEND)
         self._vao.release()
         self._cmap_tex.release()
         prog.release()
@@ -3022,9 +4535,15 @@ class GLMeshViewer(QOpenGLWidget):
         disabled so every vertex receives the same constant colour set
         via ``glVertexAttrib3f``. ``glPolygonMode(GL_FRONT_AND_BACK,
         GL_LINE)`` plus a GL_TRIANGLES draw is the standard wireframe
-        trick — each triangle rasterises as its three edges, sharing the
+        trick - each triangle rasterises as its three edges, sharing the
         edge between adjacent triangles for free.
+
+        Skipped while the relief view is on: the line shader has no value
+        attribute, so the wireframe would sit on the flat layer plane
+        underneath the lifted surface rather than on it.
         """
+        if self.relief_z_span() > 0.0:
+            return
         prog = self._line_program
         prog.bind()
         prog.setUniformValue(self._line_u_mvp_loc, self._current_mvp())
@@ -3033,7 +4552,7 @@ class GLMeshViewer(QOpenGLWidget):
         GL.glEnableVertexAttribArray(0)
         GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
         self._pos_vbo.release()
-        # Constant colour for every wireframe vertex — disable the array
+        # Constant colour for every wireframe vertex - disable the array
         # for attribute 1 and supply a generic value. Dark grey reads on
         # top of viridis without overpowering it.
         GL.glDisableVertexAttribArray(1)
@@ -3041,8 +4560,7 @@ class GLMeshViewer(QOpenGLWidget):
         GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_LINE)
         GL.glLineWidth(1.0)
         self._ibo.bind()
-        GL.glDrawElements(GL.GL_TRIANGLES, self._n_indices,
-                          GL.GL_UNSIGNED_INT, None)
+        self._draw_mesh_elements()
         self._ibo.release()
         GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)
         GL.glDisableVertexAttribArray(0)
@@ -3053,7 +4571,7 @@ class GLMeshViewer(QOpenGLWidget):
         """Draw the layer / pad / stub outline batch as GL_LINES.
 
         The thick-line program's geometry shader widens each segment into
-        a screen-space quad ``_OUTLINE_WIDTH_PX`` device px wide — a width
+        a screen-space quad ``_OUTLINE_WIDTH_PX`` device px wide - a width
         that stays constant in pixels at every zoom. glLineWidth past 1.0
         raises GL_INVALID_VALUE on Core profile drivers, so the width has
         to be built as geometry rather than set as line state."""
@@ -3069,7 +4587,7 @@ class GLMeshViewer(QOpenGLWidget):
         # uses a raw call too, just to keep the two together. The program
         # is bound, so the raw glUniform calls target it.
         #
-        # u_viewport is the final on-screen size — NDC is resolution
+        # u_viewport is the final on-screen size - NDC is resolution
         # independent, so the offset yields _OUTLINE_WIDTH_PX final pixels
         # whether the scene renders direct or into the supersample buffer.
         dpr = self.devicePixelRatio()
@@ -3078,6 +4596,16 @@ class GLMeshViewer(QOpenGLWidget):
                        float(max(1.0, self.height() * dpr)))
         GL.glUniform1f(self._thick_u_half_px_loc,
                        float(_OUTLINE_WIDTH_PX) * 0.5)
+        # Relief lift - the same uniforms and mapping as _draw_mesh, so the
+        # outline stays on the lifted copper edge (identity when off).
+        GL.glUniform2f(self._thick_u_levels_loc,
+                       float(self._levels[0]), float(self._levels[1]))
+        GL.glUniform1f(self._thick_u_relief_loc,
+                       float(self.relief_z_span()))
+        GL.glUniform1f(self._thick_u_z_pivot_loc,
+                       float(self._relief_pivot_z))
+        GL.glUniform1f(self._thick_u_z_scale_loc,
+                       float(self._relief_layer_scale()))
 
         self._line_vao.bind()
         self._line_pos_vbo.bind()
@@ -3088,11 +4616,23 @@ class GLMeshViewer(QOpenGLWidget):
         GL.glEnableVertexAttribArray(1)
         GL.glVertexAttribPointer(1, 3, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
         self._line_col_vbo.release()
+        use_relief = (self._n_line_relief == self._n_line_vertices
+                      and self._n_line_relief > 0)
+        if use_relief:
+            self._line_relief_vbo.bind()
+            GL.glEnableVertexAttribArray(2)
+            GL.glVertexAttribPointer(2, 2, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
+            self._line_relief_vbo.release()
+        else:
+            GL.glDisableVertexAttribArray(2)
+            GL.glVertexAttrib2f(2, 0.0, 0.0)
 
         GL.glDrawArrays(GL.GL_LINES, 0, self._n_line_vertices)
 
         GL.glDisableVertexAttribArray(0)
         GL.glDisableVertexAttribArray(1)
+        if use_relief:
+            GL.glDisableVertexAttribArray(2)
         self._line_vao.release()
         prog.release()
 
@@ -3189,6 +4729,69 @@ class GLMeshViewer(QOpenGLWidget):
         self._ovl_vao.release()
         prog.release()
 
+    def _draw_copper(self, *, under: bool | None,
+                     cover: bool = False) -> None:
+        """Draw the per-layer all-copper buffers routed to one pass (see
+        :class:`CopperDraw`), in list order. Each layer is one buffer bind
+        plus a multi-draw per colour, so the cost of a frame follows what is
+        visible and hidden layers cost nothing.
+
+        ``under=None`` takes both passes. ``cover`` draws only see-through
+        colours, premultiplied and under the caller's blend state (the
+        marker layer's cover pass); while ``_opaque_depth_only`` is set only
+        opaque colours draw."""
+        prog = self._copper_program
+        if prog is None:
+            return
+        draws = [d for d in self._copper_draws
+                 if under is None or bool(d.under) == under]
+        if not draws:
+            return
+        opaque_only = self._opaque_depth_only and not cover
+        prog.bind()
+        prog.setUniformValue(self._copper_u_mvp_loc, self._current_mvp())
+        self._copper_vao.bind()
+        GL.glEnableVertexAttribArray(0)
+        if not cover:
+            GL.glEnable(GL.GL_BLEND)
+            GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+        for d in draws:
+            if cover or opaque_only:
+                passes = [p for p in d.passes
+                          if (float(p[0][3]) < 0.999) == cover]
+                if not passes:
+                    continue
+            else:
+                passes = d.passes
+            buf = self._copper_bufs.get(d.key)
+            if buf is None or buf["vbo"] is None or buf["n"] <= 0:
+                continue
+            n = buf["n"]
+            buf["vbo"].bind()
+            GL.glVertexAttribPointer(0, 2, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
+            buf["vbo"].release()
+            # Raw glUniform*: PySide6's scalar setUniformValue overload
+            # resolves to the int path (see _draw_lines).
+            GL.glUniform1f(self._copper_u_z_loc, float(d.z))
+            for rgba, firsts, counts in passes:
+                a = float(rgba[3])
+                k = a if cover else 1.0      # cover: premultiplied
+                GL.glUniform4f(self._copper_u_color_loc, float(rgba[0]) * k,
+                               float(rgba[1]) * k, float(rgba[2]) * k, a)
+                if firsts is None:
+                    GL.glDrawArrays(GL.GL_TRIANGLES, 0, n)
+                elif len(firsts) == 1:
+                    GL.glDrawArrays(GL.GL_TRIANGLES, int(firsts[0]),
+                                    int(counts[0]))
+                elif len(firsts):
+                    GL.glMultiDrawArrays(GL.GL_TRIANGLES, firsts, counts,
+                                         len(firsts))
+        if not cover:
+            GL.glDisable(GL.GL_BLEND)
+        GL.glDisableVertexAttribArray(0)
+        self._copper_vao.release()
+        prog.release()
+
     def _draw_series_bars(self, first: int, count: int) -> None:
         """Draw a slice of the series-bar triangle batch via the line
         shader. ``first`` and ``count`` are vertex indices; both must be
@@ -3269,6 +4872,31 @@ class GLMeshViewer(QOpenGLWidget):
         self._arrow_vao.release()
         prog.release()
 
+    def _draw_pole_lines(self) -> None:
+        """Draw the relief-pole centre lines as 1 px GL_LINES via the line
+        shader (see :meth:`set_pole_lines`)."""
+        prog = self._line_program
+        prog.bind()
+        prog.setUniformValue(self._line_u_mvp_loc, self._current_mvp())
+
+        self._pole_vao.bind()
+        self._pole_pos_vbo.bind()
+        GL.glEnableVertexAttribArray(0)
+        GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
+        self._pole_pos_vbo.release()
+        self._pole_col_vbo.bind()
+        GL.glEnableVertexAttribArray(1)
+        GL.glVertexAttribPointer(1, 3, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
+        self._pole_col_vbo.release()
+
+        GL.glLineWidth(1.0)
+        GL.glDrawArrays(GL.GL_LINES, 0, self._n_pole_vertices)
+
+        GL.glDisableVertexAttribArray(0)
+        GL.glDisableVertexAttribArray(1)
+        self._pole_vao.release()
+        prog.release()
+
     # ------------------------------------------------------------------
     # QPainter overlay (markers + title + legend)
     # ------------------------------------------------------------------
@@ -3276,24 +4904,47 @@ class GLMeshViewer(QOpenGLWidget):
     def _draw_overlays(self) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        self._draw_editor_grid(painter)
         self._draw_editor_selection(painter)
         self._draw_editor_marquee(painter)
         self._draw_mesh_failure_outline(painter)
         self._draw_roi_highlights(painter)
         self._draw_primitive_selection(painter)
+        self._draw_pending_links(painter)
+        self._draw_series_links(painter)
         self._draw_overlay_labels(painter, on_top=False)
-        self._draw_markers(painter)
+        if self._marker_program is not None:
+            # Native GL between the painter passes keeps the stacking the
+            # QPainter glyphs had (above the labels / links drawn so far,
+            # below the on-top labels and chips), while depth-testing the
+            # glyphs against the scene depth still in this framebuffer -
+            # or, with see-through copper, compositing the marker layer
+            # paintGL rendered (see _render_marker_layer).
+            inst = self._mk_inst
+            if inst is None:
+                inst = self._build_marker_instances()
+            if self._mk_layer_ready or inst.shape[0]:
+                painter.beginNativePainting()
+                try:
+                    if self._mk_layer_ready:
+                        self._composite_marker_layer()
+                    else:
+                        self._draw_markers_gl(inst)
+                finally:
+                    painter.endNativePainting()
+        else:
+            self._draw_markers(painter)
         # Second label pass: ``on_top`` labels (e.g. via-span text) sit
         # above the marker dots so they stay legible inside the via.
         self._draw_overlay_labels(painter, on_top=True)
+        self._draw_board_origin(painter)
+        self._draw_relief_axis(painter)
         self._draw_measurement_line(painter)
         self._draw_overlay_chip(
             painter, self._overlay_top_left_html, anchor_right=False
         )
         # Top-right corner: structured legend takes precedence over the
         # plain-HTML chip so per-row click handling stays consistent.
-        # Reset the hit-test list each paint — only the chip drawn this
+        # Reset the hit-test list each paint - only the chip drawn this
         # frame contributes rects.
         self._legend_row_rects = []
         if self._overlay_top_right_legend:
@@ -3304,19 +4955,21 @@ class GLMeshViewer(QOpenGLWidget):
             )
         painter.end()
 
-    def _draw_editor_grid(self, painter: QPainter) -> None:
-        """Faint world-mm grid for editor mode. 2D only — a grid drawn over
-        the stacked layers in 3D would just be visual noise. The spacing
-        snaps to a 1/2/5×10ⁿ mm value chosen so adjacent lines land roughly
-        70 px apart at the current zoom; lines on whole-10ⁿ-mm coordinates
-        are drawn slightly brighter as a coarse reference."""
-        if not self._editor_mode or self._view_mode == "3d":
-            return
+    def _draw_editor_grid(self) -> None:
+        """Faint world-mm grid for editor mode, drawn in GL right after the
+        clear so the copper and every other pass paints over it (it is a
+        background, not an overlay). 2D only - a grid drawn over the stacked
+        layers in 3D would just be visual noise. The spacing snaps to a
+        1/2/5×10ⁿ mm value chosen so adjacent lines land roughly 70 px apart
+        at the current zoom; every 5th line is drawn slightly brighter as a
+        coarse reference.
+
+        Lines are thin world-space quads (1 screen px wide) rather than
+        GL_LINES, so they keep the same weight under supersampling. The
+        line shader is opaque, so the faint colours are pre-blended with
+        the editor background they are drawn onto."""
         mpp = max(float(self._mm_per_pixel), 1e-9)
-        w, h = float(self.width()), float(self.height())
         raw_mm = 70.0 * mpp
-        if raw_mm <= 0.0:
-            return
         base = 10.0 ** math.floor(math.log10(raw_mm))
         step_mm = base
         for mult in (1.0, 2.0, 5.0, 10.0):
@@ -3324,32 +4977,66 @@ class GLMeshViewer(QOpenGLWidget):
             if step_mm / mpp >= 70.0:
                 break
         x_min, x_max, y_min, y_max = self.view_range()
-        major_every = 5   # every 5th line is the brighter "major" line
-        thin = QPen(QColor(120, 150, 210, 45))
-        thick = QPen(QColor(140, 170, 230, 90))
-        for pen in (thin, thick):
-            pen.setWidthF(1.0)
-            pen.setCosmetic(True)
-        painter.save()
-        i0 = math.ceil(x_min / step_mm)
-        i = i0
-        x = i0 * step_mm
-        while x <= x_max:
-            px, _ = self.world_to_screen(x, y_min)
-            painter.setPen(thick if i % major_every == 0 else thin)
-            painter.drawLine(QPointF(px, 0.0), QPointF(px, h))
-            i += 1
-            x += step_mm
-        j0 = math.ceil(y_min / step_mm)
-        j = j0
-        y = j0 * step_mm
-        while y <= y_max:
-            _, py = self.world_to_screen(x_min, y)
-            painter.setPen(thick if j % major_every == 0 else thin)
-            painter.drawLine(QPointF(0.0, py), QPointF(w, py))
-            j += 1
-            y += step_mm
-        painter.restore()
+        major_every = 5
+        bg = np.asarray(self._bg_editor, dtype=np.float32)
+
+        def _blend(rgb: tuple[int, int, int], a: int) -> np.ndarray:
+            c = np.asarray(rgb, dtype=np.float32) / 255.0
+            k = a / 255.0
+            return bg * (1.0 - k) + c * k
+
+        thin_c = _blend((120, 150, 210), 45)
+        thick_c = _blend((140, 170, 230), 90)
+        hw = 0.5 * mpp   # half a screen pixel, in mm
+
+        xs = np.arange(math.ceil(x_min / step_mm),
+                       math.floor(x_max / step_mm) + 1)
+        ys = np.arange(math.ceil(y_min / step_mm),
+                       math.floor(y_max / step_mm) + 1)
+        n_lines = len(xs) + len(ys)
+        if n_lines == 0:
+            return
+        pos = np.zeros((n_lines, 6, 3), dtype=np.float32)
+        col = np.empty((n_lines, 6, 3), dtype=np.float32)
+        # Quad corners (two triangles) per line.
+        if len(xs):
+            x = xs * step_mm
+            x0, x1 = x - hw, x + hw
+            pos[:len(xs), :, 0] = np.stack([x0, x1, x1, x0, x1, x0], axis=1)
+            pos[:len(xs), :, 1] = np.array(
+                [y_min, y_min, y_max, y_min, y_max, y_max])
+            col[:len(xs)] = np.where(
+                (xs % major_every == 0)[:, None, None], thick_c, thin_c)
+        if len(ys):
+            y = ys * step_mm
+            y0, y1 = y - hw, y + hw
+            pos[len(xs):, :, 0] = np.array(
+                [x_min, x_max, x_max, x_min, x_max, x_min])
+            pos[len(xs):, :, 1] = np.stack([y0, y0, y1, y0, y1, y1], axis=1)
+            col[len(xs):] = np.where(
+                (ys % major_every == 0)[:, None, None], thick_c, thin_c)
+        pos = np.ascontiguousarray(pos.reshape(-1, 3))
+        col = np.ascontiguousarray(col.reshape(-1, 3))
+
+        prog = self._line_program
+        prog.bind()
+        prog.setUniformValue(self._line_u_mvp_loc, self._current_mvp())
+        self._grid_vao.bind()
+        self._grid_pos_vbo.bind()
+        self._grid_pos_vbo.allocate(pos.tobytes(), pos.nbytes)
+        GL.glEnableVertexAttribArray(0)
+        GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
+        self._grid_pos_vbo.release()
+        self._grid_col_vbo.bind()
+        self._grid_col_vbo.allocate(col.tobytes(), col.nbytes)
+        GL.glEnableVertexAttribArray(1)
+        GL.glVertexAttribPointer(1, 3, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
+        self._grid_col_vbo.release()
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, pos.shape[0])
+        GL.glDisableVertexAttribArray(0)
+        GL.glDisableVertexAttribArray(1)
+        self._grid_vao.release()
+        prog.release()
 
     def _draw_editor_selection(self, painter: QPainter) -> None:
         """Yellow box around each editor-mode component selection - the
@@ -3437,7 +5124,7 @@ class GLMeshViewer(QOpenGLWidget):
     def _draw_roi_highlights(self, painter: QPainter) -> None:
         """Copper ROI suggestions: a solid line along an edge worth widening,
         a dashed outline round a region worth a parallel layer, a ring on a
-        via worth doubling — each tagged with its rank in the list."""
+        via worth doubling - each tagged with its rank in the list."""
         items = self._roi_highlights
         if not items:
             return
@@ -3551,6 +5238,124 @@ class GLMeshViewer(QOpenGLWidget):
                 [QPointF(x, y) for x, y in zip(px, py)]))
         painter.restore()
 
+    def _draw_board_origin(self, painter: QPainter) -> None:
+        """Draw the board origin glyph - a circle with a cross through it,
+        a fixed size in pixels - at world (0 mm, 0 mm), projected through
+        :meth:`world_to_screen` so it tracks pan / zoom and the 3D camera.
+        White over a dark halo so it reads on copper and background alike.
+        Nothing is drawn when the origin is behind the 3D camera or off
+        screen."""
+        if not self._show_board_origin:
+            return
+        x_px, y_px = self.world_to_screen(0.0, 0.0)
+        r = 7.0
+        arm = 12.0
+        if (x_px < -arm or y_px < -arm
+                or x_px > self.width() + arm
+                or y_px > self.height() + arm):
+            return
+        c = QPointF(x_px, y_px)
+        painter.save()
+        painter.setBrush(Qt.NoBrush)
+        for colour, width in (("#000000", 3.0), ("#ffffff", 1.2)):
+            pen = QPen(QColor(colour))
+            pen.setWidthF(width)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.drawEllipse(c, r, r)
+            painter.drawLine(QPointF(x_px - arm, y_px),
+                             QPointF(x_px + arm, y_px))
+            painter.drawLine(QPointF(x_px, y_px - arm),
+                             QPointF(x_px, y_px + arm))
+        painter.restore()
+
+    def _draw_relief_axis(self, painter: QPainter) -> None:
+        """Draw the relief axis (see :meth:`set_relief_axis`): a vertical
+        ruler from the bottom to the top of the relief, with a tick and a
+        value at each entry of ``ticks`` and the unit above it. White over
+        a dark halo so it reads on copper and background alike. Ticks
+        and values sit on the side of the ruler facing away from the
+        copper. Skipped when the ruler is seen too nearly end-on to carry
+        labels."""
+        placed = self.relief_axis_world()
+        if placed is None:
+            return
+        x, y, z_base, z_top = placed
+        ticks, unit, (x_min, x_max, y_min, y_max) = self._relief_axis
+        bx, by = self.world_to_screen(x, y, z_base)
+        tx, ty = self.world_to_screen(x, y, z_top)
+        if min(bx, by, tx, ty) < -1e8:
+            return
+        length = math.hypot(tx - bx, ty - by)
+        if length < 24.0:
+            return
+        base, top = QPointF(bx, by), QPointF(tx, ty)
+        tick_len = 6.0
+        # Unit normal of the ruler on screen, turned to point away from
+        # the middle of the copper: the side the ticks and values go on.
+        nx, ny = (ty - by) / length, -(tx - bx) / length
+        mx_px, my_px = self.world_to_screen(
+            0.5 * (x_min + x_max), 0.5 * (y_min + y_max),
+            0.5 * (z_base + z_top))
+        if mx_px > -1e8 and (nx * (mx_px - 0.5 * (bx + tx))
+                              + ny * (my_px - 0.5 * (by + ty))) > 0.0:
+            nx, ny = -nx, -ny
+        painter.save()
+        painter.setBrush(Qt.NoBrush)
+        font = QFont(painter.font())
+        font.setPixelSize(12)
+        fm = QFontMetricsF(font)
+        cap = fm.capHeight() if fm.capHeight() > 0 else fm.ascent()
+        # Tick positions along the ruler, bottom to top. Labels closer
+        # together than a line of text are dropped (the tick stays).
+        marks: list[tuple[float, float, str]] = []
+        last_d: float | None = None
+        for t, text in sorted(ticks):
+            if not 0.0 <= t <= 1.0:
+                continue
+            mx = bx + (tx - bx) * t
+            my = by + (ty - by) * t
+            if last_d is not None and (t * length - last_d) < fm.height():
+                text = ""
+            else:
+                last_d = t * length
+            marks.append((mx, my, text))
+        for colour, width in (("#000000", 3.5), ("#ffffff", 1.4)):
+            pen = QPen(QColor(colour))
+            pen.setWidthF(width)
+            pen.setCosmetic(True)
+            pen.setCapStyle(Qt.RoundCap)
+            painter.setPen(pen)
+            painter.drawLine(base, top)
+            for mx, my, _text in marks:
+                painter.drawLine(QPointF(mx, my),
+                                 QPointF(mx + nx * tick_len,
+                                         my + ny * tick_len))
+        # Text as an outlined path: a dark rim keeps it legible on any
+        # colour without a backing box hiding the copper.
+        path = QPainterPath()
+        for mx, my, text in marks:
+            if not text:
+                continue
+            w = fm.horizontalAdvance(text)
+            # Centre of the text box, just past the end of its tick.
+            reach = tick_len + 4.0 + 0.5 * (abs(nx) * w + abs(ny) * cap)
+            path.addText(QPointF(mx + nx * reach - 0.5 * w,
+                                 my + ny * reach + 0.5 * cap), font, text)
+        if unit:
+            w = fm.horizontalAdvance(unit)
+            # Past the top end, in line with the ruler.
+            ux, uy = (tx - bx) / length, (ty - by) / length
+            reach = 8.0 + 0.5 * (abs(ux) * w + abs(uy) * cap)
+            path.addText(QPointF(tx + ux * reach - 0.5 * w,
+                                 ty + uy * reach + 0.5 * cap), font, unit)
+        rim = QPen(QColor("#000000"))
+        rim.setWidthF(3.0)
+        rim.setJoinStyle(Qt.RoundJoin)
+        painter.strokePath(path, rim)
+        painter.fillPath(path, QBrush(QColor("#ffffff")))
+        painter.restore()
+
     def _draw_measurement_line(self, painter: QPainter) -> None:
         """Draw the host-supplied measurement line (Shift-drag voltage
         probe) as a thin white segment in pixel space, plus a small
@@ -3564,7 +5369,7 @@ class GLMeshViewer(QOpenGLWidget):
         x0_px, y0_px = self.world_to_screen(x0_mm, y0_mm)
         x1_px, y1_px = self.world_to_screen(x1_mm, y1_mm)
         # world_to_screen returns -1e9 sentinels for behind-camera points
-        # in 3D — drop the line entirely if either endpoint is invalid.
+        # in 3D - drop the line entirely if either endpoint is invalid.
         if min(x0_px, x1_px) < -1e8 or min(y0_px, y1_px) < -1e8:
             return
         painter.save()
@@ -3601,7 +5406,7 @@ class GLMeshViewer(QOpenGLWidget):
         w, h = self.width(), self.height()
         painter.save()
         font = QFont(painter.font())
-        # Batch-project every anchor for this pass in one call — in 3D this
+        # Batch-project every anchor for this pass in one call - in 3D this
         # builds the MVP once instead of once per label (world_to_screen rebuilds
         # it every call). _project_points_screen matches world_to_screen element
         # for element, so culling / positioning below is unchanged; only the
@@ -3628,7 +5433,7 @@ class GLMeshViewer(QOpenGLWidget):
                 continue
             size_px = float(lab.get("height_mm", 1.0) or 1.0) / mpp
             if size_px < 5.0:
-                continue  # too small to read at this zoom — skip
+                continue  # too small to read at this zoom - skip
             font.setPixelSize(int(round(min(size_px, 48.0))))
             painter.setFont(font)
             painter.setPen(QPen(QColor(lab.get("color", "#d0d0d0"))))
@@ -3637,7 +5442,7 @@ class GLMeshViewer(QOpenGLWidget):
             if centered:
                 fm = QFontMetricsF(font)
                 tw = fm.horizontalAdvance(text)
-                # Cap-height-based vertical centre — keeps the glyph body
+                # Cap-height-based vertical centre - keeps the glyph body
                 # visually centred on the anchor instead of dropping the
                 # baseline onto it.
                 th = fm.capHeight() if fm.capHeight() > 0 else fm.ascent()
@@ -3657,6 +5462,8 @@ class GLMeshViewer(QOpenGLWidget):
         painter.restore()
 
     def _draw_markers(self, painter: QPainter) -> None:
+        """QPainter glyphs - the fallback when the GL marker program is
+        unavailable (always on top; see :meth:`_draw_markers_gl`)."""
         if not self._markers:
             return
         mpp = max(float(self._mm_per_pixel), 1e-9)
@@ -3680,7 +5487,7 @@ class GLMeshViewer(QOpenGLWidget):
             ring_colors = group.ring_colors
             ring_w = float(group.ring_width)
             rings_on = ring_w > 0.0 and ring_colors is not None
-            # Project + size + viewport-cull the whole group in numpy — one MVP
+            # Project + size + viewport-cull the whole group in numpy - one MVP
             # matmul (3D) or affine (2D) instead of a per-marker world_to_screen
             # Python call, and the QPainter loop below runs only over the
             # on-screen survivors. World-space sizing scales each marker with
@@ -3781,7 +5588,7 @@ class GLMeshViewer(QOpenGLWidget):
             ])
             painter.drawPolygon(poly)
         elif symbol == "star":
-            # 5-pointed star — outer radius r, inner radius r*0.4.
+            # 5-pointed star - outer radius r, inner radius r*0.4.
             outer = r
             inner = r * 0.4
             poly = QPolygonF()
@@ -3810,7 +5617,7 @@ class GLMeshViewer(QOpenGLWidget):
             # same `size`. The triangle is NOT centred within its `size`
             # square (apex at ±r, base at ∓0.5r), so a plain centred
             # square leaves a gap one side and clips the apex on the
-            # other — this draws the triangle's true bounding rectangle
+            # other - this draws the triangle's true bounding rectangle
             # instead, plus a hairline pad so the box stroke clears the
             # triangle's own outline.
             pad = 2.0
@@ -3821,7 +5628,7 @@ class GLMeshViewer(QOpenGLWidget):
                 y0, y1 = py - r * 0.5 - pad, py + r + pad
             painter.drawRect(QRectF(px - half_w, y0, 2.0 * half_w, y1 - y0))
         elif symbol == "bolt":
-            # Lightning bolt — 7-point concave polygon. Geometry lifted
+            # Lightning bolt - 7-point concave polygon. Geometry lifted
             # from the Material Design ``flash_on`` icon and normalised
             # to ±1 from the marker centre.
             pts = (
@@ -3837,7 +5644,7 @@ class GLMeshViewer(QOpenGLWidget):
                 QPointF(px + dx * r, py + dy * r) for dx, dy in pts
             ]))
         elif symbol == "target":
-            # Bullseye — outer filled circle in the marker's brush
+            # Bullseye - outer filled circle in the marker's brush
             # colour, with a small contrasting centre dot stamped on
             # top so it reads as a target / "here" pin at any zoom.
             painter.drawEllipse(QPointF(px, py), r, r)
@@ -3857,7 +5664,7 @@ class GLMeshViewer(QOpenGLWidget):
         # Cache the parsed + laid-out QTextDocument keyed on the HTML. The chip
         # content is static while panning/zooming (only its position moves), so
         # this skips the setHtml + adjustSize reparse every frame; only
-        # drawContents (the actual paint) runs per frame. The cache is capped —
+        # drawContents (the actual paint) runs per frame. The cache is capped -
         # the HTML changes when the probe readout does, but only a couple of
         # chips are ever live.
         cache = getattr(self, "_overlay_chip_doc_cache", None)
@@ -3867,7 +5674,7 @@ class GLMeshViewer(QOpenGLWidget):
         if entry is None:
             doc = QTextDocument()
             doc.setDefaultFont(QFont("Segoe UI", 9))
-            # Force light text — the dark chip background otherwise eats the
+            # Force light text - the dark chip background otherwise eats the
             # default near-black foreground.
             doc.setDefaultStyleSheet(
                 "body, p, table, td, span { color: #e6e6e6; }")
@@ -3886,7 +5693,7 @@ class GLMeshViewer(QOpenGLWidget):
             x = margin
         y = margin
         # Background + border in one drawRect. Setting BOTH pen and
-        # brush explicitly here is critical — _draw_markers leaves the
+        # brush explicitly here is critical - _draw_markers leaves the
         # painter's brush set to whatever the last marker group used
         # (e.g. the yellow Vias-tab "Go" highlight), and drawRect would
         # otherwise re-fill the chip interior with that leftover brush.
@@ -3899,7 +5706,7 @@ class GLMeshViewer(QOpenGLWidget):
         doc.drawContents(painter)
         painter.restore()
 
-    # Top-right legend chip — manual layout (instead of QTextDocument) so
+    # Top-right legend chip - manual layout (instead of QTextDocument) so
     # we can compute exact per-row rects for click hit-testing and draw a
     # diagonal slash across rows whose ``hidden`` flag is set. Layout
     # mirrors the table the plain-HTML legend used: glyph swatch column,
@@ -3959,7 +5766,7 @@ class GLMeshViewer(QOpenGLWidget):
                              Qt.AlignVCenter | Qt.AlignLeft, r.label)
 
             if r.hidden:
-                # Diagonal slash matching the eye-icon off-state — drawn
+                # Diagonal slash matching the eye-icon off-state - drawn
                 # across the row's interior so both the swatch and label
                 # read as "visibility off". Same bright neutral tone as
                 # the label text so it stays visible on any swatch colour.
@@ -4014,8 +5821,10 @@ class GLMeshViewer(QOpenGLWidget):
                 ev.accept()
                 return
             # Editor mode: a left press that lands on a draggable free
-            # marker becomes a marker drag rather than a pan / click.
-            if (self._editor_mode and self._view_mode == "2d"
+            # marker becomes a marker drag rather than a pan / click. Same
+            # for a What-If punched via while punching.
+            if (self._marker_drag_allowed()
+                    and self._view_mode == "2d"
                     and self._editor_drag_hit_test is not None):
                 wx, wy = self.screen_to_world(ev.position().x(),
                                               ev.position().y())
@@ -4070,7 +5879,7 @@ class GLMeshViewer(QOpenGLWidget):
                 self._middle_press_mpp = self._mm_per_pixel
             else:
                 # 3D: dolly the camera in/out (pivots around the camera
-                # target — simplest sensible behaviour without ray-casts).
+                # target - simplest sensible behaviour without ray-casts).
                 self._middle_press_distance = self._cam_distance
             ev.accept()
             return
@@ -4078,7 +5887,7 @@ class GLMeshViewer(QOpenGLWidget):
 
     def mouseMoveEvent(self, ev) -> None:
         pos = ev.position()
-        # Editor-mode free-marker drag — report the cursor world position
+        # Editor-mode free-marker drag - report the cursor world position
         # to the host and skip every pan / hover code path below.
         if self._editor_drag_active:
             wx, wy = self.screen_to_world(pos.x(), pos.y())
@@ -4094,7 +5903,8 @@ class GLMeshViewer(QOpenGLWidget):
                 and self._middle_press_origin is None):
             if self._legend_row_key_at(pos) is not None:
                 self._apply_editor_cursor("pointing")
-            elif (self._editor_mode and self._view_mode == "2d"
+            elif (self._marker_drag_allowed()
+                    and self._view_mode == "2d"
                     and self._editor_drag_hit_test is not None):
                 hx, hy = self.screen_to_world(pos.x(), pos.y())
                 try:
@@ -4118,7 +5928,8 @@ class GLMeshViewer(QOpenGLWidget):
             # Past the threshold in 2D editor mode the drag is a marquee.
             # ``_is_panning`` already suppresses the release-click, so the
             # band costs nothing but the repaint.
-            if (self._is_panning and self._editor_mode
+            if (self._is_panning
+                    and (self._editor_mode or self._punch_mode)
                     and self._view_mode == "2d"):
                 self._marquee_px = (float(self._press_origin.x()),
                                     float(self._press_origin.y()),
@@ -4216,7 +6027,7 @@ class GLMeshViewer(QOpenGLWidget):
     def mouseReleaseEvent(self, ev) -> None:
         if ev.button() == Qt.LeftButton:
             if self._legend_press_consumed:
-                # Matching release for a legend-row click — swallow it so
+                # Matching release for a legend-row click - swallow it so
                 # the host's empty-space ``clicked`` handler doesn't fire.
                 self._legend_press_consumed = False
                 ev.accept()
@@ -4242,8 +6053,11 @@ class GLMeshViewer(QOpenGLWidget):
                 wx0, wy0 = self.screen_to_world(band[0], band[1])
                 wx1, wy1 = self.screen_to_world(band[2], band[3])
                 additive, toggle = self._marquee_mods
-                self.editorMarqueeSelected.emit(
-                    wx0, wy0, wx1, wy1, additive, toggle)
+                if self._editor_mode:
+                    self.editorMarqueeSelected.emit(
+                        wx0, wy0, wx1, wy1, additive, toggle)
+                else:
+                    self.punchBandSwept.emit(wx0, wy0, wx1, wy1, additive)
                 ev.accept()
                 return
             if not was_panning:
@@ -4264,7 +6078,7 @@ class GLMeshViewer(QOpenGLWidget):
         super().mouseReleaseEvent(ev)
 
     def contextMenuEvent(self, ev) -> None:
-        # Swallow the default right-click context menu — right-button
+        # Swallow the default right-click context menu - right-button
         # drag is the pan gesture in both 2D and 3D modes, so a popup
         # would only get in the way.
         ev.accept()
@@ -4284,7 +6098,7 @@ class GLMeshViewer(QOpenGLWidget):
             self.update()
             ev.accept()
             return
-        # 2D: zoom around the cursor — keep the world point under the
+        # 2D: zoom around the cursor - keep the world point under the
         # mouse fixed across the scale change.
         pos = ev.position()
         wx_before, wy_before = self.screen_to_world(pos.x(), pos.y())

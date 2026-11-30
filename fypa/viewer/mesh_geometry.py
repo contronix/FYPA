@@ -11,7 +11,7 @@ def _drill_footprint_xy(x: float, y: float, radius: float,
                         slot: tuple[float, float, float, bool] | None,
                         n_segments: int) -> np.ndarray:
     """Open perimeter ring ``(M, 2)`` of a drill footprint centred at
-    ``(x, y)`` — a circle of ``radius``, or a slot when ``slot`` =
+    ``(x, y)`` - a circle of ``radius``, or a slot when ``slot`` =
     ``(length_mm, width_mm, rotation_deg, rounded)`` (an obround when
     ``rounded`` else a square-cornered rectangle).
 
@@ -40,7 +40,7 @@ def _generate_disk_cap(
     n_segments: int = 10,
     slot: tuple[float, float, float, bool] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Filled drill-footprint cap at ``(x, y, z)`` — triangle fan from centre
+    """Filled drill-footprint cap at ``(x, y, z)`` - triangle fan from centre
     to rim. A circle by default, or an obround when ``slot`` is given.
 
     Returns ``(positions, colors)`` float32 arrays ready for GL_TRIANGLES.
@@ -71,13 +71,26 @@ def _generate_via_cylinder(x: float, y: float, z_top: float, z_bottom: float,
     ``(x, y)`` extending from ``z_top`` to ``z_bottom``.
 
     A round barrel (cylinder) by default, or an obround barrel (slot) when
-    ``slot`` = ``(length_mm, width_mm, rotation_deg)`` — the 3D counterpart
+    ``slot`` = ``(length_mm, width_mm, rotation_deg)`` - the 3D counterpart
     of a slotted plated through-hole. Returns ``(positions, colors)`` float32
     arrays suitable for :meth:`gl_mesh_viewer.GLMeshViewer.set_cylinders`.
     Each side facet contributes two triangles (six vertices) drawn via
-    ``GL_TRIANGLES``. Caps are omitted — the user's view only ever sees the
+    ``GL_TRIANGLES``. Caps are omitted - the user's view only ever sees the
     side surface in PDN inspection.
     """
+    if slot is None:
+        # Round barrel - by far the common case, and a board has thousands.
+        # Same vertices in the same order as the general path below, built
+        # from a per-segment-count template instead of a dozen small array
+        # constructions per via.
+        cos_a, sin_a, ring_idx, is_top = _round_barrel_template(n_segments)
+        out = np.empty((ring_idx.size, 3), dtype=np.float32)
+        out[:, 0] = (x + radius * cos_a)[ring_idx]
+        out[:, 1] = (y + radius * sin_a)[ring_idx]
+        out[:, 2] = np.where(is_top, z_top, z_bottom)
+        col = np.empty((ring_idx.size, 3), dtype=np.float32)
+        col[:] = color_rgb
+        return out, col
     fp = _drill_footprint_xy(x, y, radius, slot, n_segments)
     fp_next = np.roll(fp, -1, axis=0)
     m = fp.shape[0]
@@ -100,6 +113,28 @@ def _generate_via_cylinder(x: float, y: float, z_top: float, z_bottom: float,
     return out, col
 
 
+
+
+_ROUND_BARREL_TEMPLATES: dict[int, tuple] = {}
+
+
+def _round_barrel_template(n_segments: int) -> tuple:
+    """``(cos, sin, ring_idx, is_top)`` for a round barrel of ``n_segments``
+    facets: the unit-circle samples :func:`_drill_footprint_xy` uses, and for
+    each of the ``6 * n_segments`` output vertices which ring sample it sits
+    on and whether it is on the top rim."""
+    tpl = _ROUND_BARREL_TEMPLATES.get(n_segments)
+    if tpl is None:
+        angles = np.linspace(0.0, 2.0 * np.pi, n_segments, endpoint=False)
+        i = np.arange(n_segments)
+        nxt = (i + 1) % n_segments
+        # Per facet: top1, bot1, top2, top2, bot1, bot2.
+        ring_idx = np.column_stack((i, i, nxt, nxt, i, nxt)).ravel()
+        is_top = np.tile(np.array([True, False, True, True, False, False]),
+                         n_segments)
+        tpl = (np.cos(angles), np.sin(angles), ring_idx, is_top)
+        _ROUND_BARREL_TEMPLATES[n_segments] = tpl
+    return tpl
 
 
 def _generate_via_cylinder_gradient(
@@ -145,7 +180,7 @@ def _generate_via_cylinder_gradient(
 def _apply_alpha(col_rgb: np.ndarray, alpha: float) -> np.ndarray:
     """Append a constant alpha column to an (N, 3) RGB colour array,
     returning an (N, 4) RGBA array. Used to fade via-barrel sections that
-    carry no rail current — the cylinder batch is alpha-blended, so a
+    carry no rail current - the cylinder batch is alpha-blended, so a
     sub-1.0 alpha renders that section as a faint ghost."""
     a = np.full((col_rgb.shape[0], 1), float(alpha), dtype=np.float32)
     return np.concatenate(
@@ -197,7 +232,7 @@ def _extrude_to_prism(
       the prism so we don't waste triangles on them.
 
     Per-vertex value (used by the colormap shader) is duplicated top↔bottom
-    so the copper is uniformly coloured through its thickness — matches the
+    so the copper is uniformly coloured through its thickness - matches the
     FEM's sheet-conductor assumption (no in-z variation).
 
     Returns ``(xs, ys, zs, vs, tris)`` ready to feed into the GL viewer's
@@ -222,30 +257,56 @@ def _extrude_to_prism(
     new_zs[n:] = z_bot
     new_vs = np.concatenate([vs, vs])
 
+    return new_xs, new_ys, new_zs, new_vs, _prism_triangles(tris, n)
+
+
+def _prism_triangles(tris: np.ndarray, n: int) -> np.ndarray:
+    """Triangle indices of the prism :func:`_extrude_to_prism` builds from a
+    flat mesh of ``n`` vertices: the top face, the bottom face (vertices
+    ``n .. 2n``, reversed winding) and two triangles per boundary edge.
+
+    Depends only on the mesh topology, not on where the layer sits in z, so
+    the viewer caches it per layer - finding the boundary edges is the
+    expensive part of an extrusion.
+    """
     top_tris = tris.astype(np.int64, copy=False)
     bot_tris = tris[:, [0, 2, 1]].astype(np.int64) + n
 
-    # Boundary edges = those incident to exactly one triangle.
+    # Boundary edges = those incident to exactly one triangle. Each
+    # triangle contributes its three edges, stored low vertex first so the
+    # two triangles sharing an edge agree on it.
     m = tris.shape[0]
-    edges = np.empty((3 * m, 2), dtype=np.int64)
-    edges[0::3] = np.sort(tris[:, [0, 1]], axis=1)
-    edges[1::3] = np.sort(tris[:, [1, 2]], axis=1)
-    edges[2::3] = np.sort(tris[:, [2, 0]], axis=1)
-    _, inverse, counts = np.unique(edges, axis=0,
-                                    return_inverse=True, return_counts=True)
-    boundary_mask = counts[inverse] == 1
-    bedges = edges[boundary_mask]
+    t0, t1, t2 = top_tris[:, 0], top_tris[:, 1], top_tris[:, 2]
+    lo = np.empty(3 * m, dtype=np.int64)
+    hi = np.empty(3 * m, dtype=np.int64)
+    for k, (p, q) in enumerate(((t0, t1), (t1, t2), (t2, t0))):
+        lo[k::3] = np.minimum(p, q)
+        hi[k::3] = np.maximum(p, q)
+    # One integer key per undirected edge, sorted once: an edge is on the
+    # boundary when its key has no equal neighbour in the sorted run. (This
+    # replaced np.unique over (a, b) rows, which sorts tuples and was most
+    # of the cost of switching to 3D on a large board.)
+    keys = lo * np.int64(n) + hi
+    order = np.argsort(keys, kind="stable")
+    sorted_keys = keys[order]
+    differs = sorted_keys[1:] != sorted_keys[:-1]
+    once = np.empty(3 * m, dtype=bool)
+    once[0] = True
+    once[1:] = differs
+    once[:-1] &= differs
+    boundary_mask = np.empty(3 * m, dtype=bool)
+    boundary_mask[order] = once
 
     # Each boundary edge (a, b) → two triangles forming the side-wall
     # quad: (a_top, b_top, b_bot) and (a_top, b_bot, a_bot).
-    a = bedges[:, 0]
-    b = bedges[:, 1]
+    a = lo[boundary_mask]
+    b = hi[boundary_mask]
     wall_1 = np.column_stack([a, b, b + n])
     wall_2 = np.column_stack([a, b + n, a + n])
 
     all_tris = np.concatenate([top_tris, bot_tris, wall_1, wall_2],
                               axis=0).astype(np.int32, copy=False)
-    return new_xs, new_ys, new_zs, new_vs, all_tris
+    return all_tris
 
 
 
@@ -291,21 +352,21 @@ def _shape_outline_segments(shape) -> np.ndarray:
 
 
 class _FastTriSampler:
-    """Point-samples a triangulated linear scalar field — a drop-in
+    """Point-samples a triangulated linear scalar field - a drop-in
     replacement for :class:`matplotlib.tri.LinearTriInterpolator` that
     skips its ``TrapezoidMapTriFinder``.
 
     Matplotlib builds that trapezoid map eagerly inside the interpolator
     constructor. On a large copper plane (a GND pour reaches 300k+
-    triangles) that takes 3–10 s and froze the GUI for several seconds
-    the first time the hover probe touched the plane — the per-layer
+    triangles) that takes 3-10 s and froze the GUI for several seconds
+    the first time the hover probe touched the plane - the per-layer
     interpolator cache is why only the *first* hover stalled.
 
     This sampler instead builds a ``cKDTree`` over triangle centroids
-    (pure C, ~50–80x faster to construct) and, at query time,
+    (pure C, ~50-80x faster to construct) and, at query time,
     barycentric-interpolates the nearest triangle that contains the
-    point. The interpolation is mathematically identical — linear over
-    each triangle — so results match ``LinearTriInterpolator`` to
+    point. The interpolation is mathematically identical - linear over
+    each triangle - so results match ``LinearTriInterpolator`` to
     floating-point precision (verified <1e-16 V across every GND plane
     in the example projects). Same pure-C-spatial-index swap the Vias /
     Nodes report tables already use (see :meth:`PdnViewer._compute_via_report`).
@@ -313,7 +374,7 @@ class _FastTriSampler:
 
     # Candidate triangles examined per query. For any quality mesh the
     # containing triangle's centroid is among the nearest few; 32 is a
-    # wide safety margin — verified to give zero strict-inside misses
+    # wide safety margin - verified to give zero strict-inside misses
     # across every GND plane in the bundled example designs.
     _K: int = 32
 
@@ -344,10 +405,9 @@ class _FastTriSampler:
                              compact_nodes=False)
         self._k = int(min(self._K, max(1, tris.shape[0])))
 
-    def __call__(self, x: float, y: float):
-        """Sample the field at world coords (x, y). Returns a 0-d
-        ``numpy`` masked array — the same type ``LinearTriInterpolator``
-        returns — masked when the point is off the mesh."""
+    def _best_candidate(self, x: float, y: float):
+        """``(triangle index, (t, u, w), min weight)`` of the candidate
+        triangle (x, y) is most inside; ``min weight >= 0`` means inside."""
         _d, idx = self._tree.query((x, y), k=self._k)
         idx = np.atleast_1d(idx)
         px = x - self._ax[idx]
@@ -355,22 +415,50 @@ class _FastTriSampler:
         v0x, v0y = self._v0x[idx], self._v0y[idx]
         v1x, v1y = self._v1x[idx], self._v1y[idx]
         inv = self._inv_det[idx]
-        # Barycentric weights of (x, y) for each candidate triangle:
-        # p - a = u*(b - a) + w*(c - a); the third weight is 1 - u - w.
         u = (px * v1y - v1x * py) * inv
         w = (v0x * py - px * v0y) * inv
         t = 1.0 - u - w
         min_w = np.minimum(np.minimum(t, u), w)
-        min_w[inv == 0.0] = -np.inf          # never pick a degenerate tri
-        j = int(np.argmax(min_w))            # triangle the point is "most inside"
-        if min_w[j] < -0.5:
-            # Well outside every candidate triangle — a genuine off-mesh
+        min_w[inv == 0.0] = -np.inf
+        j = int(np.argmax(min_w))
+        return int(idx[j]), (t[j], u[j], w[j]), float(min_w[j])
+
+    # Barycentric slack for :meth:`locate` - a point on a shared edge or a
+    # vertex still counts as inside despite float round-off.
+    _LOCATE_EPS: float = 1e-9
+
+    def locate(self, x: float, y: float) -> int:
+        """Index of the triangle containing (x, y), or ``-1`` off the mesh -
+        what ``Triangulation.get_trifinder()(x, y)`` returns, without
+        building matplotlib's trapezoid map (seconds on a large plane)."""
+        ti, _w, min_w = self._best_candidate(x, y)
+        if min_w >= -self._LOCATE_EPS:
+            return ti
+        # None of the nearest centroids' triangles holds the point - off the
+        # mesh, or a long sliver whose centroid is far away. Settle it
+        # exactly with one vectorised pass over every triangle (a few ms
+        # even on a 300k-triangle plane, and only near the mesh edge).
+        px = x - self._ax
+        py = y - self._ay
+        u = (px * self._v1y - self._v1x * py) * self._inv_det
+        w = (self._v0x * py - px * self._v0y) * self._inv_det
+        inside = ((u >= -self._LOCATE_EPS) & (w >= -self._LOCATE_EPS)
+                  & (1.0 - u - w >= -self._LOCATE_EPS)
+                  & (self._inv_det != 0.0))
+        hits = np.flatnonzero(inside)
+        return int(hits[0]) if hits.size else -1
+
+    def __call__(self, x: float, y: float):
+        """Sample the field at world coords (x, y). Returns a 0-d
+        ``numpy`` masked array - the same type ``LinearTriInterpolator``
+        returns - masked when the point is off the mesh."""
+        ti, (t, u, w), min_w = self._best_candidate(x, y)
+        if min_w < -0.5:
+            # Well outside every candidate triangle - a genuine off-mesh
             # point (e.g. a meshing gap inside the copper outline). Match
             # LinearTriInterpolator's masked off-mesh result.
             return np.ma.masked_array(0.0, mask=True)
-        val = (t[j] * self._va[idx[j]]
-               + u[j] * self._vb[idx[j]]
-               + w[j] * self._vc[idx[j]])
+        val = t * self._va[ti] + u * self._vb[ti] + w * self._vc[ti]
         return np.ma.masked_array(float(val), mask=False)
 
 
@@ -379,8 +467,8 @@ class _FastTriSampler:
 def _triangulate_polygon_for_stub(poly):
     """Constrained Delaunay triangulation of a Shapely Polygon.
 
-    Returns ``(vertex_xys, triangles)`` as numpy arrays — ``(N, 2)``
-    float64 and ``(M, 3)`` int32 — in the format the viewer's
+    Returns ``(vertex_xys, triangles)`` as numpy arrays - ``(N, 2)``
+    float64 and ``(M, 3)`` int32 - in the format the viewer's
     :class:`LeanLayerSolution` expects.
 
     Uses :func:`shapely.constrained_delaunay_triangles` (GEOS 3.10+),

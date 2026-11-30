@@ -14,6 +14,7 @@ import html
 import math
 
 from fypa.report.model import (
+    design_rows,
     DETAIL_LEVELS,
     FAIL,
     PASS,
@@ -37,31 +38,31 @@ def esc(x) -> str:
 # --- number formatting ----------------------------------------------------------
 
 def fmt_v(v: float | None) -> str:
-    return "—" if v is None else f"{v:.3f} V"
+    return "-" if v is None else f"{v:.3f} V"
 
 
 def fmt_mv(v: float | None, signed: bool = False) -> str:
     if v is None:
-        return "—"
+        return "-"
     s = f"{v * 1e3:+.3g}" if signed else f"{v * 1e3:.3g}"
     return s.replace("-", "−") + " mV"
 
 
 def fmt_a(a: float | None) -> str:
     if a is None:
-        return "—"
+        return "-"
     return f"{a * 1e3:.3g} mA" if abs(a) < 0.1 else f"{a:.3g} A"
 
 
 def fmt_w(w: float | None) -> str:
     if w is None:
-        return "—"
+        return "-"
     return f"{w * 1e3:.3g} mW" if abs(w) < 1.0 else f"{w:.3g} W"
 
 
 def fmt_ohm(r: float | None) -> str:
     if r is None:
-        return "—"
+        return "-"
     if r < 1.0:
         return f"{r * 1e3:.3g} mΩ"
     return f"{r:.3g} Ω"
@@ -69,7 +70,7 @@ def fmt_ohm(r: float | None) -> str:
 
 def fmt_hz(f: float | None) -> str:
     if not f:
-        return "—"
+        return "-"
     for scale, unit in ((1e9, "GHz"), (1e6, "MHz"), (1e3, "kHz")):
         if f >= scale:
             return f"{f / scale:.3g} {unit}"
@@ -77,11 +78,11 @@ def fmt_hz(f: float | None) -> str:
 
 
 def fmt_xy(xy) -> str:
-    return "—" if not xy else f"({xy[0]:.2f}, {xy[1]:.2f})"
+    return "-" if not xy else f"({xy[0]:.2f}, {xy[1]:.2f})"
 
 
 def fmt_j(j: float | None) -> str:
-    return "—" if j is None else f"{j:.3g} A/mm"
+    return "-" if j is None else f"{j:.3g} A/mm²"
 
 
 def chip(status: str, text: str | None = None) -> str:
@@ -134,7 +135,7 @@ font-size:12px;font-weight:600;white-space:nowrap}
 .chip.pass{color:var(--pass);background:var(--pass-bg)}
 .chip.na{color:var(--na);background:var(--na-bg)}
 .chip.fail::before{content:"\\2716"}.chip.warn::before{content:"\\25B2"}
-.chip.pass::before{content:"\\2714"}.chip.na::before{content:"\\2013"}
+.chip.pass::before{content:"\\2714"}.chip.na::before{content:"\\-"}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th{text-align:left;font-weight:600;color:var(--muted);font-size:12px;
 border-bottom:1px solid var(--fg);padding:6px 8px;vertical-align:bottom}
@@ -186,7 +187,7 @@ def render_html(report: Report) -> str:
         "<!doctype html>", '<html lang="en">', "<head>",
         '<meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
-        f"<title>PDN Report — {esc(report.project_name)}</title>",
+        f"<title>PDN Report - {esc(report.project_name)}</title>",
         f"<style>{_CSS}</style>", "</head>", "<body>", '<div class="page">',
     ]
     out.append(_header(report))
@@ -213,14 +214,12 @@ def render_html(report: Report) -> str:
 
 
 def _header(r: Report) -> str:
-    rows = [("Project", r.prjpcb_path or r.project_name)]
-    if r.pcbdoc_path:
-        rows.append(("PCB", r.pcbdoc_path))
+    rows = design_rows(r)
     rows.append(("Generated", r.generated))
     rows.append(("FYPA", r.fypa_version))
     if r.settings.revision:
         rows.append(("Revision", r.settings.revision))
-    rows.append(("Prepared by", r.settings.author or "—"))
+    rows.append(("Prepared by", r.settings.author or "-"))
     meta = "".join(f"<dt>{esc(k)}</dt><dd>{esc(v)}</dd>" for k, v in rows)
     sub = r.analyses[:1].upper() + r.analyses[1:] if r.analyses else ""
     rev = f"Rev {esc(r.settings.revision)} · " if r.settings.revision else ""
@@ -233,7 +232,7 @@ def _header(r: Report) -> str:
 def _summary(r: Report) -> str:
     sev, head, why = r.verdict()
     cls = _CHIP_CLASS.get(sev, "na")
-    glyph = {FAIL: "✖", WARN: "▲", PASS: "✔", UNCHECKED: "–"}[sev]
+    glyph = {FAIL: "✖", WARN: "▲", PASS: "✔", UNCHECKED: "-"}[sev]
     counts = []
     for s, word in ((FAIL, "failure"), (WARN, "warning"),
                     (UNCHECKED, "unchecked")):
@@ -269,11 +268,11 @@ def _rail_table(r: Report) -> str:
         tr_cls = {FAIL: "row-fail", WARN: "row-warn"}.get(rail.status, "")
         if rail.kind == "return":
             cells = [link, '<td class="num muted">return</td>',
-                     '<td class="num">—</td>', '<td class="num">—</td>',
+                     '<td class="num">-</td>', '<td class="num">-</td>',
                      f'<td class="num">rise {fmt_mv(rail.ground_rise_v)}</td>',
-                     '<td class="num">—</td>']
+                     '<td class="num">-</td>']
         else:
-            margin_cls = ("bad" if "below-min-v" in codes else
+            margin_cls = ("bad" if codes & LIMIT_FAIL_CODES else
                           "caution" if "low-margin" in codes else
                           "nolimit" if rail.min_margin_v is None else "")
             margin_txt = ("no limit" if rail.min_margin_v is None
@@ -290,7 +289,7 @@ def _rail_table(r: Report) -> str:
         via_cls = "bad" if rail.vias_over else ""
         j_cls = "caution" if "current-density" in codes else ""
         cells += [f'<td class="num {via_cls}">{fmt_a(rail.max_via_a)}</td>',
-                  f'<td class="num {j_cls}">{fmt_j(rail.peak_j_a_per_mm)}</td>',
+                  f'<td class="num {j_cls}">{fmt_j(rail.peak_j_a_per_mm2)}</td>',
                   _impedance_cell(rail)]
         st = chip(rail.status)
         unchecked = rail.count(UNCHECKED)
@@ -310,7 +309,7 @@ def _rail_table(r: Report) -> str:
 def _impedance_cell(rail: RailReport) -> str:
     dec = rail.decoupling
     if rail.kind == "return" or dec is None:
-        return '<td class="nolimit">—</td>'
+        return '<td class="nolimit">-</td>'
     if not dec.analysed:
         return '<td class="nolimit">Not analysed</td>'
     if dec.meets_target:
@@ -397,8 +396,9 @@ def _condensed(rail: RailReport) -> str:
         if lowest is not None:
             txt = (f"Lowest load {esc(lowest.label)} at "
                    f"{fmt_v(lowest.v_load)}")
-            if lowest.margin_v is not None:
-                txt += f" ({fmt_mv(lowest.margin_v, signed=True)} margin)"
+            if lowest.limiting_margin_v is not None:
+                txt += (f" ({fmt_mv(lowest.limiting_margin_v, signed=True)}"
+                        " margin)")
             txt += (f", drop {fmt_mv(rail.worst_drop_v)}"
                     + (f" ({rail.worst_drop_pct:.2g} %)"
                        if rail.worst_drop_pct is not None else "") + ".")
@@ -422,6 +422,13 @@ def _condensed(rail: RailReport) -> str:
     return " ".join(parts)
 
 
+# Finding codes that mean a load is outside a voltage limit. Shared with the
+# PDF renderer.
+LIMIT_FAIL_CODES: frozenset[str] = frozenset({
+    "below-min-v", "below-min-v-worst", "above-max-v",
+})
+
+
 def lowest_load(rail: RailReport) -> LoadResult | None:
     """The load with the lowest solved voltage, if any was solved."""
     best: LoadResult | None = None
@@ -443,7 +450,9 @@ def kpi_tiles(rail: RailReport) -> list[tuple[str, str, str, str]]:
         if lowest is not None:
             sub = lowest.label + (f" · min {fmt_v(lowest.min_v)}"
                                   if lowest.min_v is not None else "")
-            tiles.append((FAIL if "below-min-v" in codes else
+            if lowest.v_low is not None:
+                sub += f" · {fmt_v(lowest.v_low)} at supply minimum"
+            tiles.append((FAIL if codes & LIMIT_FAIL_CODES else
                           WARN if "low-margin" in codes else "",
                           "Lowest load", fmt_v(lowest.v_load), sub))
         tiles.append((FAIL if "drop-budget" in codes else "", "Worst drop",
@@ -474,9 +483,9 @@ def kpi_tiles(rail: RailReport) -> list[tuple[str, str, str, str]]:
                       f"target {fmt_ohm(dec.target_ohm)}"
                       + ("" if dec.meets_target
                          else f" · {fmt_hz(dec.worst_f_hz)}")))
-    elif rail.peak_j_a_per_mm is not None:
+    elif rail.peak_j_a_per_mm2 is not None:
         tiles.append((WARN if "current-density" in codes else "", "Peak |J|",
-                      fmt_j(rail.peak_j_a_per_mm), "current density"))
+                      fmt_j(rail.peak_j_a_per_mm2), "current density"))
     return tiles
 
 
@@ -508,39 +517,89 @@ def _sec_power_path(rail: RailReport, r: Report) -> str:
     return _figure(rail, "power_path", f"Power path for {rail.name}")
 
 
+def dc_has_worst_case(rail: RailReport) -> bool:
+    """True when the DC table needs its "Worst case" column: the supply gave
+    a range, or a load has an upper limit. Shared with the PDF renderer."""
+    return any(ld.v_low is not None or ld.v_high is not None
+               for ld in rail.loads)
+
+
+def dc_worst_text(ld: LoadResult) -> str:
+    """A load's worst-case voltage(s): ``"3.105 – 3.480 V"``, or one end."""
+    if ld.v_low is not None and ld.v_high is not None:
+        return f"{ld.v_low:.3f} – {ld.v_high:.3f} V"
+    if ld.v_low is not None:
+        return fmt_v(ld.v_low)
+    if ld.v_high is not None:
+        return "≤ " + fmt_v(ld.v_high)
+    return "-"
+
+
+def dc_limit_text(ld: LoadResult) -> str:
+    """A load's limits: ``"≥ 3.000 V"``, ``"3.000 – 3.600 V"`` or ``"-"``."""
+    if ld.min_v is not None and ld.max_v is not None:
+        return f"{ld.min_v:.3f} – {ld.max_v:.3f} V"
+    if ld.min_v is not None:
+        return "≥ " + fmt_v(ld.min_v)
+    if ld.max_v is not None:
+        return "≤ " + fmt_v(ld.max_v)
+    return "-"
+
+
+def dc_worst_note(rail: RailReport) -> str:
+    """The sentence under the DC table that says what "Worst case" and
+    "Margin" mean on this rail; ``""`` when the column is not shown."""
+    if not dc_has_worst_case(rail):
+        return ""
+    if rail.source_min_v is not None and rail.source_max_v is not None:
+        rng = (f"the supply's {fmt_v(rail.source_min_v)} to "
+               f"{fmt_v(rail.source_max_v)} range")
+    else:
+        rng = "the setpoint (no supply range was given)"
+    return (f"Worst case is the lowest and highest the load can see over "
+            f"{rng}; the highest is with the rail lightly loaded. Margin is "
+            "the smallest margin to a limit, worst case included.")
+
+
 def _sec_dc(rail: RailReport, r: Report) -> str:
     if rail.kind != "supply":
         return ""
     if not rail.loads:
         return '<div class="na-line">No loads on this rail.</div>'
     rows = []
+    worst = dc_has_worst_case(rail)
     for ld in rail.loads:
         tr = {FAIL: "row-fail", WARN: "row-warn"}.get(ld.status, "")
-        m_cls = ("bad" if ld.status == FAIL and ld.margin_v is not None
-                 and ld.margin_v < 0 else
+        margin = ld.limiting_margin_v
+        m_cls = ("bad" if ld.status == FAIL and margin is not None
+                 and margin < 0 else
                  "caution" if ld.status == WARN else
-                 "nolimit" if ld.margin_v is None else "")
+                 "nolimit" if margin is None else "")
         kind = "" if ld.kind == "sink" else ' <span class="muted">(regulator input)</span>'
         rows.append(
             f'<tr class="{tr}"><td>{esc(ld.label)}{kind}</td><td>{esc(ld.net)}</td>'
             f'<td class="num">{ld.pin_count}</td>'
             f'<td class="num">{fmt_a(ld.current_a)}</td>'
             f'<td class="num">{fmt_v(ld.v_load)}</td>'
-            f'<td class="num">{fmt_mv(ld.drop_v)}</td>'
+            + (f'<td class="num">{esc(dc_worst_text(ld))}</td>' if worst
+               else "")
+            + f'<td class="num">{fmt_mv(ld.drop_v)}</td>'
             f'<td class="num">{fmt_mv(ld.return_drop_v)}</td>'
-            f'<td class="num">{fmt_v(ld.min_v)}</td>'
+            f'<td class="num">{esc(dc_limit_text(ld))}</td>'
             f'<td class="num {m_cls}">'
-            f'{"no limit" if ld.margin_v is None else fmt_mv(ld.margin_v, True)}'
+            f'{"no limit" if margin is None else fmt_mv(margin, True)}'
             f'</td><td>{chip(ld.status)}</td></tr>')
     return ('<div class="scroll"><table><thead><tr><th>Load</th><th>Net</th>'
             '<th class="num">Pins</th><th class="num">Current</th>'
-            '<th class="num">V at load</th><th class="num">Drop</th>'
-            '<th class="num">in return</th><th class="num">Min V</th>'
+            '<th class="num">V at load</th>'
+            + ('<th class="num">Worst case</th>' if worst else "")
+            + '<th class="num">Drop</th>'
+            '<th class="num">in return</th><th class="num">Limits</th>'
             '<th class="num">Margin</th><th>Status</th></tr></thead><tbody>'
             + "".join(rows) + "</tbody></table></div>"
             f'<p class="note">V at load is the lowest supply pin minus the '
             f'highest return pin. Drop is measured from the '
-            f'{fmt_v(rail.nominal_v)} setpoint.'
+            f'{fmt_v(rail.nominal_v)} setpoint. {esc(dc_worst_note(rail))}'
             + (" Every pin is listed in the appendix."
                if r.settings.include_appendix else "") + "</p>")
 
@@ -559,7 +618,7 @@ def _sec_layers(rail: RailReport, r: Report) -> str:
         f'<tr><td>{esc(lr.layer)}</td><td>{esc(", ".join(lr.nets))}</td>'
         f'<td>{esc(lr.copper)}</td>'
         f'<td class="num">{fmt_mv(lr.drop_across_v)}</td>'
-        f'<td class="num">{fmt_j(lr.peak_j_a_per_mm)}</td>'
+        f'<td class="num">{fmt_j(lr.peak_j_a_per_mm2)}</td>'
         f'<td class="num">{fmt_xy(lr.peak_j_xy)}</td>'
         f'<td class="num">{fmt_w(lr.loss_w)}</td>'
         f'<td class="num">{lr.share:.0%}</td></tr>'
@@ -580,7 +639,7 @@ def _sec_vias(rail: RailReport, r: Report) -> str:
     rows = "".join(
         f'<tr class="{"row-fail" if v.over_limit else ""}">'
         f'<td class="num">{fmt_xy((v.x_mm, v.y_mm))}</td><td>{esc(v.span)}</td>'
-        f'<td>{"—" if v.drill_mm is None else f"{v.drill_mm:.2f} mm"} · '
+        f'<td>{"-" if v.drill_mm is None else f"{v.drill_mm:.2f} mm"} · '
         f'{esc(v.fill)}</td>'
         f'<td class="num {"bad" if v.over_limit else ""}">{fmt_a(v.current_a)}</td>'
         f'<td class="num">{fmt_mv(abs(v.delta_v))}</td>'
@@ -618,7 +677,7 @@ def _sec_series(rail: RailReport, r: Report) -> str:
     for g in rail.regulators:
         rows.append(
             f"<tr><td>{esc(g.designator)}</td><td>{esc(g.kind)}</td>"
-            f"<td>{esc(g.input_rail or '—')} → {esc(g.output_rail)}</td>"
+            f"<td>{esc(g.input_rail or '-')} → {esc(g.output_rail)}</td>"
             f'<td class="num">{fmt_v(g.v_out_set)}</td>'
             f'<td class="num">{fmt_v(g.v_in)}</td>'
             f'<td class="num">{fmt_a(g.i_out)}</td>'
@@ -718,7 +777,7 @@ def _appendix(r: Report) -> str:
             body = "".join(
                 f"<tr><td>{esc(p['load'])}</td><td>{esc(p['pad'])}</td>"
                 f"<td>{esc(p['net'])}</td><td>{esc(p['layer'])}</td>"
-                f'<td class="num">{fmt_xy((p["x_mm"], p["y_mm"])) if p["x_mm"] is not None else "—"}</td>'
+                f'<td class="num">{fmt_xy((p["x_mm"], p["y_mm"])) if p["x_mm"] is not None else "-"}</td>'
                 f'<td class="num">{fmt_v(p["v_load"])}</td></tr>'
                 for p in rail.pin_rows)
             out.append(f"<details><summary>{esc(rail.name)} · "
@@ -736,7 +795,7 @@ def _appendix(r: Report) -> str:
             body = "".join(
                 f"<tr><td>{esc(c.get('designator'))}</td>"
                 f'<td class="num">{_fmt_cap(c.get("capacitance_f"))}</td>'
-                f"<td>{esc(c.get('package') or '—')}</td>"
+                f"<td>{esc(c.get('package') or '-')}</td>"
                 f'<td class="num">{_num(c.get("l_nh"), ".3g", " nH")}</td>'
                 f"<td>{esc(c.get('tier') or '')}</td>"
                 f"<td>{esc(', '.join(c.get('flags') or []))}</td></tr>"
@@ -757,12 +816,12 @@ def _appendix(r: Report) -> str:
 
 
 def _num(v: float | None, spec: str, unit: str) -> str:
-    return "—" if v is None else f"{v:{spec}}{unit}"
+    return "-" if v is None else f"{v:{spec}}{unit}"
 
 
 def _fmt_cap(c: float | None) -> str:
     if not c or not math.isfinite(c):
-        return "—"
+        return "-"
     for scale, unit in ((1e-6, "µF"), (1e-9, "nF"), (1e-12, "pF")):
         if c >= scale:
             return f"{c / scale:.3g} {unit}"

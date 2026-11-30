@@ -54,9 +54,28 @@ _THEME_PRESETS: dict[str, dict[str, str]] = {
         "dielectric":      "#9090c0",   # stackup dielectric label
         "dielectric_dim":  "#a0a0a0",
         "separator":       "#707070",
+        "tab_bar_neutral": "#d8d8d8",   # open-tab bar outside setup/results
+        # Tab strip's setup / results colours: stronger than accent / ok so
+        # the VIEWS bracket's blue-to-green fade reads as two colours.
+        "tab_bar_setup":   "#4c9aff",
+        "tab_bar_results": "#a6e22e",
         "eye_open":        "#f0f0f0",
         "eye_closed":      "#7a7a7a",
         "eye_partial":     "#b8b8b8",
+        # Global Focus control (eye icon, caption, menu-bar rule). Its own
+        # gold: "warn" amber means a warning and #ffff00 is the jump ring.
+        "focus_gold":      "#f2c14e",
+        "focus_gold_dim":  "#8a7440",
+        # Toast cards (fypa.viewer.toast). A slate card with a white stripe
+        # down its left edge, the same in both themes: it has to stand out
+        # over the board view (dark in either theme), over copper in any
+        # colour-scale colour and over the panels. Only the outline differs.
+        "toast_bg":        "#4a5568",
+        "toast_fg":        "#ffffff",
+        "toast_border":    "#8090a8",
+        "toast_stripe":    "#ffffff",
+        "toast_close":     "#d5dbe5",   # the dismiss button, at rest
+        "toast_hover":     "#5d6a80",   # the dismiss button's hover fill
     },
     "light": {
         # Core surfaces
@@ -92,9 +111,20 @@ _THEME_PRESETS: dict[str, dict[str, str]] = {
         "dielectric":      "#5a5aa0",
         "dielectric_dim":  "#666688",
         "separator":       "#9a9a9a",
+        "tab_bar_neutral": "#a8a8a8",
+        "tab_bar_setup":   "#1a5fbf",   # same as accent / ok on light
+        "tab_bar_results": "#2e8b57",
         "eye_open":        "#2d2d2d",
         "eye_closed":      "#9a9a9a",
         "eye_partial":     "#5c5c5c",
+        "focus_gold":      "#a87400",
+        "focus_gold_dim":  "#b8a070",
+        "toast_bg":        "#4a5568",
+        "toast_fg":        "#ffffff",
+        "toast_border":    "#2f3847",   # darker: has to show on light panels
+        "toast_stripe":    "#ffffff",
+        "toast_close":     "#d5dbe5",
+        "toast_hover":     "#5d6a80",
     },
 }
 
@@ -123,7 +153,7 @@ def current_theme() -> dict[str, str]:
 
 
 def _T() -> dict[str, str]:
-    """Shortcut alias for :func:`current_theme` — handy in stylesheet f-strings."""
+    """Shortcut alias for :func:`current_theme` - handy in stylesheet f-strings."""
     return current_theme()
 
 
@@ -187,7 +217,7 @@ def _build_app_palette(mode: str):
     pal.setColor(QPalette.HighlightedText, QColor(t["fg_strong"]))
     pal.setColor(QPalette.Link,            QColor(t["accent"]))
     pal.setColor(QPalette.LinkVisited,     QColor(t["accent"]))
-    # Disabled state — derived from the active colours so disabled
+    # Disabled state - derived from the active colours so disabled
     # buttons / menu items stay readable in both themes.
     pal.setColor(QPalette.Disabled, QPalette.WindowText, QColor(t["fg_dim"]))
     pal.setColor(QPalette.Disabled, QPalette.Text,       QColor(t["fg_dim"]))
@@ -199,8 +229,8 @@ def _build_app_palette(mode: str):
 
 def _build_app_stylesheet(mode: str) -> str:
     """Application-wide QSS, applied via ``app.setStyleSheet``. Targets
-    widgets that aren't covered by an inline stylesheet — menubar,
-    scrollbars, file dialogs, the central widget background — so they
+    widgets that aren't covered by an inline stylesheet - menubar,
+    scrollbars, file dialogs, the central widget background - so they
     follow the active theme."""
     t = _THEME_PRESETS[mode]
     return (
@@ -220,8 +250,13 @@ def _build_app_stylesheet(mode: str) -> str:
         f"QTabBar::tab {{ background-color: {t['bg_alt']}; color: {t['fg']};"
         f"                padding: 6px 12px; border: 1px solid {t['border']};"
         f"                border-bottom: none; }}"
+        # The open tab carries a 2px accent bar along its top, the same mark
+        # the main window's grouped strip uses (fypa.viewer.tab_strip); the
+        # padding gives back the extra border pixel so the text doesn't jump.
         f"QTabBar::tab:selected {{ background-color: {t['bg']};"
-        f"                         color: {t['fg_strong']}; }}"
+        f"                         color: {t['fg_strong']};"
+        f"                         border-top: 2px solid {t['tab_bar_setup']};"
+        f"                         padding-top: 5px; }}"
         f"QTabBar::tab:hover {{ background-color: {t['bg_hover']}; }}"
         f"QComboBox {{ background-color: {t['bg_input']}; color: {t['fg']};"
         f"             border: 1px solid {t['border']}; padding: 3px 6px; }}"
@@ -285,7 +320,7 @@ def apply_app_theme(app, mode: str | None = None) -> None:
     # palette is installed (setColorScheme regenerates the style palette, so do
     # it first and let our explicit palette below win). Without this, Qt leaves
     # the native window title bars and native file dialogs following the OS
-    # light/dark setting — so on a light-mode machine the app comes up with a
+    # light/dark setting - so on a light-mode machine the app comes up with a
     # light title bar / light file pickers even though our content palette is
     # dark. Forcing the scheme keeps the app looking the same on every machine,
     # matching the explicit palette. Guarded: setColorScheme is Qt 6.8+.
@@ -330,7 +365,7 @@ def _file_dialog_options():
     so the file-open experience matches other Windows apps. The native dialog
     follows the OS light/dark setting rather than the app's forced theme, so on
     a machine whose OS scheme differs from the app theme the picker may look
-    light against a dark app (or vice-versa) — an accepted trade-off for the
+    light against a dark app (or vice-versa) - an accepted trade-off for the
     familiar shell dialog. :func:`_native_file_dialog_on_theme` is retained for
     callers that want to make that theme-match decision explicitly."""
     return QFileDialog.Option(0)

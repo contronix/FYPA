@@ -9,6 +9,16 @@ ROLE_COLORS: dict[str, str] = {
     "RESISTOR": "#1a7a3c",
     "SERIES": "#1a7a3c",
     "REGULATOR": "#ff66ff",
+    "AUTO_BRIDGE": "#7a8494",
+}
+
+# Left strip of a one-line chip. The SERIES header green is too dark to read
+# as a 6 px strip on the dark theme, so chips use a brighter shade of it.
+# BRIDGE keeps its grey: green = a real resistance, grey = nets merged.
+CHIP_STRIP_COLORS: dict[str, str] = {
+    "RESISTOR": "#2fa858",
+    "SERIES": "#2fa858",
+    "AUTO_BRIDGE": ROLE_COLORS["AUTO_BRIDGE"],
 }
 
 # Slightly darker variants for single-net (ideal-return) sources/sinks, so a
@@ -78,6 +88,10 @@ MAX_LABEL_DISTANCE = LABEL_WIRE_OFFSET + 36.0
 CANVAS_HEIGHT_PAD_GND = 16.0
 CANVAS_HEIGHT_PAD_NO_GND = 28.0
 
+# Rows layout power-port tags: arrow depth and text inset.
+TAG_POINT = 7.0
+TAG_TEXT_PAD = 6.0
+
 RETURN_PORT_SORT_BASE = 900
 RETURN_PORT_GND_SORT_BASE = 950
 EXTERNAL_STUB_EXTEND = MARGIN
@@ -107,7 +121,7 @@ LABEL_FALLBACK_OFFSETS = (10.0, 14.0, 18.0, 22.0, 26.0)
 LABEL_SHORT_VERTICAL_THRESHOLD = 24.0
 LABEL_VERTICAL_ANCHOR_FRACTIONS = (0.3, 0.45, 0.55, 0.7)
 
-# (terminal_name, side, sort_key) — left = input, right = output
+# (terminal_name, side, sort_key) - left = input, right = output
 ROLE_PORTS: dict[str, list[tuple[str, str, int]]] = {
     "SOURCE": [("N", "left", 1), ("P", "right", 0)],
     "SINK": [("N", "left", 1), ("P", "left", 0)],

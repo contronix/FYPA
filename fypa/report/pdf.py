@@ -36,6 +36,7 @@ from reportlab.platypus import (
 
 from fypa.report import html as H
 from fypa.report.model import (
+    design_rows,
     DETAIL_LEVELS,
     FAIL,
     PASS,
@@ -62,7 +63,7 @@ STATUS = {
 }
 EDGE = {FAIL: colors.HexColor("#b3261e"), WARN: colors.HexColor("#e0a400"),
         PASS: colors.HexColor("#1e6b3a"), UNCHECKED: MUTED}
-GLYPH = {FAIL: "✖", WARN: "▲", PASS: "✔", UNCHECKED: "–"}
+GLYPH = {FAIL: "✖", WARN: "▲", PASS: "✔", UNCHECKED: "-"}
 
 PAGE_W, PAGE_H = A4
 MARGIN = 16 * mm
@@ -185,7 +186,7 @@ def render_pdf(report: Report) -> bytes:
     doc = SimpleDocTemplate(
         buf, pagesize=A4, leftMargin=MARGIN, rightMargin=MARGIN,
         topMargin=15 * mm, bottomMargin=15 * mm,
-        title=f"PDN Report — {report.project_name}", author=report.settings.author
+        title=f"PDN Report - {report.project_name}", author=report.settings.author
         or "FYPA", subject="Power delivery network assessment")
     b = _Builder(report, st)
     story = b.build()
@@ -320,13 +321,11 @@ class _Builder:
 
     def header(self) -> list:
         r = self.r
-        rows = [("Project", r.prjpcb_path or r.project_name)]
-        if r.pcbdoc_path:
-            rows.append(("PCB", r.pcbdoc_path))
+        rows = design_rows(r)
         rows += [("Generated", r.generated), ("FYPA", r.fypa_version)]
         if r.settings.revision:
             rows.append(("Revision", r.settings.revision))
-        rows.append(("Prepared by", r.settings.author or "—"))
+        rows.append(("Prepared by", r.settings.author or "-"))
         sub = r.analyses[:1].upper() + r.analyses[1:] if r.analyses else ""
         out = [self.P("FYPA · POWER DELIVERY NETWORK ASSESSMENT", "kicker"),
                self.P(e(r.project_name), "h1"),
@@ -395,8 +394,8 @@ class _Builder:
         for i, rail in enumerate(self.r.rails):
             codes = {f.code for f in rail.findings}
             if rail.kind == "return":
-                row = [e(rail.name), "return", "—", "—",
-                       f"rise {H.fmt_mv(rail.ground_rise_v)}", "—"]
+                row = [e(rail.name), "return", "-", "-",
+                       f"rise {H.fmt_mv(rail.ground_rise_v)}", "-"]
             else:
                 drop = H.fmt_mv(rail.worst_drop_v)
                 if rail.worst_drop_pct is not None:
@@ -406,7 +405,7 @@ class _Builder:
                 row = [e(rail.name), H.fmt_v(rail.nominal_v),
                        H.fmt_a(rail.load_a), H.fmt_v(rail.lowest_v), drop,
                        margin]
-                if "below-min-v" in codes:
+                if codes & H.LIMIT_FAIL_CODES:
                     cells.append((5, i, FAIL))
                 elif "low-margin" in codes:
                     cells.append((5, i, WARN))
@@ -414,7 +413,7 @@ class _Builder:
                     cells.append((4, i, FAIL))
             dec = rail.decoupling
             if rail.kind == "return" or dec is None:
-                imp = "—"
+                imp = "-"
             elif not dec.analysed:
                 imp = "Not analysed"
             elif dec.meets_target:
@@ -429,9 +428,9 @@ class _Builder:
             status = _status_text(rail.status)
             unchecked = rail.count(UNCHECKED)
             if unchecked:
-                status += (f'<br/><font color="#5f6670">– {unchecked}'
+                status += (f'<br/><font color="#5f6670">- {unchecked}'
                            ' unchecked</font>')
-            row += [H.fmt_a(rail.max_via_a), H.fmt_j(rail.peak_j_a_per_mm),
+            row += [H.fmt_a(rail.max_via_a), H.fmt_j(rail.peak_j_a_per_mm2),
                     e(imp), status]
             rows.append(row)
             row_status.append(rail.status)
@@ -475,7 +474,7 @@ class _Builder:
             sub.append("copper on " + ", ".join(lr.layer for lr in rail.layers))
         unchecked = rail.count(UNCHECKED)
         head = (f"{n} · {e(rail.name)}   " + _status_text(rail.status)
-                + (f'  <font color="#5f6670" size="8">– {unchecked} '
+                + (f'  <font color="#5f6670" size="8">- {unchecked} '
                    "unchecked</font>" if unchecked else ""))
         t = Table([[self.P(head, "h2")], [self.P(e(" · ".join(sub)), "muted")]],
                   colWidths=[FRAME_W])
@@ -570,27 +569,39 @@ class _Builder:
         if not rail.loads:
             return [self.na("No loads on this rail.")]
         rows, cells, row_status = [], [], []
+        worst = H.dc_has_worst_case(rail)
+        # The Worst case column comes after "V at load" when shown.
+        margin_col = 9 if worst else 8
         for i, ld in enumerate(rail.loads):
             label = e(ld.label) + ("" if ld.kind == "sink" else
                                    ' <font color="#5f6670">(regulator input)</font>')
-            margin = ("no limit" if ld.margin_v is None
-                      else H.fmt_mv(ld.margin_v, signed=True))
-            rows.append([label, e(ld.net), str(ld.pin_count),
-                         H.fmt_a(ld.current_a), H.fmt_v(ld.v_load),
-                         H.fmt_mv(ld.drop_v), H.fmt_mv(ld.return_drop_v),
-                         H.fmt_v(ld.min_v), margin, _status_text(ld.status)])
-            if ld.status in (FAIL, WARN) and ld.margin_v is not None:
-                cells.append((8, i, ld.status))
+            m = ld.limiting_margin_v
+            margin = "no limit" if m is None else H.fmt_mv(m, signed=True)
+            row = [label, e(ld.net), str(ld.pin_count),
+                   H.fmt_a(ld.current_a), H.fmt_v(ld.v_load),
+                   H.fmt_mv(ld.drop_v), H.fmt_mv(ld.return_drop_v),
+                   e(H.dc_limit_text(ld)), margin, _status_text(ld.status)]
+            if worst:
+                row.insert(5, e(H.dc_worst_text(ld)))
+            rows.append(row)
+            if ld.status in (FAIL, WARN) and m is not None:
+                cells.append((margin_col, i, ld.status))
             row_status.append(ld.status)
+        head = ["Load", "Net", "Pins", "Current", "V at load", "Drop",
+                "in return", "Limits", "Margin", "Status"]
+        widths: list[float] = [22, 20, 7, 11, 12, 11, 11, 13, 12, 15]
+        right = {2, 3, 4, 5, 6, 7, 8}
+        if worst:
+            head.insert(5, "Worst case")
+            widths = [19, 16, 6, 10, 11, 17, 10, 10, 17, 11, 13]
+            right = {2, 3, 4, 5, 6, 7, 8, 9}
         return [
-            self.table(["Load", "Net", "Pins", "Current", "V at load", "Drop",
-                        "in return", "Min V", "Margin", "Status"], rows,
-                       [22, 20, 7, 11, 12, 11, 11, 11, 12, 15],
-                       right={2, 3, 4, 5, 6, 7, 8}, cell_styles=cells,
+            self.table(head, rows, widths, right=right, cell_styles=cells,
                        row_status=row_status),
             self.note(f"V at load is the lowest supply pin minus the highest "
                       f"return pin. Drop is measured from the "
-                      f"{H.fmt_v(rail.nominal_v)} setpoint."),
+                      f"{H.fmt_v(rail.nominal_v)} setpoint. "
+                      + H.dc_worst_note(rail)),
         ]
 
     def sec_heatmaps(self, rail: RailReport) -> list:
@@ -612,7 +623,7 @@ class _Builder:
         if not rail.layers:
             return [self.na("No solved copper on this rail.")]
         rows = [[e(lr.layer), e(", ".join(lr.nets)), e(lr.copper),
-                 H.fmt_mv(lr.drop_across_v), H.fmt_j(lr.peak_j_a_per_mm),
+                 H.fmt_mv(lr.drop_across_v), H.fmt_j(lr.peak_j_a_per_mm2),
                  H.fmt_xy(lr.peak_j_xy), H.fmt_w(lr.loss_w), f"{lr.share:.0%}"]
                 for lr in rail.layers]
         return [self.table(["Layer", "Nets", "Copper", "V spread", "Peak |J|",
@@ -627,7 +638,7 @@ class _Builder:
             return [self.na("No vias carry this rail's current.")]
         rows, cells, row_status = [], [], []
         for i, v in enumerate(rail.vias):
-            drill = "—" if v.drill_mm is None else f"{v.drill_mm:.2f} mm"
+            drill = "-" if v.drill_mm is None else f"{v.drill_mm:.2f} mm"
             rows.append([H.fmt_xy((v.x_mm, v.y_mm)), e(v.span),
                          f"{drill} · {e(v.fill)}", H.fmt_a(v.current_a),
                          H.fmt_mv(abs(v.delta_v)), H.fmt_w(v.power_w),
@@ -658,7 +669,7 @@ class _Builder:
                 ["Regulator", "Kind", "Rails", "V out", "V in", "I out",
                  "I in (est.)", "Loss"],
                 [[e(g.designator), e(g.kind),
-                  f"{e(g.input_rail or '—')} → {e(g.output_rail)}",
+                  f"{e(g.input_rail or '-')} → {e(g.output_rail)}",
                   H.fmt_v(g.v_out_set), H.fmt_v(g.v_in), H.fmt_a(g.i_out),
                   H.fmt_a(g.i_in), H.fmt_w(g.loss_w)] for g in rail.regulators],
                 [12, 12, 22, 10, 10, 10, 11, 10], right={3, 4, 5, 6, 7}))
@@ -730,7 +741,7 @@ class _Builder:
                 ["Load", "Pin", "Net", "Layer", "Location (mm)", "V at pin"],
                 [[e(p["load"]), e(p["pad"]), e(p["net"]), e(p["layer"]),
                   (H.fmt_xy((p["x_mm"], p["y_mm"]))
-                   if p["x_mm"] is not None else "—"),
+                   if p["x_mm"] is not None else "-"),
                   H.fmt_v(p["v_load"])] for p in rail.pin_rows],
                 [20, 14, 20, 16, 18, 12], right={4, 5}))
         for rail in r.rails:
@@ -741,7 +752,7 @@ class _Builder:
             out.append(self.table(
                 ["Part", "C", "Package", "Loop L", "From", "Flags"],
                 [[e(c.get("designator")), H._fmt_cap(c.get("capacitance_f")),
-                  e(c.get("package") or "—"), H._num(c.get("l_nh"), ".3g",
+                  e(c.get("package") or "-"), H._num(c.get("l_nh"), ".3g",
                                                      " nH"),
                   e(c.get("tier") or ""), e(", ".join(c.get("flags") or []))]
                  for c in dec.cap_rows],

@@ -4,6 +4,7 @@ from __future__ import annotations
 import numpy as np
 from PySide6.QtGui import QKeySequence, QShortcut
 
+from fypa.via_kinds import BOARD_VIA_KINDS, via_record_kind
 from fypa.viewer.diagnostics import _apply_mesh_failure_highlights
 from fypa.viewer.display import _build_cmap_lut, _VIA_CURRENT_MODE
 from fypa.viewer.overlays import _rec_slot_tuple
@@ -23,7 +24,7 @@ class _ViewportMixin:
         )
 
     def _fit_board_to_view(self) -> None:
-        """User-triggered fit — frames board outline (or mesh) with margin."""
+        """User-triggered fit - frames board outline (or mesh) with margin."""
         if self._gl_viewer is None or not self._gl_viewer.isVisible():
             return
         self._sync_navlib_frame_bounds()
@@ -36,7 +37,7 @@ class _ViewportMixin:
             self._gl_viewer.fit_to_bounds(*bounds, padding=1.08)
 
     def _fit_board_to_canvas(self) -> None:
-        """Frame the board in the GL canvas, with a little margin, centred —
+        """Frame the board in the GL canvas, with a little margin, centred -
         the one-time fit applied when a design is first shown. No-op after
         it succeeds, so the user's pan/zoom is preserved thereafter.
 
@@ -48,7 +49,7 @@ class _ViewportMixin:
 
         Gated on the canvas actually being on-screen: the first ``_render``
         runs from ``__init__`` *before* the window is shown, when the GL
-        widget still has its pre-layout default size — fitting then yields a
+        widget still has its pre-layout default size - fitting then yields a
         wildly wrong (zoomed-out) scale. While not yet visible we leave
         ``_need_initial_fit`` set so the first real GL resize (from show /
         maximise) re-drives this via ``_on_gl_view_changed`` at the correct
@@ -98,7 +99,7 @@ class _ViewportMixin:
 
         * **Deferred initial fit**: ``_render`` ran before Qt had sized
           the widget, so the initial ``_fit_board_to_canvas`` used a
-          stale size. The first real resize triggers this signal — we
+          stale size. The first real resize triggers this signal - we
           re-fit now that ``self.width()/height()`` are correct.
         * **User pan / zoom / window resize**: just cache the new
           mm-per-pixel so future code (e.g. window-resize handlers) can
@@ -109,7 +110,7 @@ class _ViewportMixin:
         if self._need_initial_fit:
             # Now that the canvas is on-screen at its real size, run (or
             # re-run) the one-time board fit. Self-guards on visibility and
-            # available bounds, so this is a cheap no-op until both hold —
+            # available bounds, so this is a cheap no-op until both hold -
             # and gerber imports (no mesh ``_data_bounds``) still fit via
             # their board outline.
             self._fit_board_to_canvas()
@@ -119,10 +120,10 @@ class _ViewportMixin:
             self._mm_per_pixel = mpp
         # Arrows are anchored to layer bounds (not screen pixels), so
         # pan / zoom / 3D dolly don't change their world-space positions
-        # — no rebuild needed on view change.
+        # - no rebuild needed on view change.
 
     def _on_arrows_toggled(self, checked: bool) -> None:
-        """Arrow checkbox flipped — show/hide the density control and
+        """Arrow checkbox flipped - show/hide the density control and
         push the overlay (or clear it). Cheap; doesn't trigger a full
         _render."""
         self.arrow_spacing_label.setVisible(checked)
@@ -149,7 +150,7 @@ class _ViewportMixin:
     def _via_marker_diameter_mm(self, entry: dict) -> float:
         """Physical diameter (mm) used to size a via / PTH marker dot.
 
-        Drill diameter preferred — the same convention as the 3D via
+        Drill diameter preferred - the same convention as the 3D via
         cylinders (:meth:`_push_via_cylinders`) and the Via Current
         overlay (the drill bore is the current-carrying barrel). Falls
         back to the outer pad diameter, then to
@@ -186,10 +187,15 @@ class _ViewportMixin:
         id_to_phys = {v: k for k, v in self._phys_name_to_layer_id.items()}
         labels: list[dict] = []
         seen: set[tuple[float, float]] = set()
+        # A via kind whose Board Features sub-row is hidden draws no via,
+        # so it gets no label either.
+        kind_state = self._via_kind_states()
         for v in self.metadata.get("vias", []):
             ls = v.get("layer_start")
             le = v.get("layer_end")
             if ls is None or le is None:
+                continue
+            if kind_state.get(self._via_kind(v), (None,))[0] is None:
                 continue
             lo, hi = (ls, le) if ls <= le else (le, ls)
             # Match the marker / cylinder rule: primary-eye visibility
@@ -217,7 +223,7 @@ class _ViewportMixin:
             bot_n = max(start_rank, end_rank) + 1
             text = f"{top_n}:{bot_n}"
             diam = self._via_marker_diameter_mm(v)
-            # Height ≈ 55% of the drill barrel — comfortably inside the
+            # Height ≈ 55% of the drill barrel - comfortably inside the
             # marker dot / cylinder cap, with room for a 2-digit:2-digit
             # label on 10+ layer stacks.
             height_mm = max(0.05, 0.55 * diam)
@@ -242,48 +248,138 @@ class _ViewportMixin:
     def _collect_via_positions(self, target_layer_id: int | None,
                                rail_members: set[str], *,
                                rail_scoped: bool = True,
+                               kinds: set[str] | None = None,
                                ) -> tuple[list[float], list[float],
                                           list[float]]:
         """Vias whose span includes ``target_layer_id``. Returns parallel
         xs/ys lists plus each via's physical diameter (mm) so the marker
         overlay can size the orange dot to the real via footprint.
 
+        ``kinds`` narrows it to those via kinds (through / blind / buried /
+        micro); ``None`` takes every kind.
+
         ``rail_scoped`` selects which eye is asking:
 
-        * ``True`` (first-column / heatmap eye) — only vias whose net is on
+        * ``True`` (first-column / heatmap eye) - only vias whose net is on
           a visible rail show. With no rail visible (``rail_members`` empty)
           nothing shows: the heatmap eye carries no rail to scope to, so it
           must not fall through to "show every via".
-        * ``False`` (second-column / all-copper eye) — the rail filter is
+        * ``False`` (second-column / all-copper eye) - the rail filter is
           bypassed entirely; every via crossing the layer shows.
         """
         if target_layer_id is None or self.metadata is None:
             return [], [], []
+        idx = self._via_position_index()
+        if idx is None:
+            return [], [], []
+        mask = (idx["lo"] <= target_layer_id) & (target_layer_id <= idx["hi"])
+        if rail_scoped:
+            mask &= self._via_net_mask(idx, rail_members)
+        if kinds is not None:
+            mask &= np.isin(idx["kind"], [BOARD_VIA_KINDS.index(k)
+                                          for k in kinds])
+        if self._editor_focus_active():
+            mask &= self._via_net_mask(idx, self._editor_focus_nets)
+        return (idx["x"][mask].tolist(), idx["y"][mask].tolist(),
+                idx["d"][mask].tolist())
+
+    @staticmethod
+    def _via_net_mask(idx: dict, members) -> np.ndarray:
+        """Per-via "its net is in ``members``" mask. The marker pass asks
+        once per visible layer with the same set, so the last answer is
+        kept."""
+        key = frozenset(members)
+        memo = idx.get("_memo")
+        if memo is None or memo[0] != key:
+            nets = idx["nets"]
+            per_net = np.fromiter((n in key for n in nets),
+                                  dtype=bool, count=len(nets))
+            memo = idx["_memo"] = (key, per_net[idx["net"]])
+        return memo[1]
+
+    def _via_kind_index(self) -> dict[int, str]:
+        """``id(record) -> kind`` for every ``metadata["vias"]`` record.
+        Rebuilt when the metadata's via list is replaced."""
+        md = getattr(self, "metadata", None) or {}
+        vias = md.get("vias") or []
+        cached = getattr(self, "_via_kind_cache", None)
+        if (cached is not None and cached[0] is vias
+                and cached[1] == len(vias)):
+            return cached[2]
+        # Copper layer ids, top to bottom. A Gerber import carries no
+        # enabled-layer list, but its stackup rows are the same thing.
+        layers = list(md.get("enabled_copper_layer_ids")
+                      or [row["layer_id"] for row in md.get("stackup", [])])
+        index = {id(v): via_record_kind(v, layers) for v in vias}
+        self._via_kind_cache = (vias, len(vias), index)
+        return index
+
+    def _via_kind(self, rec: dict) -> str:
+        """Kind (through / blind / buried / micro) of one via record."""
+        return self._via_kind_index().get(id(rec), "through")
+
+    def _via_kind_counts(self) -> dict[str, int]:
+        """How many vias of each kind the board has, in
+        :data:`BOARD_VIA_KINDS` order; kinds it has none of are left out."""
+        counts: dict[str, int] = {}
+        for kind in self._via_kind_index().values():
+            counts[kind] = counts.get(kind, 0) + 1
+        return {k: counts[k] for k in BOARD_VIA_KINDS if k in counts}
+
+    def _via_position_index(self) -> dict | None:
+        """Column arrays over ``metadata['vias']`` (span, position, marker
+        diameter, net) so the per-layer via filter is a few array masks
+        rather than a Python loop over every via for every visible layer.
+        Rebuilt when the metadata's via list is replaced."""
+        vias = self.metadata.get("vias") or []
+        cached = getattr(self, "_via_position_index_cache", None)
+        if (cached is not None and cached[0] is vias
+                and cached[1] == len(vias)):
+            return cached[2]
+        lo: list = []
+        hi: list = []
         xs: list[float] = []
         ys: list[float] = []
-        diams: list[float] = []
-        for v in self.metadata.get("vias", []):
+        ds: list[float] = []
+        kind_codes: list[int] = []
+        net_ids: list[int] = []
+        nets: list = []
+        net_index: dict = {}
+        for v in vias:
             ls = v.get("layer_start")
             le = v.get("layer_end")
             if ls is None or le is None:
                 continue
-            lo, hi = (ls, le) if ls <= le else (le, ls)
-            if not (lo <= target_layer_id <= hi):
-                continue
-            if rail_scoped and v.get("net") not in rail_members:
-                continue
-            if self._focus_hides_net(v.get("net")):
-                continue
+            lo.append(min(ls, le))
+            hi.append(max(ls, le))
             xs.append(v.get("x_mm", 0.0))
             ys.append(v.get("y_mm", 0.0))
-            diams.append(self._via_marker_diameter_mm(v))
-        return xs, ys, diams
+            ds.append(self._via_marker_diameter_mm(v))
+            kind_codes.append(BOARD_VIA_KINDS.index(self._via_kind(v)))
+            net = v.get("net")
+            ni = net_index.get(net)
+            if ni is None:
+                ni = net_index[net] = len(nets)
+                nets.append(net)
+            net_ids.append(ni)
+        idx = {
+            "lo": np.asarray(lo, dtype=np.float64),
+            "hi": np.asarray(hi, dtype=np.float64),
+            "x": np.asarray(xs, dtype=np.float64),
+            "y": np.asarray(ys, dtype=np.float64),
+            "d": np.asarray(ds, dtype=np.float64),
+            "kind": np.asarray(kind_codes, dtype=np.int64),
+            "net": np.asarray(net_ids, dtype=np.int64),
+            "nets": nets,
+        } if lo else None
+        self._via_position_index_cache = (vias, len(vias), idx)
+        return idx
 
     def _focus_hides_net(self, net: str | None) -> bool:
         """Net-name-only form of :meth:`_editor_focus_hides`, for the
         annotations that carry a net but no polygon to test by identity
         (via and PTH dots). A focus on synthetic copper holds no real net
-        name, so it hides all of them — none of them is the copper the user
+        name, so it hides all of them - none of them is the copper the user
         asked to see."""
         if not self._editor_focus_active():
             return False
@@ -304,7 +400,7 @@ class _ViewportMixin:
 
         Also returns a parallel ``slots`` list: each entry is the pad's
         ``(length_mm, width_mm, rotation_deg)`` obround drill, or ``None`` for
-        a round bore — so the 2D marker can draw a slotted PTH as a capsule."""
+        a round bore - so the 2D marker can draw a slotted PTH as a capsule."""
         if target_layer_id is None or self.metadata is None:
             return [], [], [], []
         xs: list[float] = []
@@ -331,24 +427,25 @@ class _ViewportMixin:
 
     def _on_colormap_changed(self, cmap_name: str) -> None:
         """The colour-scale dropdown picked a new scheme. Recolour every
-        heatmapped surface — *without* the full :meth:`_render` rebuild.
+        heatmapped surface - *without* the full :meth:`_render` rebuild.
 
         A scheme change touches no geometry and no scalar values: the
         copper mesh recolours on the GPU straight from the 1-D LUT texture
         (the ``set_colormap`` push below), and the gradient strip is
         repainted by the ScaleController itself. The only CPU-side work
-        left is re-baking the overlays that carry baked LUT colours — stub
-        copper, series bars and (in 3D / Via Current) the via cylinders —
+        left is re-baking the overlays that carry baked LUT colours - stub
+        copper, series bars and (in 3D / Via Current) the via cylinders -
         which :meth:`_recolor_overlays` handles. Skipping ``_render`` here
         avoids rebuilding the rail mesh batch, re-uploading the vertex
         buffers and recomputing the colour-scale range on every toggle.
 
         In Via Current mode the copper keeps its flat-grey LUT
-        (``_gl_cmap_kind == "neutral"``) — only the via overlays recolour.
+        (``_gl_cmap_kind == "neutral"``) - only the via overlays recolour.
         """
         if cmap_name == self._cmap_name:
             return
         self._cmap_name = cmap_name
+        self._sync_heatmap_tab_bar()
         # Re-push the copper-mesh LUT when the data ramp is the live one.
         # _ensure_gl_cmap would no-op here (kind unchanged), so push direct.
         if self._gl_cmap_kind == "data" and self._gl_viewer is not None:
@@ -364,7 +461,7 @@ class _ViewportMixin:
         :meth:`_reshade_baked_via_overlays` (used by the scale-slider
         path); it additionally covers the stub and series-bar overlays,
         which also carry baked LUT colours. The copper mesh is *not*
-        touched here — it recolours from the GPU LUT texture alone.
+        touched here - it recolours from the GPU LUT texture alone.
         """
         if self._gl_viewer is None:
             return
@@ -378,18 +475,18 @@ class _ViewportMixin:
         if is_via_current and not self.view_3d_box.isChecked():
             self._render()
             return
-        drop_reference = self._last_drop_reference
+        drop_refs = self._last_drop_refs
         # Stub copper carries baked LUT colours only when "colour by V"
         # is active; otherwise it's flat grey and the scheme change can't
-        # touch it — skip the (geometry-rebuilding) re-push in that case.
+        # touch it - skip the (geometry-rebuilding) re-push in that case.
         if self._stubs_coloured_by_voltage(mode):
             self._push_stubs(phys_list, rails, mode=mode,
-                             drop_reference=drop_reference)
+                             drop_refs=drop_refs)
         # Series-component bars always carry a baked LUT gradient.
         self._push_series_bars(phys_list, rails, mode,
-                               drop_reference=drop_reference)
+                               drop_refs=drop_refs)
         # Via cylinders (3D) carry baked LUT colours only when the
-        # heatmap is painted onto them — Via Current mode, or any mode
+        # heatmap is painted onto them - Via Current mode, or any mode
         # with the Heatmap-vias toggle on. Otherwise they're solid orange.
         heatmap_vias = (
             getattr(self, "heatmap_vias_box", None) is not None
@@ -399,7 +496,7 @@ class _ViewportMixin:
             self._push_via_cylinders(phys_list, rails, mode=mode)
 
     def _on_scale_range_changed(self, vmin: float, vmax: float) -> None:
-        """ScaleController emitted a new clamp — push it to the GL viewer
+        """ScaleController emitted a new clamp - push it to the GL viewer
         as a uniform update. Instant for the copper mesh (just a uniform);
         the via overlays in Via Current mode and the cylinder heatmap in
         other modes hold per-vertex baked colours that *don't* react to
@@ -409,10 +506,16 @@ class _ViewportMixin:
             vmax = vmin + 1e-12
         self._vmin, self._vmax = vmin, vmax
         if self._gl_viewer is not None:
-            # GL values were uploaded in _gl_scale space — the level
+            # GL values were uploaded in _gl_scale space - the level
             # clamp must travel through the same transform to match.
             self._gl_viewer.set_levels(float(self._gl_scale(vmin)),
                                         float(self._gl_scale(vmax)))
+            # The relief height follows the colour window, so markers
+            # sitting on the surface must follow it too - and so must the
+            # values along the relief axis.
+            if self._gl_viewer.relief_z_span() > 0.0:
+                self._schedule_relief_marker_refresh()
+                self._push_relief_axis()
         self._reshade_baked_via_overlays()
 
     def _apply_via_no_current_opacity(self, alpha: float) -> None:
@@ -441,7 +544,7 @@ class _ViewportMixin:
 
         2D Via Current goes through the full :meth:`_render` so the
         marker overlay refreshes via the same path the 2D↔3D toggle
-        uses — calling just :meth:`_update_markers_and_legend` in
+        uses - calling just :meth:`_update_markers_and_legend` in
         isolation wasn't enough on some Qt builds (the paint event
         coalesced behind the GL viewer's pending state and the
         markers stayed at their previous colours until something
@@ -471,7 +574,7 @@ class _ViewportMixin:
     _LAYER_Z_SPACING_MM: float = 0.4
     # How far (pre-exaggeration mm) board features (NPTH, pads, silk,
     # components, designators) hover above/below the outer copper in 3D.
-    # Capped small so they hug the surface — on a 2-layer board the mean
+    # Capped small so they hug the surface - on a 2-layer board the mean
     # layer pitch equals the whole board thickness, which would otherwise
     # float them a full board-thickness off each face.
     _FEATURE_LIFT_MM: float = 0.005
@@ -507,9 +610,9 @@ class _ViewportMixin:
         other layer regardless of its real stackup position; everywhere
         else (3D mode, or no selection) this is identical to
         :meth:`_layer_z_for`. Keeping the physical z untouched in 3D is
-        deliberate — vias and the per-layer cylinder spans rely on the
+        deliberate - vias and the per-layer cylinder spans rely on the
         real stackup z lining up across calls."""
-        if (phys == self._selected_layer
+        if (phys == getattr(self, "_selected_layer", None)
                 and getattr(self, "view_3d_box", None) is not None
                 and not self.view_3d_box.isChecked()):
             top_z = (self._layer_z_for(self._physicals[0])
@@ -524,21 +627,260 @@ class _ViewportMixin:
 
         The ``_preserve_view_on_toggle`` flag (set by the Ctrl+Alt+2/3
         hotkeys) tells us the GL viewer's mode has already been switched
-        via :meth:`gl_mesh_viewer.set_view_mode_preserving` — skip the
+        via :meth:`gl_mesh_viewer.set_view_mode_preserving` - skip the
         standard re-fit path so the preserved camera survives.
         """
+        if checked:
+            # What-If via punching is 2D only.
+            disarm = getattr(self, "_whatif_punch_disarm", None)
+            if disarm is not None:
+                disarm()
         if not getattr(self, "_preserve_view_on_toggle", False):
             self._gl_viewer.set_view_mode("3d" if checked else "2d")
+        self._sync_relief_controls()
+        self._position_view_mode_tag()
         # _render rebuilds arrows internally so they get re-emitted with
         # (N, 3) z-lifted vertices in 3D or flat (N, 2) in 2D.
         self._render_with_busy_popup()
 
     def _on_layer_spacing_changed(self, value: int) -> None:
-        """Live update of the 3D vertical-exaggeration uniform — affects
+        """Live update of the 3D vertical-exaggeration uniform - affects
         both the mesh-layer separation and the via cylinder length.
         Cheap (one uniform), no mesh rebuild, so dragging stays smooth."""
         self._gl_viewer.set_vertical_exaggeration(float(value))
         self.layer_spacing_label.setText(f"Layer spacing: {value}×")
+        # The relief lift is fixed in displayed mm, so its pre-exaggeration
+        # span changes with the spacing - re-seat the markers on it.
+        if self._gl_viewer.relief_z_span() > 0.0:
+            self._schedule_relief_marker_refresh()
+
+    # --- Relief view ----------------------------------------------------------
+    #
+    # The copper mesh is lifted in the vertex shader to
+    # ``relief_layer_z(layer_z) + relief_z_span * clamp((v - lo)/(hi - lo))``
+    # (see gl_mesh_viewer._VERTEX_SHADER_SRC). relief_layer_z is the layer's
+    # own plane in the per-layer relief and (almost) one common base in the
+    # ignoring-layers relief. Everything on the CPU side that has to agree
+    # with that surface - the hover ray-pick and the SOURCE / SINK markers -
+    # goes through _relief_surface_z / the GL viewer's relief_layer_z.
+    #
+    # "Relief in effect" is tested everywhere as
+    # ``self._gl_viewer.relief_z_span() > 0`` - the single source of truth,
+    # which is 0 in 2D, in Via Current mode and when there is no mesh.
+
+    # relief_combo indices.
+    _RELIEF_OFF = 0
+    _RELIEF_PER_LAYER = 1
+    _RELIEF_IGNORE_LAYERS = 2
+
+    def _relief_mode(self) -> int:
+        """Selected relief mode while in 3D (``_RELIEF_*``); Off in 2D."""
+        combo = getattr(self, "relief_combo", None)
+        if combo is None or not self.view_3d_box.isChecked():
+            return self._RELIEF_OFF
+        return combo.currentIndex()
+
+    def _relief_requested(self) -> bool:
+        return self._relief_mode() != self._RELIEF_OFF
+
+    def _sync_relief_controls(self) -> None:
+        """Relief selector and layer spacing show only in 3D; the relief
+        height slider only while a relief mode is on. Layer spacing has
+        nothing to separate in the ignoring-layers relief, so it is hidden
+        there too; the relief axis box shows only there (it needs the one
+        common base)."""
+        if getattr(self, "relief_combo", None) is None:
+            return
+        in_3d = self.view_3d_box.isChecked()
+        self.relief_row.setVisible(in_3d)
+        mode = self._relief_mode()
+        show_height = mode != self._RELIEF_OFF
+        self.relief_height_label.setVisible(show_height)
+        self.relief_height_slider.setVisible(show_height)
+        show_spacing = in_3d and mode != self._RELIEF_IGNORE_LAYERS
+        self.layer_spacing_label.setVisible(show_spacing)
+        self.layer_spacing_slider.setVisible(show_spacing)
+        axis_box = getattr(self, "relief_axis_box", None)
+        if axis_box is not None:
+            axis_box.setVisible(mode == self._RELIEF_IGNORE_LAYERS)
+        if hasattr(self, "_act_relief"):
+            self._refresh_view_menu_labels()
+
+    def _relief_height_mm(self) -> float:
+        """Displayed full-scale relief height (world mm) for the current
+        board and slider, or 0 when relief shouldn't be applied."""
+        if not self._relief_requested():
+            return 0.0
+        # Via Current mode lifts no copper (its values are zeroed, see
+        # _relief_lift_for_value) - the height is the full-scale length of
+        # the via-current poles instead (_push_via_cylinders).
+        bounds = getattr(self, "_data_bounds", None)
+        if not bounds:
+            return 0.0
+        span = max(bounds[1] - bounds[0], bounds[3] - bounds[2])
+        if not np.isfinite(span) or span <= 0.0:
+            return 0.0
+        return span * self.relief_height_slider.value() / 100.0
+
+    def _apply_relief(self) -> None:
+        """Push the relief variant + height for the current state to the GL
+        viewer. Called from _render_impl once the mesh, levels and data
+        bounds are in place (and before the markers, which sit on the
+        surface). In the ignoring-layers relief the common base is the top
+        copper layer, so the surface rises above the board."""
+        ignore = self._relief_mode() == self._RELIEF_IGNORE_LAYERS
+        physicals = getattr(self, "_physicals", None) or []
+        if ignore and physicals:
+            z_top = self._layer_z_for(physicals[0])
+            z_bot = self._layer_z_for(physicals[-1])
+            self._gl_viewer.set_relief_layers_ignored(
+                True, pivot_z=z_top, stack_depth=abs(z_top - z_bot))
+        else:
+            self._gl_viewer.set_relief_layers_ignored(False)
+        self._gl_viewer.set_relief_height(self._relief_height_mm())
+
+    def _push_relief_axis(self) -> None:
+        """Hand the GL viewer the relief axis for the current colour window:
+        round values between the scale's Min and Max, in the unit the colour
+        bar's title names, standing beside the copper now drawn. Called
+        whenever the window, the mode or the drawn copper changes; the GL
+        viewer follows the relief height and the camera on its own. Cleared
+        when the axis is off or the relief is not the ignoring-layers one."""
+        gl = getattr(self, "_gl_viewer", None)
+        if gl is None:
+            return
+        box = getattr(self, "relief_axis_box", None)
+        bounds = getattr(self, "_data_bounds", None)
+        if (box is None or not box.isChecked() or not bounds
+                or self._relief_mode() != self._RELIEF_IGNORE_LAYERS):
+            gl.clear_relief_axis()
+            return
+        from fypa.viewer.relief_axis import relief_axis_ticks
+        from fypa.viewer.scale_controls import _GradientBar
+        combo = getattr(self, "mode_combo", None)
+        if combo is not None and combo.currentText() == _VIA_CURRENT_MODE:
+            # The poles are what rises; the hover unit stays the copper's V.
+            unit = self._mode_derive_fn(_VIA_CURRENT_MODE)[1] or "A"
+        else:
+            unit = getattr(self, "_probe_unit", "") or ""
+        divisor, prefix = _GradientBar._si_scale(
+            *self.scale_controller.bar.dataRange(), unit)
+        ticks = relief_axis_ticks(
+            float(self._vmin), float(self._vmax),
+            log=bool(self._log_active), divisor=divisor)
+        gl.set_relief_axis(ticks, prefix + unit, bounds)
+
+    def _on_relief_axis_toggled(self, checked: bool) -> None:
+        """Relief axis box / View menu: remember the choice and apply it."""
+        from fypa.viewer.prefs import save_show_relief_axis
+        save_show_relief_axis(bool(checked))
+        self._gl_viewer.set_relief_axis_visible(bool(checked))
+        self._push_relief_axis()
+        if hasattr(self, "_act_relief"):
+            self._refresh_view_menu_labels()
+
+    def _relief_fraction(self, value: float) -> float:
+        """Normalised 0..1 position of ``value`` in the colour window (log
+        spaced on a log scale) - the ``t`` the relief lifts by. 0 for a
+        missing or non-finite value."""
+        if value is None or not np.isfinite(value):
+            return 0.0
+        lo = float(self._gl_scale(self._vmin))
+        hi = float(self._gl_scale(self._vmax))
+        t = (float(self._gl_scale(value)) - lo) / max(hi - lo, 1e-30)
+        return min(1.0, max(0.0, t))
+
+    def _relief_lift_for_value(self, value: float) -> float:
+        """Pre-exaggeration z lift the shader applies to a vertex carrying
+        ``value`` (in display units, i.e. after any drop / source-return
+        shift) above its layer's base level. 0 when relief is off, and in
+        Via Current mode, whose copper is drawn flat (its per-vertex values
+        are zeroed; the relief is carried by the via poles)."""
+        span = self._gl_viewer.relief_z_span()
+        combo = getattr(self, "mode_combo", None)
+        if span <= 0.0 or (combo is not None
+                           and combo.currentText() == _VIA_CURRENT_MODE):
+            return 0.0
+        return span * self._relief_fraction(value)
+
+    def _relief_surface_z(self, phys: str | None, x: float, y: float,
+                          net: str | None = None) -> float:
+        """z of the drawn copper surface on physical layer ``phys`` at
+        (x, y): the layer plane when relief is off, else the relief surface
+        (sampling the same field the heatmap shows; prefers the probe for
+        ``net`` when several nets share the layer). Falls back to the
+        layer's base level when there is no solved copper under the point."""
+        if not phys:
+            return 0.0
+        layer_z = self._layer_z_for(phys)
+        if self._gl_viewer.relief_z_span() <= 0.0:
+            # The z the layer's copper is drawn at (the selected layer's
+            # 2D lift included), so the marker depth-sorts with it.
+            return self._layer_render_z(phys)
+        base = self._gl_viewer.relief_layer_z(layer_z)
+        probes = [lp for lp in (self._layer_probes or [])
+                  if lp.get("physical") == phys]
+        probes.sort(key=lambda lp: 0 if lp.get("net") == net else 1)
+        for lp in probes:
+            v = self._sample_layer_probe(lp, x, y)
+            if v is not None:
+                return base + self._relief_lift_for_value(v)
+        return base
+
+    def _on_relief_mode_changed(self, _index: int) -> None:
+        self._sync_relief_controls()
+        if not self.view_3d_box.isChecked():
+            return
+        # Full render: via barrels, arrows, copper outlines, stubs and
+        # markers all change with the relief state.
+        self._render_with_busy_popup()
+
+    def _on_relief_height_changed(self, value: int) -> None:
+        """Live relief-height drag: uniforms for the mesh; the markers
+        that sit on the surface are re-seated once the drag settles."""
+        self.relief_height_label.setText(f"Relief height: {value}%")
+        if not self._relief_requested():
+            return
+        self._apply_relief()
+        self._schedule_relief_marker_refresh()
+
+    def _schedule_relief_marker_refresh(self) -> None:
+        """Debounced marker re-push after a relief-height / scale / spacing
+        change - the markers carry baked z, the mesh does not."""
+        from PySide6.QtCore import QTimer
+        timer = getattr(self, "_relief_marker_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(120)
+            timer.timeout.connect(self._refresh_relief_markers)
+            self._relief_marker_timer = timer
+        timer.start()
+
+    def _refresh_relief_markers(self) -> None:
+        phys_list, rails, mode = self._current_selection()
+        if phys_list and rails:
+            self._update_markers_and_legend(phys_list, rails)
+            # Via Current relief poles carry baked z too (their length
+            # follows the relief height and the layer spacing).
+            if (mode == _VIA_CURRENT_MODE
+                    and self.view_3d_box.isChecked()):
+                self._push_via_cylinders(phys_list, rails, mode=mode)
+
+    def _hotkey_toggle_relief(self) -> None:
+        """Z / View menu: cycle Off → Per layer → Ignoring layers → Off.
+        From 2D it switches to 3D with per-layer relief - relief is
+        meaningless in 2D, so that's the only useful reading of the key
+        there."""
+        if not self.view_3d_box.isChecked():
+            # Pick the mode first (no render while still 2D), then the 3D
+            # toggle does the one render with relief already applied.
+            self.relief_combo.setCurrentIndex(self._RELIEF_PER_LAYER)
+            self.view_3d_box.setChecked(True)
+            return
+        n = self.relief_combo.count()
+        self.relief_combo.setCurrentIndex(
+            (self.relief_combo.currentIndex() + 1) % n)
 
     # --- Keyboard hotkeys ---------------------------------------------------
 
@@ -552,8 +894,8 @@ class _ViewportMixin:
             ("Ctrl+Alt+2", self._hotkey_2d_mode_preserving),
             ("Ctrl+Alt+3", self._hotkey_3d_mode_preserving),
             ("0", self._hotkey_reset_3d_view),
+            ("Z", self._hotkey_toggle_relief),
             ("O", self._hotkey_toggle_outlines),
-            ("R", self._hotkey_toggle_rail_only),
             ("T", self._hotkey_toggle_cursor_tooltip),
             ("A", self._hotkey_toggle_arrows),
             ("V", self._hotkey_toggle_heatmap_vias),
@@ -562,8 +904,13 @@ class _ViewportMixin:
             ("H", self._hotkey_cycle_colormap),
             ("Shift+H", self._hotkey_cycle_colormap_reverse),
             ("B", self._toggle_sidebar),
+            # The editor-mode right-hand panel; no-op outside editor mode.
+            ("Shift+B", self._toggle_editor_panel),
+            # Show / hide the What-If panel (same as its viewport button;
+            # no-op in editor mode).
+            ("W", self._toggle_whatif_panel_visible),
             ("E", self._hotkey_toggle_editor),
-            # Arm a free SOURCE / SINK placement — keyboard equivalents of
+            # Arm a free SOURCE / SINK placement - keyboard equivalents of
             # the viewport triangle buttons; no-ops outside editor mode.
             ("S", self._hotkey_arm_source_marker),
             ("L", self._hotkey_arm_sink_marker),
@@ -571,7 +918,7 @@ class _ViewportMixin:
             # keyboard twin of the net table's crosshair column. No-op
             # outside editor mode.
             ("F", self._hotkey_toggle_net_focus),
-            # Free-marker edit undo / redo (move + delete) — no-ops outside
+            # Free-marker edit undo / redo (move + delete) - no-ops outside
             # editor mode.
             ("Ctrl+Z", self._undo_marker_action),
             ("Ctrl+Shift+Z", self._redo_marker_action),
@@ -609,7 +956,7 @@ class _ViewportMixin:
         )
         self._apply_sidebar_content_width(start + int(delta_px))
         # Cosmetic and solve-independent, so _display_dirty rather than
-        # _mark_project_dirty: a panel drag must not light up Resolve, but it
+        # _mark_project_dirty: a panel drag must not light up Solve, but it
         # does need to count as an unsaved change or the width the user just
         # set is silently lost on close.
         self._display_dirty = True
@@ -623,7 +970,7 @@ class _ViewportMixin:
         persisted; ``_sidebar_content_w`` is that same width clamped to what
         currently fits beside the plot. Persisting the clamp instead would
         shrink a 400 px preference to the 180 px minimum the first time the
-        project is opened on a narrow window — permanently, since the next
+        project is opened on a narrow window - permanently, since the next
         save writes the shrunken value back.
         """
         scroll = getattr(self, "_sidebar_scroll", None)
@@ -674,7 +1021,7 @@ class _ViewportMixin:
         self.view_3d_box.setChecked(True)
 
     def _hotkey_2d_mode_preserving(self) -> None:
-        """Switch to 2D while keeping the same world region framed —
+        """Switch to 2D while keeping the same world region framed -
         the 3D look-at point becomes the 2D centre, camera distance
         becomes mm-per-pixel via the perspective FOV."""
         if not self.view_3d_box.isChecked():
@@ -687,7 +1034,7 @@ class _ViewportMixin:
             self._preserve_view_on_toggle = False
 
     def _hotkey_3d_mode_preserving(self) -> None:
-        """Switch to 3D while keeping the same world region framed —
+        """Switch to 3D while keeping the same world region framed -
         the 2D centre becomes the look-at point and the camera enters
         top-down at a distance that matches the 2D mm-per-pixel."""
         if self.view_3d_box.isChecked():
@@ -700,20 +1047,13 @@ class _ViewportMixin:
             self._preserve_view_on_toggle = False
 
     def _hotkey_reset_3d_view(self) -> None:
-        """No-op in 2D — '0' only resets the view when the user is
+        """No-op in 2D - '0' only resets the view when the user is
         actually looking at the 3D model."""
         if self.view_3d_box.isChecked():
             self._gl_viewer.reset_3d_view()
 
     def _hotkey_toggle_outlines(self) -> None:
         self._outlines_btn.toggle()
-
-    def _hotkey_toggle_rail_only(self) -> None:
-        # No-op when the box is hidden — it's only hidden while toggling it
-        # wouldn't change anything (no visible rail has SERIES siblings).
-        if not self.rail_only_box.isVisible():
-            return
-        self.rail_only_box.toggle()
 
     def _hotkey_toggle_cursor_tooltip(self) -> None:
         self.cursor_tooltip_box.toggle()

@@ -1,4 +1,4 @@
-"""SMD capacitor package library — typical ESL / ESR per case size.
+"""SMD capacitor package library - typical ESL / ESR per case size.
 
 The mounted loop inductance FYPA extracts from geometry is only half of what a
 capacitor contributes to a rail's impedance; the part itself adds its own
@@ -8,7 +8,7 @@ of the component, not of the board, so they cannot be derived from the layout.
 Rather than demand a vendor S-parameter model per part, FYPA ships a table of
 **typical values per SMD case size**, which the user can edit, and allows a
 per-part override for the capacitors that matter. The defaults are ordinary
-X5R/X7R MLCC figures near self-resonance — good enough to place the rail's
+X5R/X7R MLCC figures near self-resonance - good enough to place the rail's
 anti-resonances within a factor of about two, which is what a first-pass PDN
 review needs. For a sign-off number, override the handful of caps that set the
 minimum with values from the vendor's model.
@@ -48,29 +48,38 @@ def _pkg(name: str, esl_nh: float, esr_mohm: float) -> PackageModel:
 
 
 # Imperial case code → typical MLCC parasitics. ESL grows with body length
-# (the current has further to travel between terminations); ESR falls with
-# electrode area. Reverse-geometry parts (0204, 0306, …) put the terminations
-# on the long edges and so undercut the equivalent standard part's ESL.
+# (the current has further to travel between terminations). Reverse-geometry
+# parts (0204, 0306, …) put the terminations on the long edges and so
+# undercut the equivalent standard part's ESL.
+#
+# ESL follows the Intel/Altera PDN Tool 2.0 library where it has a value
+# (0201-1206); the rest are estimates - see fypa.acpdn.library.MLCC_ESL for
+# the source and the other published figures per size. The ESR here is the
+# Intel value at 100 nF and is only a *reference*: while it is unedited, a
+# capacitor's ESR comes from the by-value table
+# (fypa.acpdn.library.mlcc_esr_ohm), because MLCC ESR depends far more on
+# capacitance than on case size. Editing it here applies that flat value to
+# every part of the size.
 DEFAULT_PACKAGE_MODELS: dict[str, PackageModel] = {
-    "01005": _pkg("01005", 0.20, 60.0),
-    "0201":  _pkg("0201",  0.30, 40.0),
-    "0402":  _pkg("0402",  0.45, 25.0),
-    "0603":  _pkg("0603",  0.60, 20.0),
-    "0805":  _pkg("0805",  0.70, 15.0),
-    "1206":  _pkg("1206",  0.90, 12.0),
-    "1210":  _pkg("1210",  1.00, 10.0),
-    "1812":  _pkg("1812",  1.40, 10.0),
-    "2220":  _pkg("2220",  1.80, 10.0),
+    "01005": _pkg("01005", 0.20, 26.0),
+    "0201":  _pkg("0201",  0.30, 26.0),
+    "0402":  _pkg("0402",  0.40, 28.0),
+    "0603":  _pkg("0603",  0.50, 36.0),
+    "0805":  _pkg("0805",  0.60, 22.0),
+    "1206":  _pkg("1206",  1.00, 33.0),
+    "1210":  _pkg("1210",  1.00, 33.0),
+    "1812":  _pkg("1812",  1.40, 33.0),
+    "2220":  _pkg("2220",  1.80, 33.0),
     # Reverse-geometry (terminations on the long sides).
-    "0204":  _pkg("0204",  0.20, 25.0),
-    "0306":  _pkg("0306",  0.25, 20.0),
-    "0508":  _pkg("0508",  0.30, 15.0),
-    "0612":  _pkg("0612",  0.35, 12.0),
+    "0204":  _pkg("0204",  0.20, 26.0),
+    "0306":  _pkg("0306",  0.25, 36.0),
+    "0508":  _pkg("0508",  0.30, 22.0),
+    "0612":  _pkg("0612",  0.35, 33.0),
 }
 
 # Metric (mm×0.1) case code → imperial. Note the collision: "0603" is imperial
 # 0603 *and* the metric code for an 0201. The metric reading is only taken when
-# the footprint name says so — see :func:`detect_package`.
+# the footprint name says so - see :func:`detect_package`.
 _METRIC_TO_IMPERIAL: dict[str, str] = {
     "0402": "01005",
     "0603": "0201",
@@ -93,7 +102,7 @@ _IMPERIAL_TO_METRIC: dict[str, str] = {
 FootprintConvention = Literal["auto", "metric", "imperial"]
 FOOTPRINT_CONVENTIONS: tuple[str, ...] = ("auto", "metric", "imperial")
 
-# IPC-7351 chip-capacitor land names, e.g. "CAPC1608X90N" — the digits are
+# IPC-7351 chip-capacitor land names, e.g. "CAPC1608X90N" - the digits are
 # always metric.
 _IPC_RE = re.compile(r"CAPC(\d{4})X\d+", re.IGNORECASE)
 # KiCad-style "C_0402_1005Metric", or anything spelling out the convention.
@@ -141,7 +150,8 @@ def _code_match_priority(code: str, footprint: str) -> int:
 # overlap the metric chip table at exactly one point: A-case 3216 is also
 # metric 3216 (imperial 1206). The others (3528, 6032, 7343) are not in the
 # table and already resolve to None.
-_NON_CHIP_MARKERS: tuple[str, ...] = ("TANT", "POLY", "ELEC", "ALUM")
+_NON_CHIP_MARKERS: tuple[str, ...] = ("TANT", "POLY", "ELEC", "ALUM",
+                                      "CAPMP", "CAPAE")
 
 
 def _is_non_chip_footprint(footprint: str) -> bool:
@@ -196,7 +206,7 @@ def format_package_label(
 ) -> str:
     """Display label for a canonical (imperial-keyed) package name."""
     if not package:
-        return "—"
+        return "-"
     conv = normalize_footprint_convention(convention)
     if conv == "metric":
         return _IMPERIAL_TO_METRIC.get(package, package)
@@ -233,7 +243,7 @@ def detect_package(
 ) -> str | None:
     """Imperial case code for an SMD footprint name, or ``None``.
 
-    Handles the conventions seen in the wild — a bare imperial code
+    Handles the conventions seen in the wild - a bare imperial code
     (``C_0402_SL``, ``0603``), a bare metric one (``1005B``, ``1608C``),
     an explicit metric suffix (``C_0402_1005Metric``), and IPC-7351 land
     names (``CAPC1608X90N``) whose digits are always metric.
@@ -277,7 +287,7 @@ class PackageLibrary:
 
     Starts from :data:`DEFAULT_PACKAGE_MODELS`; user edits are stored per
     package name and round-trip through the ``.fypa`` project file. Only the
-    values are editable — the set of packages is fixed, because it is what
+    values are editable - the set of packages is fixed, because it is what
     :func:`detect_package` can recognise.
     """
 
@@ -307,6 +317,16 @@ class PackageLibrary:
 
     def is_default(self, package: str) -> bool:
         return self._models.get(package) == DEFAULT_PACKAGE_MODELS.get(package)
+
+    def esl_is_default(self, package: str | None) -> bool:
+        m, d = self._models.get(package or ""), DEFAULT_PACKAGE_MODELS.get(
+            package or "")
+        return m is None or d is None or m.esl_h == d.esl_h
+
+    def esr_is_default(self, package: str | None) -> bool:
+        m, d = self._models.get(package or ""), DEFAULT_PACKAGE_MODELS.get(
+            package or "")
+        return m is None or d is None or m.esr_ohm == d.esr_ohm
 
     def to_dict(self) -> dict:
         """Only the packages the user actually changed, so a later revision of
