@@ -40,7 +40,10 @@ into three areas:
   dropdown, the **Board Features** toggles, and the **Colour scale**
   (scheme picker and Min / Max boxes). On a board with more than one
   via type, the **Vias** row unfolds into Through / Blind / Buried /
-  Micro sub-rows, each with its own eyes and colour.
+  Micro sub-rows, each with its own eyes and colour. On an Altium
+  board that carries 3D models, the **3D bodies** row shows the
+  components in the 3D view; its transparency control keeps the
+  heatmap under them readable.
 - **Viewport (centre / right)** - the OpenGL canvas. Shows the current
   layer's copper, shaded by the current display mode. Pan with the
   mouse, zoom with the wheel.

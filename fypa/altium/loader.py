@@ -2380,6 +2380,52 @@ def _build_overlay_records(proj: ExtractedProject, net_name_fn) -> dict:
     }
 
 
+def _build_bodies3d(proj: ExtractedProject, skip_designators) -> dict | None:
+    """The component 3D bodies for the viewer's 3D view, or ``None`` when the
+    design has none.
+
+    ``meshes`` is a list of :mod:`fypa.models3d` mesh dicts; instance ``i``
+    draws ``meshes[mesh[i]]`` placed by the 4x4 ``matrix[i]`` on the bottom
+    side where ``bottom[i]``. The simple bodies (extruded outlines,
+    cylinders) are merged into one mesh per board side. Parts in
+    ``skip_designators`` (not fitted) are left out."""
+    from fypa import models3d
+    from fypa.altium_geometry import _shape_based_outline_points
+
+    skip = {str(d).strip().upper() for d in (skip_designators or ())}
+    # getattr: a design-info pickle from before these fields has no such slot.
+    bodies = getattr(proj, "bodies3d", ())
+    meshes = list(getattr(proj, "models3d", ()))
+    mesh_ids: list[int] = []
+    bottoms: list[bool] = []
+    matrices: list = []
+    simple: dict[bool, list[dict]] = {False: [], True: []}
+    for b in bodies:
+        if b.designator.strip().upper() in skip:
+            continue
+        if b.mesh >= 0:
+            mesh_ids.append(b.mesh)
+            bottoms.append(b.bottom)
+            matrices.append(np.asarray(b.matrix, np.float32).reshape(4, 4))
+        else:
+            simple[b.bottom].append(models3d.extrude_ring(
+                _shape_based_outline_points(b.outline),
+                b.z0_mm, b.z1_mm, b.rgb))
+    for bottom, parts in simple.items():
+        merged = models3d.merge_meshes(parts)
+        if len(merged["idx"]):
+            mesh_ids.append(len(meshes))
+            bottoms.append(bottom)
+            matrices.append(np.eye(4, dtype=np.float32))
+            meshes.append(merged)
+    if not mesh_ids:
+        return None
+    return {"meshes": meshes,
+            "mesh": np.asarray(mesh_ids, np.int32),
+            "bottom": np.asarray(bottoms, bool),
+            "matrix": np.stack(matrices)}
+
+
 def _slot_record_fields(pad) -> dict:
     """Non-round-drill fields for a viewer metadata record (NPTH / PTH dict).
 
@@ -3853,6 +3899,10 @@ def build_solve_metadata(
         "silkscreen": overlay_records["silkscreen"],
         "components": overlay_records["components"],
         "designators": overlay_records["designators"],
+        # Component 3D bodies (the "3D bodies" row; 3D view only).
+        "bodies3d": _build_bodies3d(
+            proj, getattr(getattr(loaded, "variant_choice", None),
+                          "not_fitted", None)),
         # Closed polyline (list of [x_mm, y_mm]) of the PCB's mechanical
         # board outline. Empty list when the project has no outline.
         # Drawn as the "Show board outline" overlay in the viewer.

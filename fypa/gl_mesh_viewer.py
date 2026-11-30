@@ -800,6 +800,66 @@ void main() {
 """
 
 
+# Component 3D bodies: instanced triangle meshes, lit from the eye. Each
+# instance carries its 3x4 placement (rows a_m0..a_m2; the resulting z is the
+# height above the board surface the part sits on) and a_base = (that
+# surface's z, +1 for a top-side part / -1 for a bottom-side one). The height
+# is divided by the vertical exaggeration - which the MVP multiplies back in -
+# so a part keeps its true proportions on the stretched layer stack.
+_BODIES_VERTEX_SHADER_SRC = """
+#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_nrm;
+layout(location = 2) in vec3 a_rgb;
+layout(location = 3) in vec4 a_m0;
+layout(location = 4) in vec4 a_m1;
+layout(location = 5) in vec4 a_m2;
+layout(location = 6) in vec2 a_base;
+uniform mat4 u_mvp;
+uniform float u_exag;
+uniform vec2 u_alpha;      // (top, bottom); 0 hides that side
+out vec3 v_rgb;
+out vec3 v_nrm;
+out vec3 v_pos;            // as displayed (z exaggerated)
+out float v_alpha;
+void main() {
+    vec4 p = vec4(a_pos, 1.0);
+    vec3 q = vec3(dot(a_m0, p), dot(a_m1, p), dot(a_m2, p));
+    vec3 n = vec3(dot(a_m0.xyz, a_nrm), dot(a_m1.xyz, a_nrm),
+                  dot(a_m2.xyz, a_nrm));
+    float h = q.z * a_base.y;
+    v_alpha = a_base.y > 0.0 ? u_alpha.x : u_alpha.y;
+    v_rgb = a_rgb;
+    v_nrm = vec3(n.xy, n.z * a_base.y);
+    v_pos = vec3(q.xy, a_base.x * u_exag + h);
+    // A hidden side is moved outside the clip volume.
+    gl_Position = v_alpha > 0.0
+        ? u_mvp * vec4(q.xy, a_base.x + h / u_exag, 1.0)
+        : vec4(2.0, 2.0, 2.0, 1.0);
+}
+"""
+
+_BODIES_FRAGMENT_SHADER_SRC = """
+#version 330 core
+in vec3 v_rgb;
+in vec3 v_nrm;
+in vec3 v_pos;
+in float v_alpha;
+uniform vec3 u_cam;
+out vec4 frag_color;
+void main() {
+    // Whichever face looks at the eye is the lit one, so a model with
+    // inconsistent face winding still shades sensibly.
+    float d = abs(dot(normalize(v_nrm), normalize(u_cam - v_pos)));
+    frag_color = vec4(v_rgb * (0.35 + 0.65 * d), v_alpha);
+}
+"""
+
+# One vertex of a 3D body mesh as uploaded: 28 bytes.
+_BODIES_VERTEX_DTYPE = np.dtype(
+    [("pos", "<f4", 3), ("nrm", "<f4", 3), ("rgb", "u1", 4)])
+
+
 def _install_default_surface_format() -> None:
     """Request an OpenGL 3.3 Core context BEFORE the first QOpenGLWidget
     is constructed. Idempotent - call from the module that creates the
@@ -1030,6 +1090,14 @@ class GLMeshViewer(QOpenGLWidget):
         # matches _n_line_vertices, else attribute 2 is fed (0, 0) = flat.
         self._n_line_relief: int = 0
         self._pending_line_relief: np.ndarray | None = None
+        # Component 3D bodies (3D view only). ``_bodies_data`` is the host's
+        # last push, kept so a recreated GL context can upload it again;
+        # ``_bodies_gl`` the GPU objects built from it.
+        self._bodies_program: QOpenGLShaderProgram | None = None
+        self._bodies_data: tuple | None = None
+        self._bodies_dirty: bool = False
+        self._bodies_gl: dict | None = None
+        self._bodies_alpha: tuple[float, float] = (0.0, 0.0)
         # Via cylinder triangles batch (GL_TRIANGLES). Vertex triples
         # (every 3 = 1 triangle). Drawn in 3D mode only.
         self._n_cyl_vertices: int = 0
@@ -2134,6 +2202,38 @@ class GLMeshViewer(QOpenGLWidget):
         self._pending_cyl_positions = None
         self._pending_cyl_colors = None
         self.clear_pole_lines()
+
+    def set_bodies3d(self, meshes, mesh_ids, matrices, bottoms,
+                     z_top: float, z_bottom: float) -> None:
+        """Hand over the component 3D bodies (drawn in the 3D view only).
+
+        ``meshes`` is a list of :mod:`fypa.models3d` mesh dicts. Instance
+        ``i`` draws ``meshes[mesh_ids[i]]`` placed by the 4x4
+        ``matrices[i]``, whose z is the height above the board surface the
+        part sits on: ``z_top`` for a top-side part, ``z_bottom`` (and
+        downward) where ``bottoms[i]`` is set. Hidden until
+        :meth:`set_bodies3d_alpha` gives a side an alpha."""
+        mesh_ids = np.asarray(mesh_ids, dtype=np.int64)
+        self._bodies_data = None if mesh_ids.size == 0 else (
+            meshes, mesh_ids,
+            np.asarray(matrices, dtype=np.float32).reshape(-1, 4, 4),
+            np.asarray(bottoms, dtype=bool), float(z_top), float(z_bottom))
+        self._bodies_dirty = True
+        self.update()
+
+    def clear_bodies3d(self) -> None:
+        self._bodies_data = None
+        self._bodies_dirty = True
+        self.update()
+
+    def set_bodies3d_alpha(self, top: float, bottom: float) -> None:
+        """Opacity (0..1) of the top-side and bottom-side 3D bodies; 0
+        hides that side."""
+        alpha = (min(max(float(top), 0.0), 1.0),
+                 min(max(float(bottom), 0.0), 1.0))
+        if alpha != self._bodies_alpha:
+            self._bodies_alpha = alpha
+            self.update()
 
     def set_arrows(self, positions: np.ndarray,
                    color: tuple[float, float, float] = (1.0, 1.0, 1.0),
@@ -3346,6 +3446,19 @@ class GLMeshViewer(QOpenGLWidget):
         self._line_relief_vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
         self._line_relief_vbo.create()
 
+        bodies_prog = QOpenGLShaderProgram()
+        bodies_prog.addShaderFromSourceCode(QOpenGLShader.Vertex,
+                                            _BODIES_VERTEX_SHADER_SRC)
+        bodies_prog.addShaderFromSourceCode(QOpenGLShader.Fragment,
+                                            _BODIES_FRAGMENT_SHADER_SRC)
+        if not bodies_prog.link():
+            raise RuntimeError("GLMeshViewer: 3D-body shader link failed: "
+                               f"{bodies_prog.log()}")
+        self._bodies_program = bodies_prog
+        # A previous context took its buffers with it: upload again from the
+        # data kept in ``_bodies_data``.
+        self._bodies_gl = None
+        self._bodies_dirty = self._bodies_data is not None
         # Via cylinder VAO/VBOs - share the line shader.
         self._cyl_vao = QOpenGLVertexArrayObject()
         self._cyl_vao.create()
@@ -4240,6 +4353,12 @@ class GLMeshViewer(QOpenGLWidget):
                 and self._n_pole_vertices > 0
                 and self._line_program is not None):
             self._draw_pole_lines()
+        # After everything opaque, since the bodies may be see-through. Left
+        # out of the relief view, whose lifted copper they would cut through.
+        if (self._view_mode == "3d" and self._bodies_gl is not None
+                and max(self._bodies_alpha) > 0.0
+                and self._relief_height_mm <= 0.0):
+            self._draw_bodies()
         if (self._n_arrow_vertices > 0
                 and self._line_program is not None):
             self._draw_arrows()
@@ -4318,6 +4437,8 @@ class GLMeshViewer(QOpenGLWidget):
                 )
                 self._line_relief_vbo.release()
             self._pending_line_relief = None
+        if self._bodies_dirty:
+            self._upload_bodies()
         if self._pending_cyl_positions is not None:
             self._cyl_pos_vbo.bind()
             self._cyl_pos_vbo.allocate(
@@ -4634,6 +4755,102 @@ class GLMeshViewer(QOpenGLWidget):
         if use_relief:
             GL.glDisableVertexAttribArray(2)
         self._line_vao.release()
+        prog.release()
+
+    def _upload_bodies(self) -> None:
+        """(Re)build the 3D-body GPU objects from ``_bodies_data``: one
+        vertex, one index and one instance buffer for all meshes, and a VAO
+        per mesh pointing at its slice of each."""
+        self._bodies_dirty = False
+        old, self._bodies_gl = self._bodies_gl, None
+        if old is not None:
+            GL.glDeleteVertexArrays(len(old["vaos"]), old["vaos"])
+            GL.glDeleteBuffers(len(old["bufs"]), old["bufs"])
+        if self._bodies_data is None:
+            return
+        meshes, mesh_ids, matrices, bottoms, z_top, z_bottom = self._bodies_data
+        order = np.argsort(mesh_ids, kind="stable")
+        inst = np.empty((order.size, 14), dtype=np.float32)
+        inst[:, :12] = matrices[order, :3, :].reshape(-1, 12)
+        inst[:, 12] = np.where(bottoms[order], z_bottom, z_top)
+        inst[:, 13] = np.where(bottoms[order], -1.0, 1.0)
+        used, first, count = np.unique(mesh_ids[order], return_index=True,
+                                       return_counts=True)
+        verts, indices, draws = [], [], []
+        v0 = i0 = 0
+        for m, f, c in zip(used, first, count):
+            mesh = meshes[int(m)]
+            v = np.zeros(len(mesh["pos"]), dtype=_BODIES_VERTEX_DTYPE)
+            v["pos"], v["nrm"] = mesh["pos"], mesh["nrm"]
+            v["rgb"][:, :3] = mesh["rgb"]
+            verts.append(v)
+            indices.append(np.asarray(mesh["idx"], dtype=np.uint32))
+            # (index count, byte offset into the index buffer, base vertex,
+            #  first instance, instance count)
+            draws.append((len(mesh["idx"]), i0 * 4, v0, int(f), int(c)))
+            v0 += len(v)
+            i0 += len(mesh["idx"])
+        bufs = [int(b) for b in GL.glGenBuffers(3)]
+        vbo, ibo, ivbo = bufs
+        for buf, data in ((vbo, np.concatenate(verts)), (ivbo, inst)):
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, buf)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, data.nbytes, data.tobytes(),
+                            GL.GL_STATIC_DRAW)
+        index_data = np.concatenate(indices)
+        vaos = []
+        vsize = _BODIES_VERTEX_DTYPE.itemsize
+        isize = inst.strides[0]
+        for _n, _off, _base, first_inst, _c in draws:
+            vao = int(GL.glGenVertexArrays(1))
+            vaos.append(vao)
+            GL.glBindVertexArray(vao)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo)
+            for loc, size, kind, norm, off in (
+                    (0, 3, GL.GL_FLOAT, GL.GL_FALSE, 0),
+                    (1, 3, GL.GL_FLOAT, GL.GL_FALSE, 12),
+                    (2, 3, GL.GL_UNSIGNED_BYTE, GL.GL_TRUE, 24)):
+                GL.glEnableVertexAttribArray(loc)
+                GL.glVertexAttribPointer(loc, size, kind, norm, vsize,
+                                         ctypes.c_void_p(off))
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, ivbo)
+            for loc, size, off in ((3, 4, 0), (4, 4, 16), (5, 4, 32),
+                                   (6, 2, 48)):
+                GL.glEnableVertexAttribArray(loc)
+                GL.glVertexAttribPointer(
+                    loc, size, GL.GL_FLOAT, GL.GL_FALSE, isize,
+                    ctypes.c_void_p(first_inst * isize + off))
+                GL.glVertexAttribDivisor(loc, 1)
+            # The index-buffer binding is part of the VAO.
+            GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, ibo)
+            if len(vaos) == 1:
+                GL.glBufferData(GL.GL_ELEMENT_ARRAY_BUFFER, index_data.nbytes,
+                                index_data.tobytes(), GL.GL_STATIC_DRAW)
+        GL.glBindVertexArray(0)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+        self._bodies_gl = {"vaos": vaos, "bufs": bufs, "draws": draws}
+
+    def _draw_bodies(self) -> None:
+        """Draw the component 3D bodies - one instanced call per mesh."""
+        prog = self._bodies_program
+        prog.bind()
+        prog.setUniformValue("u_mvp", self._current_mvp())
+        GL.glUniform1f(prog.uniformLocation("u_exag"),
+                       float(self._vertical_exaggeration))
+        GL.glUniform2f(prog.uniformLocation("u_alpha"), *self._bodies_alpha)
+        GL.glUniform3f(prog.uniformLocation("u_cam"), *self._camera_position())
+        blend = min(a for a in self._bodies_alpha if a > 0.0) < 1.0
+        if blend:
+            GL.glEnable(GL.GL_BLEND)
+            GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+        for vao, (n, off, base, _first, count) in zip(
+                self._bodies_gl["vaos"], self._bodies_gl["draws"]):
+            GL.glBindVertexArray(vao)
+            GL.glDrawElementsInstancedBaseVertex(
+                GL.GL_TRIANGLES, n, GL.GL_UNSIGNED_INT, ctypes.c_void_p(off),
+                count, base)
+        GL.glBindVertexArray(0)
+        if blend:
+            GL.glDisable(GL.GL_BLEND)
         prog.release()
 
     def _draw_cylinders(self) -> None:

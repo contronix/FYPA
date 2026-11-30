@@ -12,6 +12,11 @@ import numpy as np
 # independently in _refresh_overlay_geometry.
 _OVERLAY_LAYERS: list[tuple[str, str, bool]] = [
     ("components", "Components", True),
+    # The components' 3D models, drawn in the 3D view only by their own GL
+    # pass (see _refresh_bodies3d). Model colours and no per-net
+    # association, so the row has just the "show everywhere" eye, the split
+    # and the transparency control. Listed only for a design that has them.
+    ("bodies3d", "3D bodies", True),
     ("pads", "Pads", True),
     # "silkscreen" key kept internally; label is "Overlay" to match
     # Altium's layer name (splits into Top Overlay / Bottom Overlay).

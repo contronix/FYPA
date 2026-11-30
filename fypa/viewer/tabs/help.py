@@ -196,6 +196,15 @@ no one set of properties applies across roles.</p>
     (the heatmap colours replace it when <i>Heatmap vias/PTH</i> or Via
     Current is on), and the transparency control fades them. Gerber
     imports have no pads, so only the Vias row appears there.</li>
+  <li><b>3D bodies</b> - Board Features row that shows the components'
+    3D models in the 3D view, where the Altium board carries them
+    (embedded STEP models, extruded bodies and cylinders; a model that is
+    only linked, or not STEP, is drawn as its outline at the body's
+    height). The parts keep their true height while the layer stack is
+    stretched by the vertical exaggeration. The transparency control
+    makes them see-through so the heatmap underneath stays readable;
+    they are left out of the relief view. Parts the assembly variant
+    does not fit are not drawn.</li>
   <li><b>Transparency control</b> - the white-disc icon sits on
     every Physical layers row and every Board Features row; the
     <i>All Layers</i> row carries a master copy that fans its setting

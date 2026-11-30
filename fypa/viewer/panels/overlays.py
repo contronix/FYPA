@@ -222,6 +222,8 @@ class _OverlayPanelMixin:
             # hits become vias there (no pads), so there is no PTH row.
             if gerber_only and key not in ("vias", "board_outline", "npth"):
                 continue
+            if key == "bodies3d" and not self.metadata.get("bodies3d"):
+                continue
             if has_sides and self._overlay_state[key]["split"]:
                 self._add_overlay_row(key, "top", f"Top {label}",
                                       splittable=True)
@@ -275,7 +277,8 @@ class _OverlayPanelMixin:
         # meaningless when nothing ties the overlay to a rail. That covers
         # the mechanical board outline and the silkscreen "Overlay" layer
         # (graphics-only). Every other overlay keeps the rails-only eye.
-        has_rails_eye = key not in ("board_outline", "silkscreen", "npth")
+        has_rails_eye = key not in ("board_outline", "silkscreen", "npth",
+                                    "bodies3d")
         w = QWidget()
         layout = QHBoxLayout(w)
         layout.setContentsMargins(2, 1, 6, 1)
@@ -333,11 +336,16 @@ class _OverlayPanelMixin:
         # the Bottom row of a split layer carries its own swatch (its own
         # colour, or the primary while it is still following - see
         # _overlay_swatch_rgb / _on_overlay_color).
-        colour_btn = OverlayColorButton(
-            rgb=self._overlay_swatch_rgb(key, variant))
-        colour_btn.colorChanged.connect(
-            lambda rgb, k=key, v=variant: self._on_overlay_color(k, v, rgb)
-        )
+        # (3D bodies keep their models' own colours: a spacer instead.)
+        if key == "bodies3d":
+            colour_btn = QLabel()
+            colour_btn.setFixedSize(all_eye.width(), all_eye.height())
+        else:
+            colour_btn = OverlayColorButton(
+                rgb=self._overlay_swatch_rgb(key, variant))
+            colour_btn.colorChanged.connect(
+                lambda rgb, k=key, v=variant: self._on_overlay_color(k, v, rgb)
+            )
         layout.addWidget(colour_btn)
 
         name = QLabel(label_text)
@@ -392,7 +400,7 @@ class _OverlayPanelMixin:
         # markers and barrels are always solid - solid vs wire-mesh is
         # meaningless for them - so those rows get an aligning spacer in the
         # fill toggle's place instead.
-        if is_board or key in _VIA_OVERLAY_KEYS:
+        if is_board or key in _VIA_OVERLAY_KEYS or key == "bodies3d":
             fill_slot: QWidget = QLabel()
             fill_slot.setFixedSize(all_eye.width(), all_eye.height())
             layout.addWidget(fill_slot)
@@ -628,12 +636,45 @@ class _OverlayPanelMixin:
         The Vias / Plated TH rows (``key`` in :data:`_VIA_OVERLAY_KEYS`)
         are drawn by the via marker / cylinder path instead, so a change to
         one of them refreshes those and leaves the overlay batch alone."""
+        if key == "bodies3d":
+            self._refresh_bodies3d()
+            return
         rails = self._visible_rails()
         if key in _VIA_OVERLAY_KEYS:
             self._refresh_via_overlays(rails)
             return
         self._refresh_overlay_geometry(rails)
         self._refresh_board_outline()
+
+    def _refresh_bodies3d(self) -> None:
+        """Hand the component 3D bodies to the GL viewer (once per design
+        and outer-layer height) and set each side's opacity from the
+        "3D bodies" row. The viewer draws them in the 3D view only."""
+        gv = getattr(self, "_gl_viewer", None)
+        if gv is None:
+            return
+        bodies = self.metadata.get("bodies3d")
+        if not bodies:
+            if getattr(self, "_bodies3d_pushed", None) is not None:
+                self._bodies3d_pushed = None
+                gv.clear_bodies3d()
+            gv.set_bodies3d_alpha(0.0, 0.0)
+            return
+        z_top = z_bottom = 0.0
+        if self._physicals:
+            z_top = self._layer_z_for(self._physicals[0])
+            z_bottom = self._layer_z_for(self._physicals[-1])
+        pushed = (id(bodies), z_top, z_bottom)
+        if getattr(self, "_bodies3d_pushed", None) != pushed:
+            self._bodies3d_pushed = pushed
+            gv.set_bodies3d(bodies["meshes"], bodies["mesh"],
+                            bodies["matrix"], bodies["bottom"],
+                            z_top, z_bottom)
+        sides = self._overlay_side_states("bodies3d")
+        alphas = self._overlay_side_alpha("bodies3d")
+        gv.set_bodies3d_alpha(*(
+            alphas[side] if sides[side][0] is not None else 0.0
+            for side in ("top", "bottom")))
 
     def _refresh_via_overlays(self, rails) -> None:
         """Rebuild the via / PTH markers (2D) and cylinders (3D) after a
@@ -827,6 +868,7 @@ class _OverlayPanelMixin:
         # buffers; refreshing it is cheap and independent of the batch built
         # below, so it runs first and on every call.
         self._refresh_copper_layers(rails)
+        self._refresh_bodies3d()
         md = self.metadata
         if md is None:
             gv.clear_overlay_fills()
