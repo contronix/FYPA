@@ -3,6 +3,7 @@
   "testBranch": "test/combined",
   "deleteTestBranchFirst": true,
   "extraFeatureBranches": [
-    "feature/3d-component-models"
+    "feature/3d-component-models",
+    "fix/repeat-local-rail-groups"
   ]
 }
