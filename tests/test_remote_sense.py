@@ -159,3 +159,13 @@ def test_sense_pin_and_sense_des_together_is_an_error():
         enabled_layers=[1])
     assert any("not both" in e for e in result.errors)
     assert not any(isinstance(d, RegulatorSpec) for d in result.directives)
+
+
+def test_sense_pin_on_a_differently_named_net_is_taken_by_pin():
+    # OUTS sits on its own net (on the sheet a net tie joins it to OUT).
+    reg = _ldo_with_outs(PDN_SENSE_PIN="4")
+    reg = (reg[0], reg[1], [("1", P5V), ("2", GND), ("3", P3V3), ("4", GND)])
+    result = parse_annotations(_proj([_source(), reg]), enabled_layers=[1])
+    assert result.ok, result.errors
+    r = next(d for d in result.directives if isinstance(d, RegulatorSpec))
+    assert [p.pad_designator for p in r.out_sense_p.pins] == ["4"]

@@ -362,3 +362,48 @@ def test_remote_sensed_regulator_holds_its_setpoint_at_the_load():
     _sol, v_load, v_src, r_loop = _remote_sense_board(_reg)
     assert v_load == pytest.approx(3.3, abs=1e-9)
     assert v_src - 3.3 == pytest.approx(2.0 * r_loop, rel=2e-3)
+
+
+def test_remote_sense_through_a_series_resistor_holds_the_setpoint():
+    """PDN_SENSE_PIN on a sense net of its own (VSENSE), joined to the rail
+    at the load by a SERIES resistor: the sense line carries no current, so
+    the resistor drops nothing and the load still sees exactly 5 V."""
+    length, w = 20.0, 1.0
+    sup, ret, (src_p, load_p, src_n, load_n) = _supply_and_return(length, w)
+    sense = P.Layer(shape=MultiPolygon([box(0, -3.0, length, -3.0 + w)]),
+                    name="VSENSE", conductance=G_1OZ)
+    pin_pad = box(0, -3.0, 1, -3.0 + w)            # the regulator's OUTS pad
+    tie_pad = box(length - 1, -3.0, length, -3.0 + w)
+    p, n, sp, sn, f, t, ra, rb = (P.NodeID() for _ in range(8))
+    src = P.Network(connections=[
+        P.Connection(layer=sup, point=src_p.centroid, node_id=p, region=src_p),
+        P.Connection(layer=ret, point=src_n.centroid, node_id=n, region=src_n),
+        P.Connection(layer=sense, point=pin_pad.centroid, node_id=sp,
+                     region=pin_pad),
+        P.Connection(layer=ret, point=load_n.centroid, node_id=sn,
+                     region=load_n),
+    ], elements=[P.VoltageSource(p=p, n=n, voltage=5.0, sense_p=sp,
+                                 sense_n=sn)])
+    series = P.Network(connections=[
+        P.Connection(layer=sense, point=tie_pad.centroid, node_id=ra,
+                     region=tie_pad),
+        P.Connection(layer=sup, point=load_p.centroid, node_id=rb,
+                     region=load_p),
+    ], elements=[P.Resistor(a=ra, b=rb, resistance=10.0)])
+    load = P.Network(connections=[
+        P.Connection(layer=sup, point=load_p.centroid, node_id=f,
+                     region=load_p),
+        P.Connection(layer=ret, point=load_n.centroid, node_id=t,
+                     region=load_n),
+    ], elements=[P.CurrentSource(f=f, t=t, current=2.0)])
+    sol = _solve([sup, ret, sense], [src, series, load])
+    v_load = (_v_at(sol, 0, length - 0.5, w / 2)
+              - _v_at(sol, 1, length - 0.5, 1.5 * w + 2.0))
+    v_pin = _v_at(sol, 2, 0.5, -3.0 + w / 2) - _v_at(sol, 1, length - 0.5,
+                                                      1.5 * w + 2.0)
+    assert v_load == pytest.approx(5.0, abs=1e-6)
+    assert v_pin == pytest.approx(5.0, abs=1e-6)
+    # ...and the output pins rise by the copper's drop, as in plain remote sense.
+    v_src = _v_at(sol, 0, 0.5, w / 2) - _v_at(sol, 1, 0.5, 1.5 * w + 2.0)
+    assert v_src - 5.0 == pytest.approx(
+        2.0 * 2 * RS_1OZ * (length - 2.0) / w, rel=2e-3)

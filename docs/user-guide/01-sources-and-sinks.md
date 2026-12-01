@@ -367,7 +367,8 @@ net is the sense point. No current flows down the sense trace, so the pad
 reads the voltage where the trace meets the rail, at the load. The pin
 does not carry output current. Because no load designator is named,
 this works on a repeated sheet where each copy feeds a different load.
-The sense trace must be routed on the output net. Use either
+The pin is taken whatever its net is called on the sheet: a sense net
+joined to the output by a net tie or 0R is merged into it. Use either
 `PDN_SENSE_PIN` or `PDN_SENSE_DES` on a side, not both.
 
 Either side may be left out; it then senses locally, at the source's own

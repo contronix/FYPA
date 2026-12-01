@@ -3983,9 +3983,11 @@ def _resolve_remote_sense(
     the + sense point (``PDN_SENSE_PINS`` narrows them to given pins);
     ``PDN_SENSE_N_DES`` / ``PDN_SENSE_N_PINS`` likewise on the output N net
     for the − sense. ``PDN_SENSE_PIN`` / ``PDN_SENSE_N_PIN`` instead name a
-    sense pin of the part itself (e.g. an LDO's OUTS): its pad on the output
-    net is the sense point, so a repeated sheet needs no load designator. Either may be omitted: that side senses locally, at the
-    output pins themselves. A single-net SOURCE has no copper N terminal, so
+    sense pin of the part itself (e.g. an LDO's OUTS), so a repeated sheet
+    needs no load designator. The pin selects the pad whatever its net: a
+    sense net joined to the output by a net tie or 0R is merged into it.
+    Either may be omitted: that side senses locally, at the output pins
+    themselves. A single-net SOURCE has no copper N terminal, so
     it can only sense +.
 
     Returns ``(sense_p, sense_n)`` (either ``None`` = local), or ``None``
@@ -4008,6 +4010,8 @@ def _resolve_remote_sense(
                 return None
             # The part's own sense pin: no current flows down the sense
             # line, so its pad sits at the potential of the far-end tap.
+            # Its net may differ from the output's on the sheet (joined by
+            # a net tie or 0R), so the pin alone selects the pad.
             des, pins = [self_des] if self_des else None, own
         if des is None:
             if pins is not None:
@@ -4023,7 +4027,7 @@ def _resolve_remote_sense(
                 f"source has no copper return to sense; use PDN_P_NET / "
                 f"PDN_N_NET to sense the return")
             return None
-        net = _terminal_net_name(proj, term)
+        net = None if own is not None else _terminal_net_name(proj, term)
         spec, errs, _tier = _resolve_terminal_multi(
             proj, des, net, pins, enabled_layers,
             f"{role_diag} {side}sense", warnings=result.warnings,
