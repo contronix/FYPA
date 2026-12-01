@@ -145,6 +145,23 @@ def stackup_layer_name(fem_layer_name: str) -> str:
     return str(fem_layer_name or "").split("|", 1)[0]
 
 
+def stackup_z_mm(metadata: dict | None) -> dict[str, float]:
+    """``{stackup layer name: z of its copper centreline (mm)}`` from
+    ``metadata["stackup"]`` (top to bottom). The top copper's top surface
+    is z=0 and lower layers go negative, by real copper + dielectric
+    thicknesses."""
+    out: dict[str, float] = {}
+    z_accum = 0.0
+    rows = (metadata or {}).get("stackup") or []
+    for i, row in enumerate(rows):
+        t_cu = float(row.get("copper_thickness_mm") or 0.0)
+        if row.get("name") is not None:
+            out[row["name"]] = -(z_accum + 0.5 * t_cu)
+        if i + 1 < len(rows):
+            z_accum += t_cu + float(row.get("dielectric_thickness_mm") or 0.0)
+    return out
+
+
 def solve_copper_conductivity(metadata: dict | None,
                               layer_name: str | None = None) -> float:
     """Copper conductivity (S/mm) the solve behind ``metadata`` used.
