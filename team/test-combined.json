@@ -8,6 +8,8 @@
     "feature/sink-v-tol",
     "fix/altium-monkey-harness-frac",
     "fix/multipart-sheet-local-nets",
-    "feature/sense-own-pin"
+    "feature/sense-own-pin",
+    "feature/adaptive-round-speedup",
+    "feature/solve-progress-nonblocking"
   ]
 }
