@@ -627,8 +627,18 @@ class PdnViewer(
         for row in (metadata.get("stackup", []) if metadata else []):
             self._phys_name_to_layer_id[row["name"]] = row["layer_id"]
 
-        from fypa.altium_geometry import stackup_z_mm
-        self._phys_z_mm = stackup_z_mm(metadata)
+        self._phys_z_mm = {}
+        z_accum = 0.0
+        stack_rows = (metadata.get("stackup", []) if metadata else []) or []
+        for i, row in enumerate(stack_rows):
+            name = row.get("name")
+            t_cu = float(row.get("copper_thickness_mm") or 0.0)
+            if name is not None:
+                self._phys_z_mm[name] = -(z_accum + 0.5 * t_cu)
+            if i + 1 < len(stack_rows):
+                z_accum += t_cu + float(
+                    row.get("dielectric_thickness_mm") or 0.0,
+                )
         self._rails = self._rail_names
 
     def _clear_solution_derived_caches(self) -> None:
