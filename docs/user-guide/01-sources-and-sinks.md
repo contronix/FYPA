@@ -360,6 +360,16 @@ copper drops on the way. Tell FYPA where the sense line lands:
 | `PDN_SENSE_N_DES`  | `U5`   | − sense: U5's pads on the N net (two-terminal only) |
 | `PDN_SENSE_N_PINS` | `13`   | Optional: only these pins |
 
+**Sense pin on the part itself** (`PDN_SENSE_PIN`, `PDN_SENSE_N_PIN`):
+when the supply has its own sense pin, e.g. an LDO's `OUTS`, name that
+pin instead of the load: `PDN_SENSE_PIN = 9`. The pin's pad on the output
+net is the sense point. No current flows down the sense trace, so the pad
+reads the voltage where the trace meets the rail, at the load. The pin
+does not carry output current. Because no load designator is named,
+this works on a repeated sheet where each copy feeds a different load.
+The sense trace must be routed on the output net. Use either
+`PDN_SENSE_PIN` or `PDN_SENSE_DES` on a side, not both.
+
 Either side may be left out; it then senses locally, at the source's own
 pins. The solve holds `V(sense+) − V(sense−) = PDN_V` exactly, so the
 sensed load reads ~0 drop and the source pins read high - compare a

@@ -129,3 +129,33 @@ def test_regulator_output_senses_remotely():
     assert [(p.component_designator, p.pad_designator)
             for p in r.out_sense_p.pins] == [("U6", "1")]
     assert r.out_sense_n is None
+
+
+def _ldo_with_outs(**extra) -> tuple[str, dict, list]:
+    """LDO U5 with OUT (3) and OUTS (4) both on +3V3, as on an LT3045."""
+    return ("U5", {
+        "PDN_ROLE": "REGULATOR", "PDN_V": "3.3", "PDN_REGULATOR_TYPE": "LDO",
+        "PDN_OUT_P_NET": "+3V3", "PDN_OUT_N_NET": "GND",
+        "PDN_IN_P_NET": "+5V", "PDN_IN_N_NET": "GND", **extra,
+    }, [("1", P5V), ("2", GND), ("3", P3V3), ("4", P3V3)])
+
+
+def test_sense_pin_senses_at_the_regulators_own_pin():
+    result = parse_annotations(
+        _proj([_source(), _ldo_with_outs(PDN_SENSE_PIN="4")]),
+        enabled_layers=[1])
+    assert result.ok, result.errors
+    r = next(d for d in result.directives if isinstance(d, RegulatorSpec))
+    assert [(p.component_designator, p.pad_designator)
+            for p in r.out_sense_p.pins] == [("U5", "4")]
+    # The sense pad carries no output current.
+    assert [p.pad_designator for p in r.out_p.pins] == ["3"]
+
+
+def test_sense_pin_and_sense_des_together_is_an_error():
+    result = parse_annotations(
+        _proj([_source(), _ldo_with_outs(PDN_SENSE_PIN="4",
+                                         PDN_SENSE_DES="U5")]),
+        enabled_layers=[1])
+    assert any("not both" in e for e in result.errors)
+    assert not any(isinstance(d, RegulatorSpec) for d in result.directives)
