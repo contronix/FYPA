@@ -7,6 +7,7 @@
     "fix/repeat-local-rail-groups",
     "feature/sink-v-tol",
     "fix/altium-monkey-harness-frac",
-    "fix/multipart-sheet-local-nets"
+    "fix/multipart-sheet-local-nets",
+    "feature/sense-own-pin"
   ]
 }
