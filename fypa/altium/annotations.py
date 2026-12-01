@@ -2696,6 +2696,28 @@ def _resolve_local_net_pins(
     return pins, best
 
 
+def _part_sheets(proj: ExtractedProject, sch_designator: str) -> list[str]:
+    """Sorted sheets that hold a part of ``sch_designator`` (several for a
+    multi-part symbol drawn across sheets)."""
+    key = sch_designator.upper()
+    return sorted({
+        c.schdoc_name for c in proj.sch_components
+        if c.designator.upper() == key and c.schdoc_name
+    })
+
+
+def _sibling_designators(
+    proj: ExtractedProject, sch_designator: str, pcb_designator: str,
+) -> list[str]:
+    """Sorted PCB designators of the other channel instances of a part."""
+    key = sch_designator.upper()
+    return sorted({
+        c.designator for c in proj.pcb_components
+        if (c.source_designator or c.designator).upper() == key
+        and c.designator != pcb_designator
+    })
+
+
 def _terminal_layer_for_pad(pad: RawPad, enabled_layers: list[int]) -> int:
     """For SMT pads → their layer; for through-hole pads → topmost enabled copper layer.
 
@@ -2907,6 +2929,36 @@ def _resolve_terminal(
                     routed_pin_keys=routed_pin_keys or None,
                 )
                 child_sheet_pins = bool(local_pins)
+            if not local_pins and schdoc_name:
+                # A multi-part symbol spreads its parts over several sheets,
+                # and the instance's sheet vote picks only one of them: try
+                # the sheets its other parts sit on. Pins still come from this
+                # instance's own pads (``pool``), so channels cannot mix.
+                # shortcut: altium_monkey 2026.8.1 labels such a part's
+                # terminals in every channel with the first channel's
+                # designator (U6.1 in channel 2), so sibling channel
+                # designators are tried too - channels are copies of one
+                # sheet, so the pin names agree. Drop once upstream is fixed.
+                tries = [
+                    (sheet, pcb_des)
+                    for sheet in _part_sheets(proj, sch_lookup_designator)
+                    for pcb_des in [designator, *_sibling_designators(
+                        proj, sch_lookup_designator, designator)]
+                    if (sheet, pcb_des) != (schdoc_name, designator)
+                ]
+                for part_sheet, pcb_des in tries:
+                    local_pins, local_tier = _resolve_local_net_pins(
+                        proj.compiled_netlist,
+                        sch_lookup_designator,
+                        part_sheet,
+                        net_name,
+                        routed_pin_keys=routed_pin_keys or None,
+                        pcb_designator=pcb_des,
+                        pcb_net_by_pin=pcb_net_by_pin or None,
+                        sheet_map=_instance_resolver(proj).sheet_map(),
+                    )
+                    if local_pins:
+                        break
             if local_pins:
                 wanted_pins = {pin.upper() for pin in local_pins}
                 matched = [
