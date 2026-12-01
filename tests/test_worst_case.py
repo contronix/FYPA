@@ -206,6 +206,9 @@ def test_sink_max_v_is_parsed_and_must_not_sit_below_min_v():
     # MIN(PDN_MIN_V, target - tol) / MAX(PDN_MAX_V, target + tol)
     ({"PDN_V_TARGET": "3.3", "PDN_V_TOL": "5%", "PDN_MIN_V": "3.0",
       "PDN_MAX_V": "3.4"}, (3.0, 3.465)),
+    # A target without a tolerance leaves PDN_MIN_V / PDN_MAX_V as they are.
+    ({"PDN_V_TARGET": "3.3", "PDN_MIN_V": "3.1", "PDN_MAX_V": "3.5"},
+     (3.1, 3.5)),
 ])
 def test_sink_target_tolerance_widens_limits(extra, limits):
     sink = {"PDN_ROLE": "SINK", "PDN_I": "1", "PDN_P_NET": "+3V3",

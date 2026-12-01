@@ -3932,16 +3932,16 @@ def _sink_target_limits(
 ) -> tuple[float | None, float | None]:
     """A SINK's checked ``(min, max)``: PDN_MIN_V / PDN_MAX_V widened by
     PDN_V_TARGET ± PDN_V_TOL, i.e. ``MIN(PDN_MIN_V, target - tol)`` and
-    ``MAX(PDN_MAX_V, target + tol)``. Either side alone is used as is."""
+    ``MAX(PDN_MAX_V, target + tol)``. Either side alone is used as is;
+    PDN_V_TARGET without PDN_V_TOL adds nothing."""
     tol_key = _channel_key("V_TOL", idx)
     tgt_key = _channel_key("V_TARGET", idx)
     tol = _ci_get(params, tol_key)
-    if (tol is None) != (_ci_get(params, tgt_key) is None):
-        _append_error_once(
-            result, f"{role_diag}: {tol_key} and {tgt_key} must be given "
-                    "together")
-        return min_v, max_v
     if tol is None:
+        return min_v, max_v
+    if _ci_get(params, tgt_key) is None:
+        _append_error_once(
+            result, f"{role_diag}: {tol_key} needs {tgt_key}")
         return min_v, max_v
     target = _optional_value(params, tgt_key, role_diag, result)
     if target is None:

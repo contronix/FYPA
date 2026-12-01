@@ -176,7 +176,8 @@ sit above its nominal - see the next section.
 
 Instead of (or as well as) explicit limits, a sink can give its supply
 range as a target voltage and a tolerance, as the datasheet often states
-it: `PDN_V_TARGET = 1.8`, `PDN_V_TOL = 5%`. The two always go together;
+it: `PDN_V_TARGET = 1.8`, `PDN_V_TOL = 5%`. `PDN_V_TOL` needs a
+`PDN_V_TARGET`; a target alone adds nothing;
 `PDN_V_TOL` takes the same forms as on a source (next section). The
 limits FAIL is checked against are then
 
