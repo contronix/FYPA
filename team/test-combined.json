@@ -10,6 +10,7 @@
     "fix/multipart-sheet-local-nets",
     "feature/sense-own-pin",
     "feature/adaptive-round-speedup",
-    "feature/solve-progress-nonblocking"
+    "feature/solve-progress-nonblocking",
+    "feature/paraview-layer-z"
   ]
 }
