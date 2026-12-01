@@ -6,6 +6,7 @@
     "feature/3d-component-models",
     "fix/repeat-local-rail-groups",
     "feature/sink-v-tol",
-    "fix/altium-monkey-harness-frac"
+    "fix/altium-monkey-harness-frac",
+    "fix/multipart-sheet-local-nets"
   ]
 }
