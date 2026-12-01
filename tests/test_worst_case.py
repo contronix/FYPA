@@ -364,3 +364,19 @@ def test_manual_setup_reads_one_line_as_tolerance_or_range(text, tol, lo, hi):
     again.voltage = 3.3
     M.set_output_range(again, M.output_range_text(d), _parse)
     assert (again.v_tol, again.v_min, again.v_max) == (tol, lo, hi)
+
+
+def test_sink_adopts_pdn_keys_only_the_pcb_placement_carries():
+    # A Parameter-Set ECO puts PDN_MIN_V on the PCB part only; the schematic
+    # part keeps PDN_ROLE and wins where both carry a key.
+    from dataclasses import replace
+    sink = {"PDN_ROLE": "SINK", "PDN_I": "1", "PDN_P_NET": "+3V3",
+            "PDN_N_NET": "GND"}
+    proj = _proj(sink)
+    pcb = replace(proj.pcb_components[0],
+                  parameters={"PDN_I": "2", "PDN_MIN_V": "3.0", "Value": "x"})
+    result = parse_annotations(replace(proj, pcb_components=(pcb,)),
+                               enabled_layers=[1])
+    assert result.ok, result.errors
+    (d,) = result.directives
+    assert (d.current, d.min_voltage) == (1.0, 3.0)
