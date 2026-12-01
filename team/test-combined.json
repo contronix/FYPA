@@ -5,6 +5,7 @@
   "extraFeatureBranches": [
     "feature/3d-component-models",
     "fix/repeat-local-rail-groups",
-    "feature/sink-v-tol"
+    "feature/sink-v-tol",
+    "fix/altium-monkey-harness-frac"
   ]
 }
