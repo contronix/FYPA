@@ -36,7 +36,7 @@ def test_adaptive_gain_not_converged_when_vin_unmeasurable():
         extracted=SimpleNamespace(),
         annotations=AnnotationResult(directives=[_adaptive_smps_regulator()]),
     )
-    fake_problem = MagicMock()
+    fake_problem = MagicMock(sensitivity_targets=())
     fake_problem.layers = []
     fake_problem.networks = []
     fake_solution = MagicMock()
@@ -61,7 +61,7 @@ def test_adaptive_gain_not_converged_when_vin_unmeasurable():
 
 
 def _run_adaptive(loaded, vin_side_effect):
-    fake_problem = MagicMock()
+    fake_problem = MagicMock(sensitivity_targets=())
     fake_problem.layers = []
     fake_problem.networks = []
     fake_solution = MagicMock()
@@ -213,3 +213,78 @@ def test_adaptive_gain_reports_gains_used_by_returned_solution():
     reported = next(iter(adaptive_info["gains"].values()))
     assert reported == used_gains[-1]
     assert loaded.annotations.directives[0].gain == used_gains[-1]
+
+
+def test_next_round_likely_final_extrapolates_linear_convergence():
+    from fypa.altium.loader import _next_round_likely_final
+    assert _next_round_likely_final(None, 0.5)          # already converged
+    assert not _next_round_likely_final(None, 50.0)     # no rate yet
+    assert not _next_round_likely_final(10.0, 20.0)     # diverging
+    assert _next_round_likely_final(100.0, 5.0)         # 5 -> 0.25
+    assert not _next_round_likely_final(100.0, 20.0)    # 20 -> 4
+
+
+def _solve_recording_sensitivity(loaded, vin):
+    """Run the adaptive loop on a real Problem with one sensitivity target and
+    return, per solve, whether it carried the sensitivity solves."""
+    from pdnsolver import problem as pp
+    prob = pp.Problem(layers=[], networks=[],
+                      sensitivity_targets=(("U9", MagicMock()),))
+    carried: list[bool] = []
+
+    def fake_solve(p, **_kw):
+        carried.append(bool(p.sensitivity_targets))
+        return MagicMock()
+
+    with (
+        patch("fypa.altium.loader.build_problem",
+              return_value=(prob, [], {}, [])),
+        patch("pdnsolver.solver.solve", side_effect=fake_solve),
+        patch("fypa.altium.loader._measured_regulator_vin", side_effect=vin),
+    ):
+        *_, info = solve_problem_adaptive(
+            loaded, mesher_config=None, adaptive_regulator_gain=True)
+    return carried, info
+
+
+def test_intermediate_rounds_skip_sensitivity_and_final_solution_has_it():
+    loaded = SimpleNamespace(
+        extracted=SimpleNamespace(),
+        annotations=AnnotationResult(directives=[_adaptive_smps_regulator()]),
+    )
+    carried, info = _solve_recording_sensitivity(loaded, lambda *a: 4.8)
+    assert info["converged"] and info["iterations"] == 2
+    # Two rounds without it, then the converged problem once more with it.
+    assert carried == [False, False, True]
+
+
+def test_predicted_last_round_carries_sensitivity_without_a_resolve():
+    loaded = SimpleNamespace(
+        extracted=SimpleNamespace(),
+        annotations=AnnotationResult(directives=[_adaptive_smps_regulator()]),
+    )
+    # Vin closes in on 4.8 V geometrically, so the residual contracts.
+    vins = iter([5.0, 4.85, 4.81, 4.8, 4.8, 4.8, 4.8, 4.8])
+    carried, info = _solve_recording_sensitivity(loaded, lambda *a: next(vins))
+    assert info["converged"]
+    assert carried == [False] * (info["iterations"] - 1) + [True]
+
+
+def test_retune_skips_regulators_left_out_of_the_solve():
+    """An unloaded regulator (solve_excluded) has no element in the Problem;
+    it must not stop the others being retuned in place."""
+    from pdnsolver import problem as pp
+
+    from fypa.altium.loader import _retune_problem_regulator_gains
+    live = _adaptive_smps_regulator()
+    idle = dataclasses.replace(live, designator="U3", voltage=1.8,
+                               solve_excluded=True)
+    elem = pp.VoltageRegulator(v_p=pp.NodeID(), v_n=pp.NodeID(),
+                               s_f=pp.NodeID(), s_t=pp.NodeID(),
+                               voltage=3.3, gain=0.5)
+    net = pp.Network(connections=[], elements=[elem])
+    prob = pp.Problem(layers=[], networks=[net])
+    loaded = SimpleNamespace(
+        annotations=AnnotationResult(directives=[idle, live]))
+    assert _retune_problem_regulator_gains(prob, loaded)
+    assert net.elements[0].gain == live.gain
