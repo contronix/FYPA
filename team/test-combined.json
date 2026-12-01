@@ -11,6 +11,7 @@
     "feature/sense-own-pin",
     "feature/adaptive-round-speedup",
     "feature/solve-progress-nonblocking",
-    "feature/paraview-layer-z"
+    "feature/paraview-layer-z",
+    "fix/pcb-eco-pdn-params"
   ]
 }
