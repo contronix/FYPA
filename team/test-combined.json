@@ -4,6 +4,7 @@
   "deleteTestBranchFirst": true,
   "extraFeatureBranches": [
     "feature/3d-component-models",
-    "fix/repeat-local-rail-groups"
+    "fix/repeat-local-rail-groups",
+    "feature/sink-v-tol"
   ]
 }
