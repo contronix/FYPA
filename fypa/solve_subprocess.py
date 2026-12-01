@@ -325,7 +325,8 @@ def _child_entry(job: SolveJob, q: mp.Queue,
                  result_path: str | None = None) -> None:
     """Child-process entry point: run the solve and stream results back on ``q``.
 
-    Messages are tuples: ``("stage", str)`` / ``("substage", str)`` for progress,
+    Messages are tuples: ``("stage", str)`` / ``("substage", str)`` /
+    ``("rounds", done, estimated_total, detail)`` for progress,
     then exactly one terminal message: ``("ok", lean_solution, metadata)``,
     ``("ok_file", path)`` (the same pair, pickled to ``path`` - see
     :func:`_send_result`), ``("stale_design", reason)`` (the design-info cache
@@ -394,6 +395,7 @@ def _child_entry(job: SolveJob, q: mp.Queue,
                 job.mesher_config,
                 adaptive_regulator_gain=job.adaptive_regulator_gain,
                 stage_callback=lambda m: q.put(("stage", m)),
+                rounds_callback=lambda *a: q.put(("rounds", *a)),
                 thermal_config=job.settings.thermal_config(),
                 per_net_layers=per_net_layers,
             )
@@ -449,6 +451,7 @@ def run_solve_in_subprocess(
     is_cancelled: Callable[[], bool],
     register_process: Callable[[object], None] | None = None,
     base_loaded: object | None = None,
+    on_rounds: Callable[[int, int, str], None] | None = None,
 ) -> tuple[object, object] | None:
     """Run ``job`` in a spawned child, forwarding progress to the callbacks.
 
@@ -479,17 +482,18 @@ def run_solve_in_subprocess(
 
     wire_job = _slim_job(job, base_loaded) if base_loaded is not None else job
     result = _run_child(wire_job, on_stage, on_substage, is_cancelled,
-                        register_process)
+                        register_process, on_rounds)
     if result is _RESEND_FULL:
         result = _run_child(job, on_stage, on_substage, is_cancelled,
-                            register_process)
+                            register_process, on_rounds)
         if result is _RESEND_FULL:  # a full job never asks for this
             raise SolveSubprocessError(
                 "solve subprocess could not read the design")
     return result
 
 
-def _run_child(job, on_stage, on_substage, is_cancelled, register_process):
+def _run_child(job, on_stage, on_substage, is_cancelled, register_process,
+               on_rounds=None):
     """One child process for ``job``: the result pair, ``None`` on cancel, or
     :data:`_RESEND_FULL`."""
     ctx = mp.get_context("spawn")
@@ -554,6 +558,9 @@ def _run_child(job, on_stage, on_substage, is_cancelled, register_process):
                 on_stage(msg[1])
             elif kind == "substage":
                 on_substage(msg[1])
+            elif kind == "rounds":
+                if on_rounds is not None:
+                    on_rounds(*msg[1:])
             elif kind == "ok":
                 proc.join(5.0)
                 return msg[1], msg[2]

@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 
 from fypa.viewer.overlays import _EDITOR_SCHDOC
-from fypa.viewer.session import _viewer_has_adaptive_smps
+from fypa.viewer.session import _any_solve_running, _viewer_has_adaptive_smps
 from fypa.viewer.theme import _T
 from fypa.viewer.widgets import _esc
 from fypa.worst_case import range_text
@@ -556,6 +556,8 @@ class _AttachedPdnMixin:
         if not self._has_design_to_solve():
             return False, ("This result isn't linked to a design, so there "
                            "is nothing to solve it from.")
+        if _any_solve_running(self):
+            return False, "A solve is running."
         enabled = bool(self._resolve_button_enabled())
         solveable = self._has_solveable_directives()
         if enabled and not solveable:
@@ -597,6 +599,8 @@ class _AttachedPdnMixin:
         """Record that an editor edit happened: the project file is now
         out of date and a re-solve is needed."""
         self._project_dirty = True
+        # Lets a solve that was running tell it is out of date on arrival.
+        self._edit_gen = getattr(self, "_edit_gen", 0) + 1
         self._refresh_solve_stale_overlay()
         self._invalidate_topology()
         # Keep the setup saved beside the design (fypa.setup_sidecar).

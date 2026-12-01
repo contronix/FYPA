@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 
 from fypa.viewer.ac_state import _AcStateMixin
 from fypa.viewer.numeric import _parse_capacitance_f
-from fypa.viewer.session import _run_background_load
+from fypa.viewer.session import _reject_if_solve_running, _run_background_load
 from fypa.viewer.solve_worker import _CapLoopWorker
 from fypa.viewer.table_filter import TableColumnFilter
 from fypa.viewer.tabs.messages import _MessagesSortItem
@@ -1603,6 +1603,8 @@ class _CapacitorsTabMixin(_AcStateMixin):
         may not exist yet if the user pressed the button on a freshly-opened
         tab, so build them behind their own busy dialog first."""
         if getattr(self, "_caploop_worker", None) is not None:
+            return
+        if _reject_if_solve_running(self, title="Solve running"):
             return
         self._ensure_cap_rows_async(self._start_cap_tier23)
 

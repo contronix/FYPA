@@ -288,3 +288,37 @@ def test_retune_skips_regulators_left_out_of_the_solve():
         annotations=AnnotationResult(directives=[idle, live]))
     assert _retune_problem_regulator_gains(prob, loaded)
     assert net.elements[0].gain == live.gain
+
+
+def test_estimate_adaptive_rounds_extrapolates_linear_convergence():
+    from fypa.altium.loader import _estimate_adaptive_rounds
+    assert _estimate_adaptive_rounds(3, 4.0, 0.5) == 3        # converged
+    assert _estimate_adaptive_rounds(1, None, 50.0) == 2      # no rate yet
+    assert _estimate_adaptive_rounds(2, 10.0, 20.0) == 3      # diverging
+    # q 100 -> 10 (rate 0.1): 10 -> 1 -> 0.1 is two more solves.
+    assert _estimate_adaptive_rounds(2, 100.0, 10.0) == 4
+    # A crawl is capped at the iteration limit.
+    assert (_estimate_adaptive_rounds(2, 1000.0, 999.0)
+            == _ADAPTIVE_GAIN_MAX_ITERATIONS)
+
+
+def test_adaptive_gain_reports_rounds_ending_at_the_solves_done():
+    loaded = SimpleNamespace(
+        extracted=SimpleNamespace(),
+        annotations=AnnotationResult(directives=[_adaptive_smps_regulator()]),
+    )
+    rounds: list[tuple[int, int, str]] = []
+    with (
+        patch("fypa.altium.loader.build_problem",
+              return_value=(MagicMock(layers=[], networks=[],
+                                      sensitivity_targets=()), [], {}, [])),
+        patch("pdnsolver.solver.solve", return_value=MagicMock()),
+        patch("fypa.altium.loader._measured_regulator_vin",
+              side_effect=lambda *a: 4.8),
+    ):
+        *_, info = solve_problem_adaptive(
+            loaded, mesher_config=None, adaptive_regulator_gain=True,
+            rounds_callback=lambda *a: rounds.append(a))
+    assert [r[0] for r in rounds] == [0, 1, 2]
+    assert rounds[-1][:2] == (info["iterations"], info["iterations"])
+    assert "gain change" in rounds[1][2]

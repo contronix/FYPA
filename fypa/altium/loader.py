@@ -2502,6 +2502,21 @@ def _next_round_likely_final(q_prev: float | None, q: float) -> bool:
     return q * (q / q_prev) < 1.0
 
 
+def _estimate_adaptive_rounds(done: int, q_prev: float | None,
+                              q: float) -> int:
+    """Total solves the adaptive loop will most likely take, after ``done``
+    solves whose last two left the normalised residual at ``q_prev`` / ``q``
+    (1.0 = on the tolerance). Assumes the linear convergence a fixed-point
+    iteration shows; without a contraction to extrapolate it promises only
+    the one next solve, so the estimate never runs ahead of the evidence."""
+    if q < 1.0:
+        return done
+    if q_prev is None or not 0.0 < q < q_prev:
+        return min(_ADAPTIVE_GAIN_MAX_ITERATIONS, done + 1)
+    more = math.ceil(math.log(q) / -math.log(q / q_prev))
+    return min(_ADAPTIVE_GAIN_MAX_ITERATIONS, done + max(1, more))
+
+
 def has_adaptive_smps_regulators(loaded: LoadedProject) -> bool:
     """True when the design has SMPS regulators eligible for adaptive gain."""
     return any(
@@ -2809,6 +2824,7 @@ def solve_problem_adaptive(
     *,
     adaptive_regulator_gain: bool = False,
     stage_callback=None,
+    rounds_callback=None,
     thermal_config=None,
     per_net_layers=None,
 ) -> tuple[object, _pp.Problem, list[dict],
@@ -2819,14 +2835,18 @@ def solve_problem_adaptive(
     thermal model's factorisation (MKL memory) once every solve is done.
 
     ``per_net_layers`` (optional) is the prebuilt per-net copper - see
-    :func:`build_problem`."""
+    :func:`build_problem`.
+
+    ``rounds_callback(done, estimated_total, detail)`` (optional) reports the
+    solves finished so far against the estimated total, before each solve and
+    once more (``done == estimated_total``) when the last one is in."""
     boards: list = []
     try:
         return _solve_problem_adaptive_impl(
             loaded, mesher_config,
             adaptive_regulator_gain=adaptive_regulator_gain,
-            stage_callback=stage_callback, thermal_config=thermal_config,
-            per_net_layers=per_net_layers,
+            stage_callback=stage_callback, rounds_callback=rounds_callback,
+            thermal_config=thermal_config, per_net_layers=per_net_layers,
             _boards=boards)
     finally:
         for b in boards:
@@ -2839,6 +2859,7 @@ def _solve_problem_adaptive_impl(
     *,
     adaptive_regulator_gain: bool = False,
     stage_callback=None,
+    rounds_callback=None,
     thermal_config=None,
     per_net_layers=None,
     _boards: list | None = None,
@@ -2896,8 +2917,8 @@ def _solve_problem_adaptive_impl(
                 _boards.append(board)
             thermal_config = dataclasses.replace(thermal_config, board=board)
 
-    def _solve_once(msg: str, sensitivity: bool = True):
-        if stage_callback is not None:
+    def _solve_once(msg: str | None, sensitivity: bool = True):
+        if stage_callback is not None and msg is not None:
             stage_callback(msg)
         # The copper-sensitivity (adjoint) solves cost about as much as the
         # solve itself and only the returned solution needs them, so an
@@ -2920,35 +2941,41 @@ def _solve_problem_adaptive_impl(
             exc.built_per_net_layers = per_net_layers
             raise
 
+    def _rounds(done: int, total: int, detail: str = "") -> None:
+        if rounds_callback is not None:
+            rounds_callback(done, total, detail)
+
     if not use_adaptive and not curves:
+        _rounds(0, 1)
         solution = _solve_once(
             f"Meshing + solving ({len(problem.layers)} (layer, net) "
             f"slabs, {len(problem.networks)} networks)…"
         )
+        _rounds(1, 1)
         adaptive_info["iterations"] = 1
         return (solution, problem, via_segment_records,
                 stub_pieces_by_pair, per_net_layers, adaptive_info)
 
     solution = None
     converged = False
-    # Residual normalised to its tolerance (< 1: converged), and whether the
-    # last solve carried the sensitivity solves.
+    what = " + ".join(w for w, on in (("adaptive SMPS gain", use_adaptive),
+                                      ("diodes", curves)) if on)
+    # Residual normalised to its tolerance (< 1: converged), for the estimate.
     q_prev: float | None = None
+    estimate, detail = 1, ""
+    # One stage for the whole loop: each solve is a round of it, not a stage.
+    if stage_callback is not None:
+        stage_callback(f"Meshing + solving ({what}, "
+                       f"{len(problem.layers)} slabs)…")
     likely_final = False
     solved_with_sensitivity = False
     for iteration in range(_ADAPTIVE_GAIN_MAX_ITERATIONS):
-        what = " + ".join(w for w, on in (("adaptive SMPS gain", use_adaptive),
-                                          ("diodes", curves)) if on)
-        msg = (
-            f"Meshing + solving ({what}, iteration "
-            f"{iteration + 1}/{_ADAPTIVE_GAIN_MAX_ITERATIONS}, "
-            f"{len(problem.layers)} slabs)…"
-        )
+        _rounds(iteration, estimate, detail)
         # ``problem`` was built from the gains currently in ``loaded``, so
         # this solution is consistent with those gains.
         solved_with_sensitivity = (
             likely_final or iteration + 1 >= _ADAPTIVE_GAIN_MAX_ITERATIONS)
-        solution = _solve_once(msg, sensitivity=solved_with_sensitivity)
+        solution = _solve_once(None, sensitivity=solved_with_sensitivity)
         adaptive_info["iterations"] = iteration + 1
         # Diodes: their lines onto their curves at the currents just solved, patched
         # into ``problem`` for the next solve (their specs in ``loaded`` with them).
@@ -2967,7 +2994,10 @@ def _solve_problem_adaptive_impl(
                             _ADAPTIVE_GAIN_MAX_ITERATIONS)
                 break
             q = diode_gap / _diode_curve.CURVE_TOL_V
-            likely_final, q_prev = _next_round_likely_final(q_prev, q), q
+            likely_final = _next_round_likely_final(q_prev, q)
+            estimate = _estimate_adaptive_rounds(iteration + 1, q_prev, q)
+            q_prev = q
+            detail = f"diode gap {diode_gap * 1e3:.3g} mV"
             _diode_curve.advance(loaded, diode_moves)
             continue
 
@@ -3035,7 +3065,11 @@ def _solve_problem_adaptive_impl(
 
         q = max(max_rel_change / _ADAPTIVE_GAIN_REL_TOL,
                 diode_gap / _diode_curve.CURVE_TOL_V)
-        likely_final, q_prev = _next_round_likely_final(q_prev, q), q
+        likely_final = _next_round_likely_final(q_prev, q)
+        estimate = _estimate_adaptive_rounds(iteration + 1, q_prev, q)
+        q_prev = q
+        detail = (f"max gain change {max_rel_change * 100:.3g} % "
+                  f"(target {_ADAPTIVE_GAIN_REL_TOL * 100:.2g} %)")
 
         if not any_vin_sampled:
             # Nothing could be measured - leave ``loaded`` at the gains the
@@ -3079,6 +3113,8 @@ def _solve_problem_adaptive_impl(
         solution = _solve_once(
             f"Meshing + solving ({len(problem.layers)} slabs, copper "
             f"sensitivity)…")
+    _rounds(adaptive_info["iterations"], adaptive_info["iterations"],
+            "converged" if converged else "not converged")
     adaptive_info["converged"] = converged
     adaptive_info["diodes_open"] = _diode_curve.off(loaded)
     _report_open_diodes(loaded, adaptive_info["diodes_open"])
