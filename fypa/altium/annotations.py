@@ -375,7 +375,8 @@ _KNOWN_SUFFIXES_BY_ROLE: dict[str, frozenset[str]] = {
     "SOURCE": _COMMON_TERMINAL_SUFFIXES | frozenset({"V", "P_DES", "N_DES"})
     | _REMOTE_SENSE_SUFFIXES | _VOLTAGE_RANGE_SUFFIXES,
     "SINK": _COMMON_TERMINAL_SUFFIXES | frozenset(
-        {"I", "MIN_V", "MAX_V", "PIN_R", "P_DES", "N_DES"}),
+        {"I", "MIN_V", "MAX_V", "V_TOL", "V_TARGET", "PIN_R", "P_DES",
+         "N_DES"}),
     "REGULATOR": _VOLTAGE_RANGE_SUFFIXES | frozenset({
         "V", "GAIN", "REGULATOR_TYPE", "REGULATOR_EFFICIENCY", "QUIESCENT",
         "DROPOUT", "VIN_MIN", "VIN_MAX",
@@ -3925,6 +3926,35 @@ def _optional_voltage_range(
         return None
 
 
+def _sink_target_limits(
+    params: dict[str, str], idx: int | None, min_v: float | None,
+    max_v: float | None, role_diag: str, result: AnnotationResult,
+) -> tuple[float | None, float | None]:
+    """A SINK's checked ``(min, max)``: PDN_MIN_V / PDN_MAX_V widened by
+    PDN_V_TARGET ± PDN_V_TOL, i.e. ``MIN(PDN_MIN_V, target - tol)`` and
+    ``MAX(PDN_MAX_V, target + tol)``. Either side alone is used as is."""
+    tol_key = _channel_key("V_TOL", idx)
+    tgt_key = _channel_key("V_TARGET", idx)
+    tol = _ci_get(params, tol_key)
+    if (tol is None) != (_ci_get(params, tgt_key) is None):
+        _append_error_once(
+            result, f"{role_diag}: {tol_key} and {tgt_key} must be given "
+                    "together")
+        return min_v, max_v
+    if tol is None:
+        return min_v, max_v
+    target = _optional_value(params, tgt_key, role_diag, result)
+    if target is None:
+        return min_v, max_v  # unparseable - error already recorded
+    try:
+        lo, hi = parse_voltage_tolerance(tol, target)
+    except ValueError as e:
+        _append_error_once(result, f"{role_diag}: {tol_key} - {e}")
+        return min_v, max_v
+    return (lo if min_v is None else min(min_v, lo),
+            hi if max_v is None else max(max_v, hi))
+
+
 def _optional_limit(
     params: dict[str, str], key: str, role_diag: str,
     result: AnnotationResult, *, positive: bool = False,
@@ -4592,6 +4622,8 @@ def _parse_sink(comp, proj, enabled_layers, result,
             max_v = _optional_value(
                 params, _channel_key("MAX_V", idx), value_diag, result,
             )
+            min_v, max_v = _sink_target_limits(
+                params, idx, min_v, max_v, value_diag, result)
             if min_v is not None and max_v is not None and max_v < min_v:
                 _append_error_once(
                     result,

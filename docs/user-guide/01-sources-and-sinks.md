@@ -172,6 +172,20 @@ nothing and the pins sit at the source's setpoint. So FYPA checks
 sense lifts a pin above the setpoint), plus however far the source can
 sit above its nominal - see the next section.
 
+### Optional: target and tolerance - `PDN_V_TARGET` + `PDN_V_TOL`
+
+Instead of (or as well as) explicit limits, a sink can give its supply
+range as a target voltage and a tolerance, as the datasheet often states
+it: `PDN_V_TARGET = 1.8`, `PDN_V_TOL = 5%`. The two always go together;
+`PDN_V_TOL` takes the same forms as on a source (next section). The
+limits FAIL is checked against are then
+
+- minimum = `MIN(PDN_MIN_V, PDN_V_TARGET − tolerance)`
+- maximum = `MAX(PDN_MAX_V, PDN_V_TARGET + tolerance)`
+
+so whichever of the two is looser wins; with no `PDN_MIN_V` / `PDN_MAX_V`
+the band alone is used. Per channel: `PDN<n>_V_TARGET` / `PDN<n>_V_TOL`.
+
 ### Optional: source tolerance - `PDN_V_TOL`, or `PDN_V_MIN` / `PDN_V_MAX`
 
 A real supply is not exactly at its nominal voltage. A SOURCE (and a
