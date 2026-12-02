@@ -77,3 +77,25 @@ def test_run_save_with_progress_returns_exception(qapp):
 
     result, exc = run_save_with_progress(None, "t", work)
     assert result is None and isinstance(exc, ValueError)
+
+
+def test_bundle_writes_on_screen_solution_not_stale_cache(tmp_path):
+    """A solve the cache skipped (adaptive SMPS gain) leaves an older run in
+    solve.pkl; saving must write the solution on screen, not copy that."""
+    from types import SimpleNamespace
+
+    from fypa.viewer.file_menu import _FileMenuMixin
+
+    stale = tmp_path / "cache" / "solve.pkl"
+    stale.parent.mkdir()
+    save_solution_file(stale, {"run": "old"}, {})
+    proj = SimpleNamespace(solve_pickle=None, design_info_pickle=None)
+    path = tmp_path / "board.fypa"
+
+    _FileMenuMixin._bundle_caches_beside_project(
+        None, proj, path, caches=(None, str(stale)),
+        solution={"run": "new"}, metadata={})
+
+    assert proj.solve_pickle == str(tmp_path / "board_solve.pkl")
+    with open(proj.solve_pickle, "rb") as f:
+        assert pickle.load(f)["solution"] == {"run": "new"}

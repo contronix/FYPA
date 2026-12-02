@@ -1007,8 +1007,11 @@ class _FileMenuMixin:
             except OSError:
                 return str(src)
 
+        # The solution on screen beats the shared cache: a solve the cache
+        # skipped (adaptive SMPS gain, overrides) leaves an older run there.
         proj.solve_pickle = _adopt(
-            proj.solve_pickle, sv_cache, "_solve.pkl", "solution")
+            proj.solve_pickle, None if solution is not None else sv_cache,
+            "_solve.pkl", "solution")
         # Fall back to the in-memory solution when no pickle exists on disk
         # yet (e.g. a board solved this session whose cache was cleared).
         if (not proj.solve_pickle
