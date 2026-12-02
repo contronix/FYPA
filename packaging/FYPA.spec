@@ -13,7 +13,7 @@
 
 import os
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 _REPO_ROOT = os.path.abspath(os.path.join(SPECPATH, os.pardir))
 
@@ -29,7 +29,9 @@ a = Analysis(
     datas=[
         # Icon files used by the app window / taskbar
         (os.path.join(_REPO_ROOT, 'assets'), 'assets'),
-    ],
+        # geometer.exe - tessellates the components' STEP models for the
+        # "3D bodies" row (fypa/models3d.py). It is a data file to PyInstaller.
+    ] + collect_data_files('geometer'),
     hiddenimports=[
         # PyOpenGL resolves its platform backend and array handlers at runtime
         # via string-based imports - static analysis cannot see them.

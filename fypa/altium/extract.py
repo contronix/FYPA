@@ -433,6 +433,26 @@ class RawPcbComponent:
 
 
 @dataclass(frozen=True, slots=True)
+class RawBody3D:
+    """One 3D body of a placed component (Altium ``ComponentBodies6``).
+
+    Either an instance of a tessellated STEP model (``mesh`` indexes
+    :attr:`ExtractedProject.models3d`, placed by ``matrix``) or - ``mesh``
+    -1 - a prism over ``outline`` from ``z0_mm`` to ``z1_mm``. Heights count
+    away from the board surface the part is mounted on, on either side."""
+    designator: str           # physical designator of the owning component
+    bottom: bool
+    mesh: int = -1
+    # Row-major 4x4, model frame (mm) -> origin-corrected board mm with z as
+    # the height above the mounted surface.
+    matrix: tuple[float, ...] = ()
+    outline: tuple[RawRegionVertex, ...] = ()
+    z0_mm: float = 0.0
+    z1_mm: float = 0.0
+    rgb: tuple[int, int, int] = (128, 128, 128)
+
+
+@dataclass(frozen=True, slots=True)
 class RawNet:
     name: str                 # index into ExtractedProject.nets is the net_index
 
@@ -548,7 +568,7 @@ def _pickle_by_constructor(cls):
 
 for _record_cls in (Pt2D, RawTrack, RawArc, RawVia, RawHole, RawPad, RawRegion,
                     RawRegionVertex, RawShapeBasedRegion, RawFill,
-                    RawSplitPlane, RawText, RawPcbComponent, RawNet,
+                    RawSplitPlane, RawText, RawPcbComponent, RawBody3D, RawNet,
                     RawStackupLayer, RawSchComponent, RawSchSheetSymbol):
     _pickle_by_constructor(_record_cls)
 del _record_cls
@@ -632,6 +652,10 @@ class ExtractedProject:
     # Net names the schematic puts a power symbol on (KiCad's ``power:``
     # symbols). Altium's come from the compiled netlist and the SchDocs.
     power_port_nets: tuple[str, ...] = ()
+    # Component 3D bodies and the meshes of the STEP models they place
+    # (:mod:`fypa.models3d` mesh dicts). Empty for sources without 3D data.
+    bodies3d: tuple[RawBody3D, ...] = ()
+    models3d: tuple[dict, ...] = ()
 
     def __getstate__(self) -> dict:
         """Drop :attr:`sheet_netlists` from the pickle.
@@ -1275,6 +1299,102 @@ def _extract_pcb_components(pcb, ox_mm: float, oy_mm: float,
             desig = getattr(c, "designator", "?")
             log.warning("Skipping malformed PCB component %s: %s", desig, exc)
     return tuple(out)
+
+
+def _extract_bodies3d(pcb, ox_mm: float, oy_mm: float,
+                      cache_dir: Path | None) -> dict[str, Any]:
+    """The ``bodies3d`` / ``models3d`` fields: every component body, with the
+    embedded STEP models tessellated (cached per model in ``cache_dir``).
+
+    A body whose model is not embedded, not STEP, or fails to tessellate
+    falls back to its outline extruded to the body's height - what Altium
+    itself stores as the model's footprint on the board."""
+    import zlib
+
+    from fypa import models3d
+
+    try:
+        # One STEP payload per model id; a model placed at several rotations
+        # has several records that share id and payload.
+        step_by_id: dict[str, bytes] = {}
+        for model, payload in pcb.get_embedded_model_entries():
+            if model.id not in step_by_id:
+                try:
+                    step_by_id[model.id] = zlib.decompress(payload)
+                except zlib.error:
+                    step_by_id[model.id] = bytes(payload)
+        bodies = list(pcb.component_bodies)
+    except Exception as exc:  # noqa: BLE001 - 3D bodies are optional
+        log.warning("Component 3D bodies not read: %s", exc)
+        return {"bodies3d": (), "models3d": ()}
+
+    key_by_id = {mid: models3d.step_key(step)
+                 for mid, step in step_by_id.items()
+                 if step.lstrip()[:12] == b"ISO-10303-21"}
+    used = sorted({key_by_id[b.model_id] for b in bodies
+                   if b.model_type == 1 and b.model_id in key_by_id})
+    step_by_key = {key_by_id[mid]: step_by_id[mid] for mid in key_by_id}
+    meshes = models3d.tessellate_steps(
+        [step_by_key[k] for k in used],
+        cache_dir / "models3d" if cache_dir is not None else None)
+    kept = [k for k, m in zip(used, meshes) if m is not None and len(m["idx"])]
+    mesh_index = {k: i for i, k in enumerate(kept)}
+    mesh_by_key = dict(zip(used, meshes))
+
+    components = pcb.components
+    out: list[RawBody3D] = []
+    for b in bodies:
+        try:
+            ci = b.component_index
+            comp = (components[ci] if ci is not None and 0 <= ci < len(components)
+                    else None)
+            common = {
+                "designator": str(comp.designator) if comp is not None else "",
+                "bottom": (comp is not None
+                           and str(comp.layer).upper().startswith("B")),
+            }
+            mesh = mesh_index.get(key_by_id.get(b.model_id, ""), -1)                 if b.model_type == 1 else -1
+            if mesh >= 0:
+                matrix = models3d.altium_model_matrix(
+                    b.model_3d_rotx, b.model_3d_roty, b.model_3d_rotz,
+                    region_raw_to_mm(b.model_2d_x) - ox_mm,
+                    region_raw_to_mm(b.model_2d_y) - oy_mm,
+                    region_raw_to_mm(b.model_3d_dz), common["bottom"])
+                out.append(RawBody3D(
+                    mesh=mesh, matrix=tuple(float(v) for v in matrix.ravel()),
+                    **common))
+                continue
+            z0 = region_raw_to_mm(b.standoff_height)
+            z1 = region_raw_to_mm(b.overall_height)
+            if z1 <= z0 or len(b.outline) < 3:
+                continue
+            color = int(b.body_color_3d)   # Altium colours are 0x00BBGGRR
+            radius = region_raw_to_mm(b.model_cylinder_radius)
+            if (b.model_type == 2 and radius > 0.0
+                    and not (b.model_3d_rotx or b.model_3d_roty)):
+                # An upright cylinder: its stored outline is only the
+                # bounding square, so trace the circle instead.
+                cx = region_raw_to_mm(b.model_2d_x) - ox_mm
+                cy = region_raw_to_mm(b.model_2d_y) - oy_mm
+                outline = tuple(
+                    RawRegionVertex(pos=Pt2D(
+                        cx + radius * math.cos(2.0 * math.pi * k / 24),
+                        cy + radius * math.sin(2.0 * math.pi * k / 24)))
+                    for k in range(24))
+            else:
+                outline = tuple(_shape_based_vertex(v, ox_mm, oy_mm)
+                                for v in b.outline)
+            out.append(RawBody3D(
+                outline=outline,
+                z0_mm=z0, z1_mm=z1,
+                rgb=(color & 0xFF, (color >> 8) & 0xFF, (color >> 16) & 0xFF),
+                **common))
+        except Exception as exc:  # noqa: BLE001 - skip one malformed body
+            log.warning("Skipping malformed component body: %s", exc)
+    log.info("Component 3D bodies: %d (%d placed STEP models, %d unique)",
+             len(out), sum(1 for r in out if r.mesh >= 0), len(kept))
+    return {"bodies3d": tuple(out),
+            "models3d": tuple(mesh_by_key[k] for k in kept)}
 
 
 def _extract_nets(pcb) -> tuple[RawNet, ...]:
@@ -2243,7 +2363,7 @@ def _extract_project(prjpcb_path: Path, pcbdoc_selector, cache_dir,
                 f"Project {prjpcb_path.name} does not reference a PcbDoc; "
                 "FYPA needs a PCB document for power analysis."
             )
-        pcb_fields = _extract_pcb_fields(pcb, prjpcb_path)
+        pcb_fields = _extract_pcb_fields(pcb, prjpcb_path, cache_dir)
         del pcb
         if pcb_fp is not None:
             _save_two_part_cache(cache_dir / PCB_EXTRACT_CACHE_NAME, pcb_fp,
@@ -2358,7 +2478,8 @@ def _memoized_component_designators():
         info.SchComponentInfo.designator = prop
 
 
-def _extract_pcb_fields(pcb, prjpcb_path: Path) -> dict[str, Any]:
+def _extract_pcb_fields(pcb, prjpcb_path: Path,
+                        cache_dir: Path | None = None) -> dict[str, Any]:
     """Every :class:`ExtractedProject` field that comes from the PcbDoc alone,
     as keyword arguments. Depends on nothing schematic-side, which is what
     lets :data:`PCB_EXTRACT_CACHE_NAME` be keyed on the PcbDoc file only."""
@@ -2390,6 +2511,7 @@ def _extract_pcb_fields(pcb, prjpcb_path: Path) -> dict[str, Any]:
         board_outline=_extract_board_outline(pcb, ox_mm, oy_mm),
         split_planes=_extract_split_planes(pcb, ox_mm, oy_mm),
         **_plane_rule_kwargs(pcb),
+        **_extract_bodies3d(pcb, ox_mm, oy_mm, cache_dir),
     )
 
 
