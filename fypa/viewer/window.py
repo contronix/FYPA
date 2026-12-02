@@ -538,6 +538,13 @@ class PdnViewer(
         from fypa.viewer.heap import settle_heap
         settle_heap("viewer opened")
 
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        """Closing the window cancels a solve still running behind it: the
+        solve thread is parented here and must not die with the window."""
+        from fypa.viewer.solve_worker import _abort_solve_worker
+        _abort_solve_worker(self)
+        super().closeEvent(event)
+
     def statusBar(self):  # noqa: N802 (Qt override)
         """Messages show as a toast over the bottom of the window (see
         :mod:`fypa.viewer.toast`) - a real status bar would keep its strip
@@ -857,9 +864,19 @@ class PdnViewer(
             )
             self._awaiting_first_solve = is_stub
             self._initial_solve_stale = is_stub
-            self._project_dirty = False
-            self._settings_dirty = False
-            self._solve_stale = is_stub
+            # Edits and settings changed while a (non-modal) solve ran are
+            # not in this result: keep them marked, so Solve stays lit.
+            start_gen = self.__dict__.pop("_solve_start_edit_gen", None)
+            same_project = not (is_import or project is not None)
+            self._project_dirty = (same_project and start_gen is not None
+                                   and start_gen != getattr(self, "_edit_gen", 0))
+            update_styles = getattr(self, "_update_settings_field_styles", None)
+            self._settings_dirty = bool(
+                same_project and update_styles is not None
+                and not getattr(self, "_settings_launcher_mode", False)
+                and update_styles())
+            changed_during_solve = self._project_dirty or self._settings_dirty
+            self._solve_stale = is_stub or changed_during_solve
             if mark_solved_since_save:
                 self._solved_since_save = True
 
@@ -961,8 +978,10 @@ class PdnViewer(
                 self._update_pending_rails()
 
             cur_tab = self.tabs.currentIndex()
-            heatmap_idx = getattr(self, "_heatmap_tab_index", 0)
-            self.tabs.setCurrentIndex(heatmap_idx)
+            # Show the result on the Board - unless the user went to another
+            # tab while the solve ran.
+            if cur_tab == self.__dict__.pop("_solve_start_tab", cur_tab):
+                self.tabs.setCurrentIndex(getattr(self, "_heatmap_tab_index", 0))
 
             self._settings_rerun_btn.setEnabled(True)
             reload_btn = getattr(self, "_settings_reload_design_btn", None)
@@ -1013,6 +1032,9 @@ class PdnViewer(
                     status_done = "Project loaded."
                 elif is_import:
                     status_done = "Import complete."
+                elif changed_during_solve:
+                    status_done = ("Solve complete - changes made while it "
+                                   "ran are not in this result; Solve again.")
                 else:
                     status_done = "Solve complete."
             self._settings_status_label.setText(

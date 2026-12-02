@@ -1371,11 +1371,18 @@ class _FileMenuMixin:
         dlg = QProgressDialog(dialog_width_text or dialog_text, "Cancel",
                               0, 0, self)
         dlg.setWindowTitle(dialog_title)
-        dlg.setWindowModality(Qt.ApplicationModal)
+        # A re-solve leaves the window usable (browse, read warnings, even
+        # edit - see _apply_solve_result); an import swaps the design out
+        # from under it, so that one still blocks.
+        dlg.setWindowModality(Qt.ApplicationModal if is_import
+                              else Qt.NonModal)
         dlg.setMinimumDuration(0)
         dlg.setAutoClose(False)
         dlg.setAutoReset(False)
         dlg.setWindowFlags(dlg.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        # Edits made from here on are not in the result.
+        self._solve_start_edit_gen = getattr(self, "_edit_gen", 0)
+        self._solve_start_tab = self.tabs.currentIndex()
         cancel_slot = (self._on_solve_cancelled if on_cancelled is None
                        else on_cancelled)
         dlg.canceled.connect(cancel_slot)
@@ -1470,6 +1477,7 @@ class _FileMenuMixin:
             self._on_solve_failed if on_failed is None else on_failed)
         worker.finished.connect(self._cleanup_solve_worker)
         worker.start()
+        self._refresh_solve_button()
 
     def _cleanup_solve_worker(self) -> None:
         """Close the progress dialog and drop worker references.
@@ -1507,6 +1515,7 @@ class _FileMenuMixin:
             # Qt is still emitting the finished() chain.
             worker.deleteLater()
             self._solve_worker = None
+        self._refresh_solve_button()
 
     def _on_solve_cancelled(self) -> None:
         """User clicked Cancel on the solve progress dialog. Kill the

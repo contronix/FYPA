@@ -40,11 +40,23 @@ class _SolveProgressUpdater(QObject):
     worker's cleanup path to stop ticking before the dialog closes.
 
     The dialog starts as an indeterminate barber-pole (the caller builds
-    it with range 0-0) and is upgraded to a determinate bar as soon as
-    the worker emits ``total_stages``. Each subsequent ``stage_changed``
-    ticks the bar one step; if the worker overruns its forecast, the
-    maximum is extended so progress is always monotonic.
+    it with range 0-0). A worker with ``total_stages`` (Gerber import)
+    upgrades it to a bar that ticks once per ``stage_changed``; if the
+    worker overruns its forecast, the maximum is extended so progress is
+    always monotonic.
+
+    A solve worker (``solve_rounds``) drives the bar by the solve instead:
+    the stages before and after it creep toward their share's end, and the
+    solve's share fills by the solves done against the estimated total -
+    timed once two solves are in (the first also meshes, the later ones
+    reuse the mesh), so the bar moves at the pace the remaining solves will
+    take. Adaptive SMPS gain shows its round, convergence and time left on
+    an extra line.
     """
+
+    # Bar positions (of _SCALE) in solve-rounds mode: the solve is most of
+    # the wall clock, so it gets most of the bar.
+    _SCALE, _PRE_END, _SOLVE_END = 1000, 150, 900
 
     def __init__(self, dlg: QProgressDialog, worker: _SolveWorker,
                  parent: QObject | None = None) -> None:
@@ -68,6 +80,21 @@ class _SolveProgressUpdater(QObject):
         # The dialog's own message label (looked up before the elapsed
         # label is added, which is also a QLabel child).
         self._label: QLabel | None = dlg.findChild(QLabel)
+        # Solve-rounds mode: phase is "pre" / "solve" / "post"; the times
+        # at which each solve finished, keyed by solves done.
+        solve_rounds = getattr(worker, "solve_rounds", None)
+        self._rounds_mode = solve_rounds is not None
+        self._phase = "pre"
+        self._phase_stages = 0
+        self._rounds: tuple[int, int, str] = (0, 1, "")
+        self._round_t: dict[int, float] = {}
+        self._bar = 0
+        if self._rounds_mode:
+            # Room for the rounds line under stage + substage.
+            dlg.setFixedHeight(dlg.height() + dlg.fontMetrics().lineSpacing())
+            dlg.setRange(0, self._SCALE)
+            dlg.setValue(0)
+            solve_rounds.connect(self._on_rounds)
         self._elapsed_label: QLabel = self._make_elapsed_label(dlg)
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
@@ -124,12 +151,72 @@ class _SolveProgressUpdater(QObject):
         label.raise_()
         return label
 
+    def _on_rounds(self, done: int, total: int, detail: str) -> None:
+        if self._phase == "pre":
+            self._phase = "solve"
+        self._round_t.setdefault(done, time.monotonic())
+        self._rounds = (done, max(total, done, 1), detail)
+        self._render()
+
+    def _solve_fraction(self, now: float) -> float:
+        done, total, _ = self._rounds
+        if done >= total:
+            return 1.0
+        t = self._round_t
+        if done < 2:
+            return done / total
+        per_round = t[done] - t[done - 1]
+        predicted = t[done] - t[0] + (total - done) * per_round
+        # Stop at the end of the solve under way: a slow one must not run
+        # the bar past the solves still to come.
+        elapsed = min(now, t[done] + per_round) - t[0]
+        return min(0.99, elapsed / predicted) if predicted > 0 else 0.0
+
+    def _time_left(self, now: float) -> float | None:
+        done, total, _ = self._rounds
+        if done < 2 or done >= total:
+            return None
+        t = self._round_t
+        return max(0.0, t[done] + (total - done) * (t[done] - t[done - 1]) - now)
+
+    def _rounds_line(self, now: float) -> str:
+        done, total, detail = self._rounds
+        if total <= 1 and not detail:
+            return ""          # one plain solve: the stage line says it all
+        if done >= total:
+            return f"Solved in {done} round{'s' * (done != 1)} ({detail})"
+        parts = [f"Round {done + 1} of ~{total}" if done else
+                 "Round 1 (meshes; later rounds reuse the mesh)"]
+        left = self._time_left(now)
+        if left is not None:
+            parts.append(f"~{int(left)}s left")
+        if detail:
+            parts.append(f"last: {detail}")
+        return " · ".join(parts)
+
+    def _update_bar(self, now: float) -> None:
+        creep = 1.0 - 0.5 ** self._phase_stages
+        if self._phase == "pre":
+            v = self._PRE_END * creep
+        elif self._phase == "solve":
+            v = self._PRE_END + (self._SOLVE_END - self._PRE_END) \
+                * self._solve_fraction(now)
+        else:
+            v = self._SOLVE_END + (self._SCALE - self._SOLVE_END) * creep
+        self._bar = max(self._bar, int(v))
+        self._dlg.setValue(self._bar)
+
     def _on_stage(self, text: str) -> None:
         self._stage_text = text
         self._substage_text = ""
         self._stage_start = time.monotonic()
         self._stage_count += 1
-        if self._stage_max > 0:
+        if self._rounds_mode:
+            if self._phase == "solve" and self._rounds[0] >= self._rounds[1]:
+                self._phase, self._phase_stages = "post", 0
+            if self._phase != "solve":
+                self._phase_stages += 1
+        elif self._stage_max > 0:
             # If the worker emits more stages than _expected_stage_count
             # forecast (e.g. an unexpected fallback branch), extend the
             # maximum on the fly. We never shrink it, so visual progress
@@ -149,14 +236,19 @@ class _SolveProgressUpdater(QObject):
             return
         # Total wall-clock counter (bottom-left) - updated every tick,
         # independent of which stage is currently running.
-        total = int(time.monotonic() - self._total_start)
+        now = time.monotonic()
+        total = int(now - self._total_start)
         self._elapsed_label.setText(f"Elapsed: {total}s")
+        if self._rounds_mode:
+            self._update_bar(now)
         if not self._stage_text:
             return
-        elapsed = int(time.monotonic() - self._stage_start)
+        elapsed = int(now - self._stage_start)
         first = f"{self._stage_text}  ({elapsed}s)" if elapsed > 0 \
             else self._stage_text
         lines = [first]
+        if self._phase == "solve" and (rounds_line := self._rounds_line(now)):
+            lines.append(rounds_line)
         if self._substage_text:
             lines.append(f"Currently: {self._substage_text}")
         self._dlg.setLabelText(self._fit_lines(lines))
@@ -335,11 +427,10 @@ class _SolveWorker(QThread):
                                           # under the main stage label (e.g.
                                           # pdnsolver's per-step log records
                                           # during meshing + solving)
-    total_stages = Signal(int)            # emitted once at run() start so the
-                                          # QProgressDialog can switch from
-                                          # indeterminate barber-pole to a
-                                          # determinate bar that ticks per
-                                          # stage_changed.
+    solve_rounds = Signal(int, int, str)  # (solves done, estimated total,
+                                          # convergence detail) - see
+                                          # solve_problem_adaptive; drives
+                                          # the progress bar.
     finished_ok = Signal(object, object, object)  # (LeanSolution, metadata,
                                           # pristine LoadedProject | None)
     failed = Signal(str)                  # error message for the UI
@@ -757,44 +848,6 @@ class _SolveWorker(QThread):
         if set_aside and isinstance(metadata, dict):
             metadata["setup_set_aside"] = list(set_aside)
 
-    def _expected_stage_count(self) -> int:
-        """Best-effort count of stage_changed emissions ``run()`` will fire,
-        used to scale the QProgressDialog bar. Branches that depend on
-        cache hit/miss (only known at runtime) are estimated by assuming
-        the miss path - i.e. the bar will read slightly under 100% on a
-        cache hit, which is acceptable since hits finish in <5 s anyway.
-        """
-        # "Checking solve cache…" - only when the fast-path is eligible.
-        fast_path_eligible = (self._try_solve_cache_first
-                              and not self._load_only
-                              and not self._stackup_overrides
-                              and not self._sink_overrides
-                              and not self._editor_directives)
-        n = 1 if fast_path_eligible else 0
-        # Design-info: exactly one stage emitted in every variant
-        # (loaded reuse / cache hit message / "Checking…" / "Loading from disk…").
-        n += 1
-        # (The design-info cache is saved on a background thread and emits
-        # no stage.)
-        # One stage per override / directive application.
-        for opt in (self._stackup_overrides, self._sink_overrides,
-                    self._copper_names, self._editor_directives):
-            if opt:
-                n += 1
-        if self._load_only:
-            # Build stub metadata + open viewer.
-            n += 1
-            return n
-        # Assemble FEM + mesh+solve + package metadata + package convert
-        # + opening viewer.
-        n += 5
-        # Save-solve-cache fires unless overrides / editor directives are
-        # active (which would poison the cached solve).
-        if not (self._stackup_overrides or self._sink_overrides
-                or self._editor_directives):
-            n += 1
-        return n
-
     def _cancel_requested(self) -> bool:
         """True once the GUI has asked this worker to stop.
 
@@ -816,7 +869,6 @@ class _SolveWorker(QThread):
         # thread starves, the QProgressDialog barber-pole pauses, and
         # Windows flags the window "Not Responding" on large boards.
         self.setPriority(QThread.LowPriority)
-        self.total_stages.emit(self._expected_stage_count())
         try:
             from fypa.altium.loader import (
                 clone_loaded_for_edit,
@@ -1477,6 +1529,7 @@ class _SolveWorker(QThread):
                     mesher_config,
                     adaptive_regulator_gain=self._adaptive_regulator_gain,
                     stage_callback=self.stage_changed.emit,
+                    rounds_callback=self.solve_rounds.emit,
                     thermal_config=self._settings.thermal_config(),
                     per_net_layers=prebuilt_layers,
                 )
@@ -1585,6 +1638,7 @@ class _SolveWorker(QThread):
                     job,
                     on_stage=self.stage_changed.emit,
                     on_substage=self.substage_changed.emit,
+                    on_rounds=self.solve_rounds.emit,
                     is_cancelled=self._cancel_requested,
                     register_process=self._register_solve_child,
                     # The design as loaded: when it is the one in the
@@ -1999,6 +2053,9 @@ def _abort_solve_worker(owner) -> None:
         # strong ref until it emits ``finished``).
         _retire_thread(worker)
         owner._solve_worker = None
+        refresh = getattr(owner, "_refresh_solve_button", None)
+        if refresh is not None:
+            refresh()
 
 
 
