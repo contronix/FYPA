@@ -36,6 +36,8 @@ from typing import TYPE_CHECKING, Any
 
 from altium_monkey import AltiumDesign
 
+from fypa.altium import _altium_monkey_patch  # noqa: F401  # off-grid harness fix
+
 if TYPE_CHECKING:
     from altium_monkey.altium_netlist_model import Netlist
 
