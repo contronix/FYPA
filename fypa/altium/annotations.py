@@ -1805,6 +1805,33 @@ def _expand_sheet_bound_parameter_sources(
     return out
 
 
+def _drop_skipped_placements(
+    proj: ExtractedProject,
+    sources: list[PdnParameterSource],
+    skip: set[str],
+) -> list[PdnParameterSource]:
+    """Leave out every PCB placement named in ``skip``. Variants list the
+    placement (R55 on a repeated sheet is R55.3), not the schematic part, so
+    a schematic source with some placements skipped is split into its kept
+    placements; one with all of them skipped is dropped."""
+    if not skip:
+        return sources
+    out: list[PdnParameterSource] = []
+    for comp in sources:
+        if comp.pcb_index is not None:
+            if proj.pcb_components[comp.pcb_index].designator.upper() not in skip:
+                out.append(comp)
+            continue
+        indices = _find_pcb_instances(proj, comp.lookup_designator)
+        kept = [i for i in indices
+                if proj.pcb_components[i].designator.upper() not in skip]
+        if len(kept) == len(indices):
+            out.append(comp)
+        else:
+            out.extend(replace(comp, pcb_index=i) for i in kept)
+    return out
+
+
 def _sibling_pcb_count(proj: ExtractedProject, logical_designator: str) -> int:
     """How many PCB placements share this schematic designator."""
     return len(_find_pcb_instances(proj, logical_designator))
@@ -6720,6 +6747,9 @@ def parse_annotations(proj: ExtractedProject,
     _warn_ambiguous_hierpath_sheet_symbols(proj, result)
     parameter_sources = _expand_sheet_bound_parameter_sources(
         proj, parameter_sources, result,
+    )
+    parameter_sources = _drop_skipped_placements(
+        proj, parameter_sources, skip_set,
     )
     no_auto_bridge_u = {d.strip().upper() for d in (no_auto_bridge or set())}
     # Low-value resistors FYPA models on its own. Kept out of the main loop
