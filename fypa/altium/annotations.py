@@ -1685,8 +1685,17 @@ def _instance_pdn_params(
     pcb_index: int,
     result: AnnotationResult | None = None,
 ) -> dict[str, str]:
-    """Child (or PCB-ECO) parameters merged with sheet-symbol overrides."""
-    merged = dict(comp.parameters)
+    """Child (or PCB-ECO) parameters merged with sheet-symbol overrides.
+
+    PDN keys only the PCB placement carries (pushed there by a Parameter-Set
+    ECO) are adopted too; a key on the schematic part wins."""
+    # shortcut: a PDN key deleted in the schematic lives on until the next ECO.
+    merged = {
+        k: v for k, v in proj.pcb_components[pcb_index].parameters.items()
+        if _INDEXED_KEY_RE.match(k.strip())
+        and _ci_get(comp.parameters, k) is None
+    } if 0 <= pcb_index < len(proj.pcb_components) else {}
+    merged.update(comp.parameters)
     if getattr(proj, "sch_sheet_symbols", None):
         overrides = _overrides_from_sheet_symbols(
             proj, pcb_index, comp.lookup_designator, result=result,
