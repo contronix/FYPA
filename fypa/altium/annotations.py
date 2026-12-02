@@ -363,6 +363,7 @@ _PIN_FILTER_MODIFIER_SUFFIXES: frozenset[str] = (
 # pins) the + and − sense lines land on. Modifiers, not channel-defining.
 _REMOTE_SENSE_SUFFIXES: frozenset[str] = frozenset({
     "SENSE_DES", "SENSE_PINS", "SENSE_N_DES", "SENSE_N_PINS",
+    "SENSE_PIN", "SENSE_N_PIN",
 })
 _COMMON_TERMINAL_SUFFIXES: frozenset[str] = frozenset({
     "NET", "PINS", "P_NET", "N_NET", "P_PINS", "N_PINS", "IGNORE_PINS",
@@ -4040,6 +4041,15 @@ def _terminal_net_name(proj: ExtractedProject, term: TerminalSpec) -> str | None
     return None
 
 
+def _own_sense_pins(params: dict[str, str], idx: int | None) -> frozenset[str]:
+    """``PDN_SENSE_PIN`` / ``PDN_SENSE_N_PIN`` pads (upper-cased): they only
+    sense, so the output terminal must not drive current through them."""
+    return frozenset(
+        p.upper()
+        for key in ("SENSE_PIN", "SENSE_N_PIN")
+        for p in _split_pin_list(_ci_get(params, _channel_key(key, idx))) or ())
+
+
 def _resolve_remote_sense(
     proj: ExtractedProject,
     params: dict[str, str],
@@ -4051,26 +4061,44 @@ def _resolve_remote_sense(
     result: AnnotationResult,
     net_remap: dict[int, int] | None = None,
     schdoc_name: str | None = None,
+    self_des: str | None = None,
 ) -> tuple[TerminalSpec | None, TerminalSpec | None] | None:
     """Remote-sense terminals of a SOURCE or REGULATOR output.
 
     ``PDN_SENSE_DES`` names the part(s) whose pads on the output P net are
     the + sense point (``PDN_SENSE_PINS`` narrows them to given pins);
     ``PDN_SENSE_N_DES`` / ``PDN_SENSE_N_PINS`` likewise on the output N net
-    for the − sense. Either may be omitted: that side senses locally, at the
-    output pins themselves. A single-net SOURCE has no copper N terminal, so
+    for the − sense. ``PDN_SENSE_PIN`` / ``PDN_SENSE_N_PIN`` instead name a
+    sense pin of the part itself (e.g. an LDO's OUTS), so a repeated sheet
+    needs no load designator. The pin selects the pad whatever its net: a
+    sense net joined to the output by a net tie or 0R is merged into it.
+    Either may be omitted: that side senses locally, at the output pins
+    themselves. A single-net SOURCE has no copper N terminal, so
     it can only sense +.
 
     Returns ``(sense_p, sense_n)`` (either ``None`` = local), or ``None``
     when a sense parameter is set but cannot be resolved (error recorded)."""
     out: list[TerminalSpec | None] = []
-    for side, term, des_key, pins_key in (
-        ("+", out_p, "SENSE_DES", "SENSE_PINS"),
-        ("−", out_n, "SENSE_N_DES", "SENSE_N_PINS"),
+    for side, term, des_key, pins_key, own_key in (
+        ("+", out_p, "SENSE_DES", "SENSE_PINS", "SENSE_PIN"),
+        ("−", out_n, "SENSE_N_DES", "SENSE_N_PINS", "SENSE_N_PIN"),
     ):
         des_k, pins_k = _channel_key(des_key, idx), _channel_key(pins_key, idx)
+        own_k = _channel_key(own_key, idx)
         des = _split_pin_list(_ci_get(params, des_k))
         pins = _split_pin_list(_ci_get(params, pins_k))
+        own = _split_pin_list(_ci_get(params, own_k))
+        if own is not None:
+            if des is not None or pins is not None:
+                _append_error_once(
+                    result, f"{role_diag}: give either {own_k} (a sense pin "
+                    f"of this part) or {des_k} / {pins_k}, not both")
+                return None
+            # The part's own sense pin: no current flows down the sense
+            # line, so its pad sits at the potential of the far-end tap.
+            # Its net may differ from the output's on the sheet (joined by
+            # a net tie or 0R), so the pin alone selects the pad.
+            des, pins = [self_des] if self_des else None, own
         if des is None:
             if pins is not None:
                 _append_error_once(
@@ -4085,7 +4113,7 @@ def _resolve_remote_sense(
                 f"source has no copper return to sense; use PDN_P_NET / "
                 f"PDN_N_NET to sense the return")
             return None
-        net = _terminal_net_name(proj, term)
+        net = None if own is not None else _terminal_net_name(proj, term)
         spec, errs, _tier = _resolve_terminal_multi(
             proj, des, net, pins, enabled_layers,
             f"{role_diag} {side}sense", warnings=result.warnings,
@@ -4529,7 +4557,8 @@ def _parse_source(comp, proj, enabled_layers, result,
                 _instance_pdn_params(comp, proj, pcb_idx, result=result),
                 idx, "SOURCE",
             )
-            ignore_pins = _ignore_pins_for_channel(params, idx, sch_ignored)
+            ignore_pins = (_ignore_pins_for_channel(params, idx, sch_ignored)
+                           | _own_sense_pins(params, idx))
             allow_pins = _allow_pins_for_part(params)
             pcb_des = proj.pcb_components[pcb_idx].designator
             inst_diag = (
@@ -4564,7 +4593,8 @@ def _parse_source(comp, proj, enabled_layers, result,
                     continue
                 sense = _resolve_remote_sense(
                     proj, params, idx, p, None, enabled_layers, inst_diag,
-                    result, net_remap=net_remap, schdoc_name=comp.schdoc_name)
+                    result, net_remap=net_remap, schdoc_name=comp.schdoc_name,
+                    self_des=pcb_des)
                 if sense is None:
                     continue
                 specs.append(SourceSpec(
@@ -4593,7 +4623,7 @@ def _parse_source(comp, proj, enabled_layers, result,
             sense = _resolve_remote_sense(
                 proj, params, idx, pair[0], pair[1], enabled_layers,
                 inst_diag, result, net_remap=net_remap,
-                schdoc_name=comp.schdoc_name)
+                schdoc_name=comp.schdoc_name, self_des=pcb_des)
             if sense is None:
                 continue
             specs.append(SourceSpec(
@@ -5706,7 +5736,7 @@ def _parse_regulator(comp, proj, enabled_layers, result,
                 sch_lookup_designator=comp.lookup_designator,
                 schdoc_name=comp.schdoc_name,
                 param_diag=f"{value_diag} OUT",
-                ignore_pins=ignore_pins,
+                ignore_pins=ignore_pins | _own_sense_pins(params, idx),
                 allow_pins=allow_pins,
             )
             in_ = _resolve_two_terminal(
@@ -5726,7 +5756,7 @@ def _parse_regulator(comp, proj, enabled_layers, result,
             sense = _resolve_remote_sense(
                 proj, params, idx, out[0], out[1], enabled_layers,
                 f"{inst_diag} OUT", result, net_remap=net_remap,
-                schdoc_name=comp.schdoc_name)
+                schdoc_name=comp.schdoc_name, self_des=pcb_des)
             if sense is None:
                 continue
             # SMPS_TOPOLOGY and switch-node net names (annotation-level only;
