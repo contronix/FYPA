@@ -12,6 +12,7 @@
     "feature/solve-progress-nonblocking",
     "feature/paraview-layer-z",
     "fix/pcb-eco-pdn-params",
-    "fix/save-stale-solve-cache"
+    "fix/save-stale-solve-cache",
+    "fix/variant-dnp-repeated-channels"
   ]
 }
