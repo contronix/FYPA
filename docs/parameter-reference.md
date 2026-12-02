@@ -73,6 +73,7 @@ Optional, and none of it changes the solve - it runs at the nominal `PDN_V`.
 | `PDN_V_TOL` | `SOURCE`, `REGULATOR` | Output tolerance: `5%`, `50mV`, `+3/-5%` |
 | `PDN_V_MIN` / `PDN_V_MAX` | `SOURCE`, `REGULATOR` | The same as explicit limits in volts (use instead of `PDN_V_TOL`, not with it) |
 | `PDN_MAX_V` | `SINK` | Maximum acceptable voltage at the part's P pins |
+| `PDN_V_TARGET` + `PDN_V_TOL` | `SINK` | Allowed band around a target voltage; the checked limits are `MIN(PDN_MIN_V, target − tol)` and `MAX(PDN_MAX_V, target + tol)` |
 | `PDN_DROPOUT` | `REGULATOR` | Headroom the input needs above the output |
 | `PDN_VIN_MIN` / `PDN_VIN_MAX` | `REGULATOR` | Lowest / highest input the part accepts |
 

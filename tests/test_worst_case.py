@@ -201,6 +201,31 @@ def test_sink_max_v_is_parsed_and_must_not_sit_below_min_v():
     assert any("PDN_MAX_V" in e for e in result.errors)
 
 
+@pytest.mark.parametrize("extra, limits", [
+    ({"PDN_V_TARGET": "3.3", "PDN_V_TOL": "5%"}, (3.135, 3.465)),
+    # MIN(PDN_MIN_V, target - tol) / MAX(PDN_MAX_V, target + tol)
+    ({"PDN_V_TARGET": "3.3", "PDN_V_TOL": "5%", "PDN_MIN_V": "3.0",
+      "PDN_MAX_V": "3.4"}, (3.0, 3.465)),
+    # A target without a tolerance leaves PDN_MIN_V / PDN_MAX_V as they are.
+    ({"PDN_V_TARGET": "3.3", "PDN_MIN_V": "3.1", "PDN_MAX_V": "3.5"},
+     (3.1, 3.5)),
+])
+def test_sink_target_tolerance_widens_limits(extra, limits):
+    sink = {"PDN_ROLE": "SINK", "PDN_I": "1", "PDN_P_NET": "+3V3",
+            "PDN_N_NET": "GND", **extra}
+    result = parse_annotations(_proj(sink), enabled_layers=[1])
+    assert result.ok, result.errors
+    (d,) = result.directives
+    assert (d.min_voltage, d.max_voltage) == pytest.approx(limits)
+
+
+def test_sink_tolerance_without_target_is_an_error():
+    sink = {"PDN_ROLE": "SINK", "PDN_I": "1", "PDN_P_NET": "+3V3",
+            "PDN_N_NET": "GND", "PDN_V_TOL": "5%"}
+    result = parse_annotations(_proj(sink), enabled_layers=[1])
+    assert any("PDN_V_TARGET" in e for e in result.errors)
+
+
 def test_regulator_range_and_input_limits_are_parsed():
     result = parse_annotations(
         _proj({**_LDO_3V3, "PDN_V_TOL": "2%", "PDN_DROPOUT": "300mV",
