@@ -25,7 +25,11 @@ from typing import Any
 
 import numpy as np
 
-from fypa.altium_geometry import solve_copper_conductivity, stackup_layer_name
+from fypa.altium_geometry import (
+    solve_copper_conductivity,
+    stackup_layer_name,
+    stackup_z_mm,
+)
 from pdnsolver.vtu_fields import (
     VTK_HEADER_TYPE,
     global_voltage_max,
@@ -73,20 +77,20 @@ def _write_scalar_arrays(parent, fields: dict[str, np.ndarray],
         _data_array(point_data, "Float64", values, name=name)
 
 
-def _xyz_flat(xys: np.ndarray) -> np.ndarray:
+def _xyz_flat(xys: np.ndarray, z: float = 0.0) -> np.ndarray:
     """Interleave an ``(N, 2)`` xy array into flat xyz with Y negated."""
     flat = np.empty(int(xys.shape[0]) * 3, dtype=np.float64)
     flat[0::3] = xys[:, 0]
     flat[1::3] = -xys[:, 1]
-    flat[2::3] = 0.0
+    flat[2::3] = z
     return flat
 
 
-def _write_points(parent, xys: np.ndarray) -> None:
+def _write_points(parent, xys: np.ndarray, z: float = 0.0) -> None:
     from lxml.etree import SubElement
 
     points = SubElement(parent, "Points")
-    _data_array(points, "Float64", _xyz_flat(xys), num_components=3)
+    _data_array(points, "Float64", _xyz_flat(xys, z), num_components=3)
 
 
 def _write_triangle_cells(parent, tris: np.ndarray) -> None:
@@ -103,7 +107,7 @@ def _write_triangle_cells(parent, tris: np.ndarray) -> None:
 
 
 def _write_piece(xys: np.ndarray, tris: np.ndarray,
-                 fields: dict[str, np.ndarray]) -> Any:
+                 fields: dict[str, np.ndarray], z: float = 0.0) -> Any:
     """Build one ``<Piece>`` (one connected component)."""
     from lxml.etree import Element
 
@@ -114,7 +118,7 @@ def _write_piece(xys: np.ndarray, tris: np.ndarray,
     piece.set("NumberOfPoints", str(num_points))
     piece.set("NumberOfCells", str(num_cells))
     _write_scalar_arrays(piece, fields)
-    _write_points(piece, xys)
+    _write_points(piece, xys, z)
     _write_triangle_cells(piece, tris)
     return piece
 
@@ -234,6 +238,8 @@ def export_lean_solution(
         ]
         voltage_drop_reference = global_voltage_max(all_pots)
 
+    # Real stackup z (mm, same unit as x/y); exaggerate in ParaView if wanted.
+    layer_z = stackup_z_mm(metadata)
     used_names: set[str] = set()
     total_files = 0
     total_pieces = 0
@@ -257,6 +263,7 @@ def export_lean_solution(
             layer_sigma = solve_copper_conductivity(metadata, layer_name)
         layer_drop_reference = (voltage_drop_references or {}).get(
             layer_idx, voltage_drop_reference)
+        z = layer_z.get(stackup_layer_name(layer_name), 0.0)
         stem = sanitize_filename(layer_name, used_names)
         pieces = []
         for xys, tris, pots, pd in components:
@@ -265,7 +272,7 @@ def export_lean_solution(
                 copper_conductivity=layer_sigma,
                 voltage_drop_reference=layer_drop_reference,
             )
-            pieces.append(_write_piece(xys, tris, fields))
+            pieces.append(_write_piece(xys, tris, fields, z=z))
 
         _write_vtu(pieces, output_dir / f"{stem}.vtu")
         total_files += 1
