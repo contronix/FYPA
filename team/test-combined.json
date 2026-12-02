@@ -11,6 +11,7 @@
     "feature/adaptive-round-speedup",
     "feature/solve-progress-nonblocking",
     "feature/paraview-layer-z",
-    "fix/pcb-eco-pdn-params"
+    "fix/pcb-eco-pdn-params",
+    "fix/save-stale-solve-cache"
   ]
 }
