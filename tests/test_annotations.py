@@ -7119,6 +7119,43 @@ def test_resolve_terminal_child_sheet_fallback_when_project_netlist_incomplete()
     assert n_spec.pins[0].net_index == 1
 
 
+def test_resolve_terminal_tries_other_part_sheets_of_multipart_symbol():
+    """U6 has parts on Io.SchDoc and Pwr.SchDoc; the sheet vote picked Io, the
+    local label VDDQ lives on Pwr. Channel 2's net carries the channel-1
+    designator (altium_monkey 2026.8.1), so U6.2 must still find pin A8."""
+    netlist = _FakeNetlist(nets=[
+        _FakeNet(name=f"VDDQ.{ch}", aliases=["VDDQ"],
+                 source_sheets=["Pwr.SchDoc"],
+                 terminals=[_FakeTerminal("U6.1", "A8")])
+        for ch in (1, 2)
+    ])
+    sch = [
+        RawSchComponent(designator="U6", schdoc_name=sheet, parameters={},
+                        pin_designators=())
+        for sheet in ("Io.SchDoc", "Pwr.SchDoc")
+    ]
+    proj = _minimal_proj(
+        nets=(RawNet("VOUT5.1"), RawNet("VOUT5.2")),
+        pcb_components=tuple(
+            RawPcbComponent(
+                designator=f"U6.{ch}", center=Pt2D(0, 0), rotation_deg=0.0,
+                layer_name="TOP", footprint="BGA", source_designator="U6",
+            )
+            for ch in (1, 2)
+        ),
+        pads=(_pad(0, "A8", 0), _pad(1, "A8", 1)),
+        sch_components=tuple(sch),
+        compiled_netlist=netlist,
+    )
+    for pcb_idx in (0, 1):
+        spec, err, _tier = _resolve_terminal(
+            proj, pcb_idx, "VDDQ", None, [1], "SINK P",
+            sch_lookup_designator="U6", schdoc_name="Io.SchDoc",
+        )
+        assert not err, err
+        assert [p.net_index for p in spec.pins] == [pcb_idx]
+
+
 def test_expand_net_names_child_sheet_fallback():
     """expand_net_names must use sheet_netlists when project netlist omits the instance."""
     full_netlist = _FakeNetlist(nets=[
