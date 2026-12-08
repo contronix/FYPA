@@ -58,7 +58,7 @@ class _AttachedPdnMixin:
             return set()
         nets = set()
         requested = term.get("requested_net")
-        if requested:
+        if requested and not term.get("resolved_via_local"):  # REPEAT local label: per room
             nets.add(requested)
         for pin in term.get("pins", []) or []:
             if pin.get("net"):
@@ -558,6 +558,11 @@ class _AttachedPdnMixin:
                            "is nothing to solve it from.")
         if _any_solve_running(self):
             return False, "A solve is running."
+        errs = getattr(self, "_sources_sinks_errors", list)()
+        if errs:
+            more = f" (and {len(errs) - 1} more)" if len(errs) > 1 else ""
+            return False, ("Fix the Sources & Sinks rows with errors first: "
+                           f"{errs[0][1]}{more}")
         enabled = bool(self._resolve_button_enabled())
         solveable = self._has_solveable_directives()
         if enabled and not solveable:
@@ -603,6 +608,9 @@ class _AttachedPdnMixin:
         self._edit_gen = getattr(self, "_edit_gen", 0) + 1
         self._refresh_solve_stale_overlay()
         self._invalidate_topology()
+        ss = getattr(self, "_invalidate_sources_sinks", None)
+        if ss is not None:
+            ss()
         # Keep the setup saved beside the design (fypa.setup_sidecar).
         from fypa.viewer.setup_restore import schedule_setup_save
         schedule_setup_save(self)
@@ -615,6 +623,9 @@ class _AttachedPdnMixin:
         marks the project dirty itself."""
         self._display_dirty = True
         self._invalidate_topology()
+        ss = getattr(self, "_invalidate_sources_sinks", None)
+        if ss is not None:
+            ss()
         from fypa.viewer.setup_restore import schedule_setup_save
         schedule_setup_save(self)
 
