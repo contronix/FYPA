@@ -106,7 +106,9 @@ class _ProductModeMixin:
         btn.setStyleSheet(
             f"QToolButton {{ color: {colour}; font-weight: bold;"
             f" border: 1px solid {colour}; border-radius: 3px;"
-            f" padding: 1px 6px; margin: 2px 6px; }}"
+            # 1 px more margin on top than below: sits 1 px lower, level
+            # with the Global Focus chip beside it.
+            f" padding: 1px 6px; margin: 3px 6px 1px 6px; }}"
             f"QToolButton::menu-indicator {{ image: none; width: 0; }}")
         for m, act in getattr(self, "_product_mode_actions", {}).items():
             act.setChecked(m == mode)
@@ -127,13 +129,7 @@ class _ProductModeMixin:
         """Show or hide the AC parts of the window for the current mode."""
         mode = self._product_mode()
         self._sync_product_mode_chip()
-        box = getattr(self, "_settings_caploop_box", None)
-        if box is not None:
-            try:
-                box.setVisible(mode == "ac")
-            except RuntimeError:
-                pass
-        tabs = getattr(self, "tabs", None)
+        tabs =getattr(self, "tabs", None)
         if tabs is not None:
             from fypa.viewer.ui_build import _TAB_SPECS
             current = tabs.currentIndex()
@@ -211,13 +207,18 @@ def svg_pixmap(name: str, width: int):
     return pm
 
 
-def build_mode_cards(parent, on_change=None):
+def build_mode_cards(parent, on_change=None, buttons=(), more=None):
     """A row of two cards - FYPA DC and FYPA AC + DC - each with its mark,
     hero image and one line; the chosen one is outlined. Clicking a card
     stores the mode for the next design opened (and the open viewers'
-    chips follow on their next sync)."""
-    from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, \
-        QWidget
+    chips follow on their next sync).
+
+    *buttons* are ``(label, tip, slot)`` actions in a row on each card, as
+    on FYTA's launcher cards; *more* is one quieter ``(label, tip, slot)``
+    link on a row of its own. Each first chooses its card's mode, then calls
+    ``slot(button)``, so the design opens in the mode of the card used."""
+    from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, \
+        QVBoxLayout, QWidget
 
     t = _T()
     row_widget = QWidget(parent)
@@ -257,13 +258,50 @@ def build_mode_cards(parent, on_change=None):
             text.setMaximumWidth(230)
             text.setStyleSheet(f"QLabel {{ color: {t['fg_dim']}; }}")
             lay.addWidget(text)
+            if buttons:
+                # Every card the same width, so the button rows line up.
+                self.setFixedWidth(254)
+                btn_row = QHBoxLayout()
+                for i, (label, tip, slot) in enumerate(buttons):
+                    b = QPushButton(label)
+                    b.setObjectName(f"action{i}{mode.upper()}")
+                    b.setToolTip(tip)
+                    b.setCursor(Qt.PointingHandCursor)
+                    b.clicked.connect(
+                        lambda _c=False, s=slot, btn=b: self._act(s, btn))
+                    btn_row.addWidget(b)
+                btn_row.addStretch(1)
+                lay.addLayout(btn_row)
+            if more is not None:
+                label, tip, slot = more
+                b = QPushButton(label)
+                b.setObjectName(f"more{mode.upper()}")
+                b.setToolTip(tip)
+                b.setFlat(True)
+                b.setCursor(Qt.PointingHandCursor)
+                b.setStyleSheet(
+                    f"QPushButton {{ color: {t['accent']}; text-align: left;"
+                    " border: none; padding: 2px 0;"
+                    " background: transparent; }"
+                    "QPushButton:hover { text-decoration: underline; }")
+                b.clicked.connect(
+                    lambda _c=False, s=slot, btn=b: self._act(s, btn))
+                lay.addWidget(b)
             self.setToolTip(MODE_TITLES[mode] + ". Click to use this mode.")
 
-        def mousePressEvent(self, event):  # noqa: N802 - Qt name
+        def _choose(self) -> None:
             store_mode(self.mode)
             _restyle()
             if on_change is not None:
                 on_change(self.mode)
+
+        def _act(self, slot, button) -> None:
+            """A card's button: this card's mode, then its action."""
+            self._choose()
+            slot(button)
+
+        def mousePressEvent(self, event):  # noqa: N802 - Qt name
+            self._choose()
             super().mousePressEvent(event)
 
     def _restyle() -> None:

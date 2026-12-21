@@ -97,7 +97,7 @@ def test_each_list_becomes_issues_of_its_severity_errors_first():
         (WARNING, "rail-not-solved"),
         (WARNING, "unannotated-bridge"),
         (WARNING, "annotation-warning"),
-        (NOTE, "annotation-note"),
+        (NOTE, "local-net"),
     ]
     assert count_by_severity(issues) == {ERROR: 2, WARNING: 3, NOTE: 1}
     assert summary_text(issues) == "2 errors and 3 warnings"
@@ -126,12 +126,54 @@ def test_what_fypa_worked_out_by_itself_is_a_note_not_a_warning():
     assert [i.severity for i in issues] == [WARNING, NOTE, NOTE, NOTE]
 
 
+@pytest.mark.parametrize("message, kind, label, severity", [
+    # Bridges FYPA made by itself: notes, under the part's kind.
+    ("NetTie on NT1 (pwr.SchDoc): auto-bridged GND ↔ SGND as low-Ω NetTie "
+     "short (0.5 mΩ)", "auto-net-tie", "Net Tie", NOTE),
+    ("0R link on R105 (Main.SchDoc): auto-bridged NetR105_2 ↔ FLT as low-Ω "
+     "NetTie short (0.5 mΩ)", "auto-0r-link", "0R link", NOTE),
+    ("0R link on R105 (Main.SchDoc): auto-bridged as SERIES (0.5 mΩ) because "
+     "value '0R'. Bridging A / B. Add PDN_ROLE=SERIES with a real PDN_R to "
+     "override.", "auto-0r-link", "0R link", NOTE),
+    ("R3 (Mod.SchDoc): auto-modelled as SERIES 50 mΩ between VDD / VDD_1 "
+     "because its value '50mΩ' is at or below the 100 mΩ auto-SERIES limit. "
+     "Annotate it, or disable it in the Bridges tab, to override.",
+     "auto-low-ohm", "Low-Ω series", NOTE),
+    ("R9: auto-bridge disabled by the user (Bridges tab) - left open at DC.",
+     "bridge-disabled", "Bridge disabled", NOTE),
+    ("R4: auto-SERIES disabled by the user (Bridges tab) - left open at DC.",
+     "bridge-disabled", "Bridge disabled", NOTE),
+    # Bridges FYPA could not or would not make: still warnings.
+    ("NetTie on NT2 (pwr.SchDoc): skipped auto-bridge - the footprint has no "
+     "pads", "bridge-not-made", "Bridge not made", WARNING),
+    ("NetTie NT3 (pwr.SchDoc): no PCB placement found - cannot auto-bridge",
+     "bridge-not-made", "Bridge not made", WARNING),
+    ("0R link on R7: pin '3' not found (auto-bridge skipped)",
+     "bridge-not-made", "Bridge not made", WARNING),
+    ("R8 (pwr.SchDoc): value '10mR' is at or below the 100 mΩ auto-SERIES "
+     "limit but not modelled - it has 3 pads. Annotate it PDN_ROLE=SERIES "
+     "with PDN_P_NET / PDN_N_NET to include it.",
+     "bridge-not-made", "Bridge not made", WARNING),
+    ("R2: 0 Ω link between +5V and +3V3 would short +5V to +3V3 through the "
+     "other low-Ω links - left open at DC (treated as not fitted). If it "
+     "really is fitted, give it a resistance in the Bridges tab.",
+     "bridge-not-made", "Bridge not made", WARNING),
+    ("NetTie on NT4: P and N both matched pin(s) 1; kept on P",
+     "net-tie", "Net Tie", WARNING),
+    (PLAIN_WARNING, "annotation-warning", "Setup warning", WARNING),
+])
+def test_annotation_warnings_are_sorted_into_kinds(message, kind, label,
+                                                   severity):
+    (issue,) = collect_design_issues({"annotation_warnings": [message]})
+    assert (issue.kind, issue.label, issue.severity) == (kind, label, severity)
+
+
 def test_parts_are_found_as_whole_words_in_the_order_named():
     by_kind = {i.kind: i for i in collect_design_issues(_metadata())}
     # U12, not also U1; a pin (U1-3) names its part, not a part called "3".
     assert by_kind["directive-skipped"].designators == ("U12",)
     assert by_kind["copper-break"].designators == ("U5", "U12")
-    assert by_kind["annotation-note"].designators == ("U1",)
+    assert by_kind["local-net"].designators == ("U1",)
     assert by_kind["unannotated-bridge"].designators == ("FB3",)
 
 
@@ -174,6 +216,51 @@ def test_nothing_wrong_is_no_issues_and_no_summary():
     assert collect_design_issues({"directives": _directives()}) == []
     assert summary_text([]) == ""
     assert summary_text([DesignIssue(WARNING, "k", "L", "m")]) == "1 warning"
+
+
+# --- a solve that did not converge ------------------------------------------
+
+def test_a_solve_that_did_not_converge_is_an_error():
+    """The Signaloid carrier case: an open current loop left the matrix
+    near-singular, the solver returned its best effort (residual 1.78, 0.61 A
+    into the reference) and every rail read -1.78 MV with nothing on screen
+    to say the numbers were meaningless."""
+    md = {"directives": _directives(),
+          "solver_stats": {"residual_norm": 1.782,
+                           "ground_node_current_A": 0.6136}}
+    (issue,) = collect_design_issues(md)
+    assert (issue.severity, issue.kind, issue.label) == (
+        ERROR, "solve-unreliable", "Solve unreliable")
+    assert "residual is 1.78" in issue.message
+    assert "0.614 A flows into the ground reference" in issue.message
+    assert "megavolts" in issue.message
+    assert "\u2014" not in issue.message
+    assert summary_text([issue]) == "1 error"
+
+
+@pytest.mark.parametrize("stats, expected", [
+    ({"residual_norm": 5.6e-9, "ground_node_current_A": -2.5e-8}, None),
+    ({"residual_norm": 0.01, "ground_node_current_A": 0.0}, WARNING),
+    ({"residual_norm": 0.0, "ground_node_current_A": 0.05}, WARNING),
+    ({"residual_norm": 2.0, "ground_node_current_A": 0.0}, ERROR),
+    ({"residual_norm": 0.0, "ground_node_current_A": -0.2}, ERROR),
+    # Missing, non-numeric or non-finite figures prove nothing either way.
+    ({}, None),
+    ({"residual_norm": float("nan"), "ground_node_current_A": None}, None),
+    ({"residual_norm": True}, None),
+    (None, None),
+])
+def test_solve_reliability_uses_the_report_thresholds(stats, expected):
+    from fypa.design_issues import solve_unreliable_message
+    got = solve_unreliable_message(stats)
+    assert (got and got[0]) == (expected or None)
+
+
+def test_a_clean_solve_adds_no_issue():
+    md = {"directives": _directives(),
+          "solver_stats": {"residual_norm": 1e-9,
+                           "ground_node_current_A": 1e-9}}
+    assert collect_design_issues(md) == []
 
 
 # --- Topology blocks --------------------------------------------------------

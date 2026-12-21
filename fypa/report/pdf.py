@@ -354,8 +354,8 @@ class _Builder:
         if r.solve_stale:
             out.append(self.banner(
                 WARN, "Results are out of date",
-                "The design was edited after the last solve. Re-solve before "
-                "relying on this report."))
+                "Results may differ from the current project or settings. "
+                "Re-solve before relying on this report."))
             out.append(Spacer(1, 3 * mm))
         sev, head, why = r.verdict()
         counts = []
@@ -402,8 +402,9 @@ class _Builder:
                     drop += f" · {rail.worst_drop_pct:.2g} %"
                 margin = ("no limit" if rail.min_margin_v is None
                           else H.fmt_mv(rail.min_margin_v, signed=True))
-                row = [e(rail.name), H.fmt_v(rail.nominal_v),
-                       H.fmt_a(rail.load_a), H.fmt_v(rail.lowest_v), drop,
+                row = [e(rail.name), H.fmt_v(rail.signed(rail.nominal_v)),
+                       H.fmt_a(rail.load_a),
+                       H.fmt_v(rail.signed(rail.lowest_v)), drop,
                        margin]
                 if codes & H.LIMIT_FAIL_CODES:
                     cells.append((5, i, FAIL))
@@ -578,11 +579,12 @@ class _Builder:
             m = ld.limiting_margin_v
             margin = "no limit" if m is None else H.fmt_mv(m, signed=True)
             row = [label, e(ld.net), str(ld.pin_count),
-                   H.fmt_a(ld.current_a), H.fmt_v(ld.v_load),
+                   H.fmt_a(ld.current_a), H.fmt_v(rail.signed(ld.v_load)),
                    H.fmt_mv(ld.drop_v), H.fmt_mv(ld.return_drop_v),
-                   e(H.dc_limit_text(ld)), margin, _status_text(ld.status)]
+                   e(H.dc_limit_text(ld, rail)), margin,
+                   _status_text(ld.status)]
             if worst:
-                row.insert(5, e(H.dc_worst_text(ld)))
+                row.insert(5, e(H.dc_worst_text(ld, rail)))
             rows.append(row)
             if ld.status in (FAIL, WARN) and m is not None:
                 cells.append((margin_col, i, ld.status))
@@ -598,9 +600,8 @@ class _Builder:
         return [
             self.table(head, rows, widths, right=right, cell_styles=cells,
                        row_status=row_status),
-            self.note(f"V at load is the lowest supply pin minus the highest "
-                      f"return pin. Drop is measured from the "
-                      f"{H.fmt_v(rail.nominal_v)} setpoint. "
+            self.note(H.dc_v_at_load_note(rail) + " Drop is measured from "
+                      f"the {H.fmt_v(rail.signed(rail.nominal_v))} setpoint. "
                       + H.dc_worst_note(rail)),
         ]
 
@@ -622,6 +623,7 @@ class _Builder:
     def sec_layers(self, rail: RailReport) -> list:
         if not rail.layers:
             return [self.na("No solved copper on this rail.")]
+        note = H.layer_peak_note(rail)
         rows = [[e(lr.layer), e(", ".join(lr.nets)), e(lr.copper),
                  H.fmt_mv(lr.drop_across_v), H.fmt_j(lr.peak_j_a_per_mm2),
                  H.fmt_xy(lr.peak_j_xy), H.fmt_w(lr.loss_w), f"{lr.share:.0%}"]
@@ -630,8 +632,9 @@ class _Builder:
                             "at (mm)", "Loss", "Share"], rows,
                            [20, 24, 10, 12, 13, 17, 11, 9],
                            right={3, 4, 5, 6, 7}),
-                self.note("Peak |J| is the 99.9th percentile of the mesh, so "
-                          "single-vertex pin singularities are ignored.")]
+                self.note("Peak |J| uses the 99.9th percentile of face values, "
+                          "or the maximum below 100 faces."
+                          + (f" {note}" if note else ""))]
 
     def sec_vias(self, rail: RailReport) -> list:
         if not rail.vias:
@@ -710,8 +713,7 @@ class _Builder:
         if rail.max_temp_rise_c is None:
             return [self.na(rail.thermal_note)]
         return [self.kv_table([("Peak temperature rise",
-                                f"{rail.max_temp_rise_c:.3g} °C (99.9th "
-                                "percentile)")]),
+                                f"{rail.max_temp_rise_c:.3g} °C")]),
                 self.note(rail.thermal_note)]
 
     # --- appendix -------------------------------------------------------------

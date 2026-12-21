@@ -50,7 +50,8 @@ MU0_H_PER_MM = 4π × 10⁻¹⁰      # μ0 = 4π×10⁻⁷ H/m
 
 See [fypa/caploop/constants.py](../fypa/caploop/constants.py) for the user
 knobs (`CapLoopSettings`), which persist in the `.fypa` project file's
-`viewer_settings` and are edited in the Settings tab. They are *analysis*
+`viewer_settings` and are edited under *Loop inductance settings* below the
+Capacitors tab's table (applied by **Re-run Capacitor Check**). They are *analysis*
 parameters: changing them never invalidates the voltage solve.
 
 ## Finding the capacitors
@@ -107,7 +108,7 @@ layer facing return copper on another. Candidates must be *reachable* (rule 2
 above) and must look like a **sheet** locally - measured as the fraction of a
 2 mm disc around the via cluster that the net's copper fills. This is
 deliberately shape-based rather than keyed on Altium's `is_plane` flag,
-because plenty of boards (including `ExampleDesigns/Imperial`) build their
+because plenty of boards build their
 power and ground references as pours on signal layers, which Altium never
 marks as internal planes. The mounting layer itself is excluded: the loop
 leaves the pads and goes *down*.

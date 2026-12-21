@@ -1,18 +1,10 @@
-# 10. Importing a KiCad design (beta)
+# 10. Importing a KiCad design
 
 FYPA reads KiCad designs directly: the board (`.kicad_pcb`) for the copper,
 nets, stackup and parts, and the schematic (`.kicad_sch`) beside it for
 symbol fields, Do-not-populate marks and power symbols. After the import,
-everything works as it does for an Altium design: editor mode, Auto and
-Manual setup, What-If, reports, Reload Design.
-
-> **Beta.** KiCad import is new. It has been checked against KiCad's own
-> Gerber output (copper area within 0.02 % per layer, same position) on a
-> KiCad 7 board, and on a KiCad 10 board for connectivity (every net one
-> piece of copper, no two nets touching) and a full solve, but not yet on
-> many designs. Check the copper
-> on the **Board** tab against KiCad, and report anything that differs. The
-> **Design issues** panel carries a reminder note on every KiCad design.
+everything works as it does for an Altium design: editor mode, Auto
+setup, the Sources & Sinks tab, What-If, reports, Reload Design.
 
 ## 10.1 Which KiCad versions
 
@@ -40,17 +32,19 @@ In KiCad:
 
 ## 10.3 Importing
 
-**File > Import KiCad Design (beta)...** (`Ctrl+K`), in the start window or
-an open viewer. Pick the project (`.kicad_pro`) or the board
-(`.kicad_pcb`): either works, and FYPA remembers the design by its board.
+**File > Open Design...** (`Ctrl+O`), in the start window or an open
+viewer, or **Open Design...** on a start-window card. Pick the project
+(`.kicad_pro`) or the board (`.kicad_pcb`): either works, and FYPA
+remembers the design by its board.
 
-**File > Import KiCad Design (beta, Clean)...** (`Ctrl+Shift+K`) does the
-same while ignoring any cached design info or solution and setting aside
-the setup saved beside the board, like the Altium clean import.
+**File > Open Design (Clean)...** (`Ctrl+Shift+L`) does the same while
+ignoring any cached design info or solution and setting aside the setup
+saved beside the board.
 
 The import then behaves like an Altium one: it solves straight away if
 **Settings > General options > Solve automatically on Altium / KiCad
-import** is ticked, and it appears in **Recent** with a **KiCad** tag.
+import** is ticked (it is off until you tick it), and it appears in
+**Recent** with a **KiCad** tag.
 
 A KiCad project is one folder of same-named files: `Board.kicad_pro`
 (settings - unlike Altium's `.PrjPcb` it doesn't list the other files),
@@ -120,7 +114,7 @@ Example, a 500 mA load on `+3V3`:
 | `PDN_N_NET` | `GND`  |
 
 You don't have to use fields at all: the FYPA editor, Auto setup and
-Manual setup work the same on a KiCad design (Help > **Set up sources and
+the Sources & Sinks tab work the same on a KiCad design (Help > **Set up sources and
 sinks...**). Their setup is saved beside the board as
 `<Board>.fypa-setup.json` and restored on the next import.
 
@@ -165,7 +159,7 @@ and CSV export use KiCad's own coordinates (Y down), so they can be placed
 in the layout as they are. Other coordinate readouts (probe, go-to, editor
 markers) show FYPA's Y.
 
-## 10.8 Known limits in the beta
+## 10.8 Known limits
 
 - **Custom pads** connect sources and sinks at their anchor pad; the
   shapes drawn on the pad are copper on its net. Trapezoid and chamfered
