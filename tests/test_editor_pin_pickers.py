@@ -119,6 +119,53 @@ def test_fresh_regulator_lists_the_pads_of_each_net_all_ticked(viewer):
     assert "VOUT (2)" in v._ef_pins.all.text()
 
 
+def test_a_negative_regulator_output_applies(viewer):
+    """An inverting converter's -15 V: the value field takes the minus sign
+    and Apply keeps it, with OUT on the rail and GND as the return."""
+    v = _open(viewer)
+    _make_regulator(v)
+    v._ef_value.setText("-15")
+    assert v._ef_value.hasAcceptableInput()
+    v._on_editor_apply()
+    (d,) = v._project.editor_directives
+    assert d.voltage == -15.0
+    assert (d.p_net, d.n_net, d.in_n_net) == ("VOUT", "GND", "GND")
+
+
+def test_a_negative_load_current_is_refused(viewer):
+    v = _open(viewer)
+    v._ef_role.setCurrentText("SINK")
+    v._ef_value.setText("-0.1")
+    v._on_editor_apply()
+    assert v._project.editor_directives == []
+    assert "positive" in v._ef_status.text()
+
+
+def test_multi_phase_fields_apply_and_reload(viewer):
+    v = _open(viewer)
+    _make_regulator(v)
+    v._ef_reg_type.setCurrentText("SMPS")
+    v._ef_phase_in.setText("J1, J2")
+    v._ef_phase_out.setText("U1")
+    v._on_editor_apply()
+    assert v._project.editor_directives == []
+    assert "one inductor per phase stage" in v._ef_status.text()
+    v._ef_phase_out.setText("U1, U1")
+    v._on_editor_apply()
+    (d,) = v._project.editor_directives
+    assert (d.phase_in_des, d.phase_out_des) == (["J1", "J2"], ["U1", "U1"])
+    v = _open(viewer)
+    assert v._ef_phase_in.text() == "J1, J2"
+    # Discrete FETs: one low-side FET per high-side FET.
+    v._ef_phase_ret.setText("J2")
+    v._on_editor_apply()
+    assert "one low-side FET per high-side FET" in v._ef_status.text()
+    v._ef_phase_ret.setText("J2, J1")
+    v._on_editor_apply()
+    (d,) = v._project.editor_directives
+    assert d.phase_ret_des == ["J2", "J1"]
+
+
 def test_apply_with_all_ticked_stores_none(viewer):
     v = _open(viewer)
     _make_regulator(v)
@@ -313,3 +360,47 @@ def test_free_marker_hides_the_pickers(viewer):
     viewer._populate_editor_form()
     assert viewer._ef_pins.isHidden()
     assert viewer._ef_npins.isHidden()
+
+
+class _WindowShows:
+    """Records every widget shown as a window of its own while installed."""
+
+    def __init__(self, app):
+        from PySide6.QtCore import QEvent, QObject
+        from PySide6.QtWidgets import QWidget
+
+        shown = self.shown = []
+
+        class _Filter(QObject):
+            def eventFilter(self, obj, ev):  # noqa: N802 - Qt override
+                if (ev.type() == QEvent.Type.Show and isinstance(obj, QWidget)
+                        and obj.isWindow()):
+                    shown.append(type(obj).__name__)
+                return False
+
+        self._app, self._filter = app, _Filter()
+
+    def __enter__(self):
+        self._app.installEventFilter(self._filter)
+        return self.shown
+
+    def __exit__(self, *_exc):
+        self._app.removeEventFilter(self._filter)
+
+
+@pytest.mark.parametrize("role", ["SINK", "REGULATOR"])
+def test_opening_the_form_flashes_no_windows(viewer, qapp, role):
+    # Each field is made with no parent and goes into the panel with its
+    # layout; one shown before then opened as a window of its own, which
+    # flashed on screen for a moment on every click of a part.
+    d = EditorDirective(role=role, kind="component", designator="U1",
+                        single_net=False, p_net="VOUT", n_net="GND",
+                        voltage=3.3, current=1.0)
+    if role == "REGULATOR":
+        d.in_p_net, d.in_n_net, d.regulator_type = "VIN", "GND", "LDO"
+    viewer._project.upsert_directive(d)
+    with _WindowShows(qapp) as shown:
+        _open(viewer)
+        if role == "REGULATOR":
+            _make_regulator(viewer)
+    assert shown == []

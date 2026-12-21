@@ -28,6 +28,10 @@ import shapely
 import shapely.geometry
 import shapely.strtree
 
+from fypa.altium._metadata_geometry import (
+    ViewerGeometry, copper_rings, pad_exteriors, stub_records,
+)
+from fypa.altium import _problem_geometry
 from fypa.altium.annotations import (
     OPEN_SERIES_OHMS,
     DEFAULT_AUTO_SERIES_MAX_OHM,
@@ -47,11 +51,13 @@ from fypa.altium.extract import (
     ExtractedProject,
     NO_NET,
     extract_project,
+    paused_gc,
     slot_hole_geometry,
 )
 import dataclasses
 from fypa.altium_geometry import (
     GeometryLayer,
+    _batch_pad_outer_shapes,
     _is_multilayer_copper,
     _pad_outer_shape,
     _plane_layer_ids,
@@ -61,6 +67,7 @@ from fypa.altium_geometry import (
 from pdnsolver import problem as _pp
 
 from fypa.altium import diode_curve as _diode_curve
+from fypa.solve_quality import mesh_metadata
 # Via classification lives in fypa.via_kinds so the viewer shares it.
 from fypa.via_kinds import (
     MICROVIA_MAX_DRILL_MM,  # noqa: F401  (re-exported)
@@ -184,6 +191,10 @@ CONDUCTIVE_FILL_MODE: str = "auto"
 # current to ~50 mA per 5 mV pad-voltage spread, which is negligible
 # relative to typical sink currents.
 COUPLING_RESISTANCE_OHM: float = 100.0e-3
+# Snap grid and terminal reach used by SolveSettings.micro_scale (mm): the
+# mesher's own vertex-weld tolerance. A finer snap grid leaves vertices closer
+# than Triangle's weld, which can send it out of memory.
+MICRO_SCALE_TOLERANCE_MM: float = 1.0e-4
 
 # Coupling resistance for VOLTAGE-forcing terminals (SOURCE P/N, REGULATOR
 # OUT_P/OUT_N). These represent an ideal voltage source whose internal
@@ -205,6 +216,27 @@ SOURCE_COUPLING_RESISTANCE_OHM: float = 1.0e-6
 # Off by default - equal R per pin matches historical behaviour.
 AREA_WEIGHTED_PIN_COUPLING: bool = False
 
+# Adaptive (variable-density) meshing grades only the copper pieces predicted
+# to lose at least this many triangles to it: large pours with open interior.
+# Below that the two-pass mesher costs more time than the smaller system
+# saves, so the piece is meshed uniformly, exactly as with the option off.
+ADAPTIVE_MESH_MIN_SAVING: int = 50_000
+
+# This run's choice of loads and copper sensitivity (SolveSettings'
+# ``loads_off`` / ``copper_sensitivity`` / ``sensitivity_loads_off`` /
+# ``sensitivity_per_rail``, set by apply_to_modules). Labels are
+# directive_label's ("U5", "U7#1"), upper-cased. The defaults solve every
+# load and compute a copper-sensitivity field per load, as FYPA always has.
+RUN_LOADS_OFF: frozenset[str] = frozenset()
+# Regulators (labels as above) whose output copper this run leaves out: each
+# is solved as a fixed load on its input rail instead, drawing what the loads
+# beyond it would (SolveSettings.regulators_lumped, see
+# _run_choice_exclusions). Empty solves every regulator's output.
+RUN_REGULATORS_LUMPED: frozenset[str] = frozenset()
+COPPER_SENSITIVITY: bool = True
+SENSITIVITY_LOADS_OFF: frozenset[str] = frozenset()
+SENSITIVITY_PER_RAIL: bool = False
+
 
 log = logging.getLogger(__name__)
 
@@ -219,7 +251,7 @@ log = logging.getLogger(__name__)
 # circuit (its resistance is absorbed). This eliminates the fragile two-net
 # topology that creates large ground-balancing currents in the solver when
 # the bridge resistance is tiny relative to the FEM matrix's natural scale.
-NET_MERGE_RESISTANCE_THRESHOLD_OHM: float = 0.9e-3  # 0.9 mΩ
+NET_MERGE_RESISTANCE_THRESHOLD_OHM: float = 0.6e-3  # 0.6 mΩ
 
 # An unmodelled bridge at or above this resistance is not an advisory: next to
 # copper measured in milliohms it carries a negligible share of the rail's
@@ -280,6 +312,11 @@ class SolveSettings:
     # coarse in plane interiors. Off by default - it helps boards with
     # large quiet copper but gives little benefit on via-stitched planes.
     adaptive_mesh: bool = False
+    # Micro-scale geometry: copper snaps to a 0.1 µm grid instead of 1 µm,
+    # and a terminal's equipotential patch reaches 0.1 µm past its pad
+    # instead of 5 µm. For thin-film resistors and heaters a few µm wide;
+    # PCB copper keeps the coarser defaults, which absorb more float noise.
+    micro_scale: bool = False
     # --- Coupled electro-thermal solve ---------------------------------
     # Off by default: with it off the solve is bit-identical to an
     # isothermal run. On, the solver iterates self-heating (copper gets
@@ -297,6 +334,53 @@ class SolveSettings:
     # faces) rather than shedding each triangle's heat on the spot. On by
     # default with the coupled solve; off reproduces the local model.
     thermal_spreading: bool = True
+    # --- This run's loads and copper sensitivity ------------------------
+    # Set by the Run chooser and Settings > Copper sensitivity, not the
+    # Properties tab. Part of the solve fingerprint like everything here, so
+    # a cached solve is only served for the same choice.
+    # Loads (SINK labels "U5", "U7#1") left out of this run: they draw no
+    # current. A rail left without a load is then left out as open-loop.
+    loads_off: tuple[str, ...] = ()
+    # Regulators (REGULATOR labels) whose output copper is left out: each
+    # becomes a fixed load on its input rail drawing gain x the current of
+    # the ticked loads beyond it (plus its quiescent current), and nothing
+    # beyond it is meshed. Lets a run solve just the supply rails.
+    regulators_lumped: tuple[str, ...] = ()
+    # Copper sensitivity (the Fixes tab's Copper ROI): compute it at all,
+    copper_sensitivity: bool = True
+    # not for these loads,
+    sensitivity_loads_off: tuple[str, ...] = ()
+    # and one shared field per rail (the net a load's + pin is on) instead of
+    # one per load - far fewer solves on a board with many loads per rail.
+    sensitivity_per_rail: bool = False
+    # The manual mesh fields belong to Standard. Keep them intact while
+    # trying a preset so switching back restores the user's exact setup.
+    quality: str = "standard"
+
+    def mesher_config(self):
+        """One policy for the CLI, Qt worker and subprocess solves."""
+        from pdnsolver.mesh import Mesher
+
+        if self.quality == "accurate":
+            return Mesher.Config(maximum_size=0.3)
+        if self.quality == "draft":
+            return Mesher.Config(
+                maximum_size=1.2, small_polygon_maximum_size=0.6,
+                width_refinement_factor=3.0,
+            )
+        if self.quality != "standard":
+            raise ValueError(f"Unknown solve quality {self.quality!r}")
+        return Mesher.Config(
+            minimum_angle=self.mesh_min_angle_deg,
+            maximum_size=self.mesh_max_size_mm,
+            variable_size_maximum_factor=3.0 if self.adaptive_mesh else 1.0,
+            # Only pours that would lose this many triangles are graded. On
+            # every other piece the two-pass mesher costs more than it saves
+            # (measured on six boards), so they are meshed as with the
+            # option off.
+            variable_density_min_saving=(
+                ADAPTIVE_MESH_MIN_SAVING if self.adaptive_mesh else 0),
+        )
 
     def thermal_config(self):
         """Build the solver's :class:`~pdnsolver.solver.ThermalConfig` from
@@ -358,6 +442,7 @@ class SolveSettings:
         import fypa.altium_geometry as _g
         _g.COPPER_CONDUCTIVITY_S_PER_MM = self.copper_conductivity_s_per_mm
         _g.LAYER_CONDUCTIVITY_S_PER_MM = self.layer_conductivity_s_per_mm
+        self.apply_geometry_tolerances()
         # Keep loader-side constants in sync. Functions that reference them
         # via the bare module-global name (e.g. _barrel_segment_resistance_ohm)
         # will pick the new values up automatically on the next call.
@@ -375,6 +460,29 @@ class SolveSettings:
         globals()["AREA_WEIGHTED_PIN_COUPLING"] = bool(
             self.area_weighted_pin_coupling
         )
+        globals()["RUN_LOADS_OFF"] = frozenset(
+            str(k).upper() for k in (self.loads_off or ()))
+        globals()["RUN_REGULATORS_LUMPED"] = frozenset(
+            str(k).upper() for k in (self.regulators_lumped or ()))
+        globals()["COPPER_SENSITIVITY"] = bool(self.copper_sensitivity)
+        globals()["SENSITIVITY_LOADS_OFF"] = frozenset(
+            str(k).upper() for k in (self.sensitivity_loads_off or ()))
+        globals()["SENSITIVITY_PER_RAIL"] = bool(self.sensitivity_per_rail)
+
+    def apply_geometry_tolerances(self) -> None:
+        """Set the copper snap grid and terminal reach for ``micro_scale``
+        (on: :data:`MICRO_SCALE_TOLERANCE_MM` for both; off: the PCB
+        defaults). Part of :meth:`apply_to_modules`; on its own it leaves
+        every physics constant alone."""
+        import fypa.altium_geometry as _g
+        import pdnsolver.solver as _pdn_solver
+        micro = bool(self.micro_scale)
+        _g._UNION_SNAP_GRID_MM = (
+            MICRO_SCALE_TOLERANCE_MM if micro
+            else _g.UNION_SNAP_GRID_MM_DEFAULT)
+        _pdn_solver._PAD_MEMBERSHIP_EPS_MM = (
+            MICRO_SCALE_TOLERANCE_MM if micro
+            else _pdn_solver.PAD_MEMBERSHIP_EPS_MM_DEFAULT)
 
     @classmethod
     def from_metadata(cls, metadata: dict | None) -> SolveSettings:
@@ -440,12 +548,17 @@ class SolveSettings:
                 phys["copper_temp_coefficient_per_c"]
             )
         mesher = metadata.get("mesher_config") or {}
-        if "minimum_angle_deg" in mesher:
-            s.mesh_min_angle_deg = float(mesher["minimum_angle_deg"])
-        if "maximum_size_mm" in mesher:
-            s.mesh_max_size_mm = float(mesher["maximum_size_mm"])
-        if "adaptive_mesh" in mesher:
-            s.adaptive_mesh = bool(mesher["adaptive_mesh"])
+        if mesher.get("quality") in ("draft", "accurate"):
+            s.quality = mesher["quality"]
+        manual = mesher if s.quality == "standard" else mesher.get("standard_mesh", {})
+        if "minimum_angle_deg" in manual:
+            s.mesh_min_angle_deg = float(manual["minimum_angle_deg"])
+        if "maximum_size_mm" in manual:
+            s.mesh_max_size_mm = float(manual["maximum_size_mm"])
+        if "adaptive_mesh" in manual:
+            s.adaptive_mesh = bool(manual["adaptive_mesh"])
+        if "micro_scale" in mesher:
+            s.micro_scale = bool(mesher["micro_scale"])
         thermal = metadata.get("thermal_config") or {}
         if "enabled" in thermal:
             s.electrothermal = bool(thermal["enabled"])
@@ -470,9 +583,8 @@ class LoadedProject:
     uses :func:`build_per_net_geometry_layers` directly off ``extracted``
     and never touches ``geometry``, so deferring the legacy all-nets-
     unioned per-layer build saves ~0.8 s on every solve. Quicklook PNGs,
-    :meth:`diagnostic_summary`, and the viewer's stackup-override path
-    still trigger the build through the property - they need the unioned
-    shapes for display.
+    and :meth:`diagnostic_summary` trigger the build through the property.
+    A copper thickness edit invalidates the legacy geometry lazily.
     """
 
     extracted: ExtractedProject
@@ -527,7 +639,7 @@ class LoadedProject:
         )
         # ``{"tracks": {index: original net}, ..., "planes": {layer_id: net}}``
         # for every primitive (and internal plane) the merge moved onto a
-        # canonical net. Lets the viewer's hover say "Net = +12V (HS_SNS)"
+        # canonical net. Lets the viewer's hover say "Net: HS_SNS → +12V"
         # over copper that only became +12V because of the merge.
         self.premerge_primitive_nets: dict[str, dict[int, int]] = (
             premerge_primitive_nets or {}
@@ -544,8 +656,7 @@ class LoadedProject:
         # Callers that only need is_solveable / the solve pipeline never
         # come through here. Timed at INFO: on a big board this union
         # runs for over a minute, and it is otherwise invisible - it is
-        # triggered lazily (diagnostic_summary / quicklook / stackup
-        # overrides), not from an explicitly-labelled pipeline stage.
+        # triggered lazily by diagnostic_summary or quicklook.
         log.debug(
             "LoadedProject.geometry: lazily building per-layer single-union "
             "geometry (first access)",
@@ -667,67 +778,89 @@ class LoadedProject:
         return "\n".join(lines)
 
 
+def solve_blocker_reasons(loaded) -> list[str]:
+    """Why ``loaded`` (editor directives already applied) has nothing the
+    solver can run, root cause first: no SOURCE at all, then each regulator
+    and rail that can carry no current and why. Empty when
+    :attr:`LoadedProject.is_solveable`."""
+    if not loaded.extracted.enabled_copper_layer_ids():
+        return ["The board has no enabled copper layers."]
+    directives = loaded.annotations.directives
+    excluded_idx, open_loop = _analyze_open_loop_rails(
+        directives, getattr(loaded.extracted, "nets", None) or [],
+        loaded.extracted)
+    if any(i not in excluded_idx
+           and type(d).__name__ in {"SourceSpec", "RegulatorSpec"}
+           for i, d in enumerate(directives)):
+        return []
+    reasons: list[str] = []
+    kinds = {type(d).__name__ for d in directives}
+    if "SourceSpec" not in kinds:
+        # The root cause behind every open-loop line that follows: power
+        # enters a board through a SOURCE, directly or via regulators.
+        if "RegulatorSpec" in kinds or "SinkSpec" in kinds:
+            reasons.append(
+                "There is no SOURCE anywhere on the design: power has to "
+                "enter the board through a SOURCE (a connector or supply "
+                "pin), directly or through regulators.")
+        else:
+            reasons.append("There is no SOURCE, REGULATOR or SINK yet.")
+    # A regulator with no supply strands the rails it feeds: say so first -
+    # after a source left out for its ideal return, which strands both.
+    reasons.extend(sorted(open_loop, key=lambda m: (
+        0 if m.startswith(("Source ", "A source marker")) else
+        1 if m.startswith("Regulator ") else 2)))
+    if not reasons:
+        reasons.append("No rail has both a supply and a load.")
+    return reasons
+
+
 def format_solve_blockers(
     loaded: LoadedProject,
     *,
+    editor_warnings: list[str] | tuple[str, ...] = (),
     max_errors: int = 15,
-    max_warnings: int = 3,
+    max_reasons: int = 12,
 ) -> str:
     """Compact, actionable summary for solve-failure dialogs.
 
-    Lists annotation errors (and a few warnings) without the full geometry
-    dump from :meth:`LoadedProject.diagnostic_summary`.
+    Leads with why nothing can be solved (:func:`solve_blocker_reasons`),
+    then the setup rows the solve left out (the "skipped" ones among
+    ``editor_warnings``, from
+    :func:`fypa.editor_directives.apply_editor_directives`), then annotation
+    errors. The design's load notes (auto-bridges, 0R links, ...) are
+    counted, not listed: they are on the Messages tab and are rarely why a
+    solve can't run.
     """
     from fypa.cli import _LOG_FILE
 
+    def section(title: str, entries: list[str], limit: int) -> None:
+        if not entries:
+            return
+        lines.append(title)
+        for e in entries[:limit]:
+            lines.append(f"  • {e}")
+        if len(entries) > limit:
+            lines.append(f"  … and {len(entries) - limit} more")
+        lines.append("")
+
     lines = ["Project is not solveable.", ""]
-    errors = list(loaded.annotations.errors)
-    if errors:
-        lines.append("Annotation errors:")
-        for err in errors[:max_errors]:
-            lines.append(f"  • {err}")
-        if len(errors) > max_errors:
-            lines.append(f"  … and {len(errors) - max_errors} more")
+    section("Why nothing can be solved:", solve_blocker_reasons(loaded),
+            max_reasons)
+    # Only the rows the solve dropped; side notes (an SMPS gain estimate,
+    # say) don't explain a refusal.
+    section("Setup rows the solve left out:",
+            [str(w) for w in editor_warnings
+             if w and "skipped" in str(w).lower()], max_reasons)
+    section("Annotation errors (these directives were left out):",
+            list(loaded.annotations.errors), max_errors)
+    n_notes = len(loaded.annotations.warnings)
+    if n_notes:
+        lines.append(
+            f"{n_notes} other note{'s' if n_notes != 1 else ''} from loading "
+            "the design (auto-bridges, 0 Ω links and the like) are on the "
+            "Messages tab.")
         lines.append("")
-
-    warnings = list(loaded.annotations.warnings)
-    if warnings:
-        lines.append("Warnings:")
-        for warn in warnings[:max_warnings]:
-            lines.append(f"  • {warn}")
-        if len(warnings) > max_warnings:
-            lines.append(f"  … and {len(warnings) - max_warnings} more")
-        lines.append("")
-
-    reasons: list[str] = []
-    if not loaded.extracted.enabled_copper_layer_ids():
-        reasons.append("no enabled copper layers")
-    directives = loaded.annotations.directives
-    has_source = any(
-        type(d).__name__ in {"SourceSpec", "RegulatorSpec"}
-        for d in directives
-    )
-    if not has_source:
-        reasons.append("no SOURCE or REGULATOR directive")
-    else:
-        # A source exists but may be open-loop (no sink on its rail): report
-        # that distinctly rather than the misleading "no SOURCE".
-        excluded_idx, _ = _analyze_open_loop_rails(
-            directives, loaded.extracted.nets)
-        closed_source = any(
-            i not in excluded_idx
-            and type(d).__name__ in {"SourceSpec", "RegulatorSpec"}
-            for i, d in enumerate(directives)
-        )
-        if not closed_source:
-            reasons.append(
-                "every SOURCE/REGULATOR rail is open-loop (no SINK to draw "
-                "current) - add a SINK on the driven rail"
-            )
-    if reasons:
-        lines.append("Other blockers: " + "; ".join(reasons) + ".")
-        lines.append("")
-
     lines.append(f"Full diagnostic log: {_LOG_FILE}")
     return "\n".join(lines)
 
@@ -754,6 +887,25 @@ def clone_loaded_for_edit(loaded: LoadedProject) -> LoadedProject:
         getattr(loaded.annotations, "connectivity_breaks", [])
     )
     return replace_loaded(loaded, annotations=new_annotations)
+
+
+def scaled_current_sinks(loaded: LoadedProject, factor: float) -> tuple[LoadedProject, int]:
+    """Create an independent operating point, changing only active SINK currents."""
+    if not math.isfinite(factor) or factor < 0:
+        raise ValueError("Use a nonnegative finite load factor.")
+    edited = clone_loaded_for_edit(loaded)
+    count = 0
+    for i, sink in enumerate(edited.annotations.directives):
+        if not isinstance(sink, SinkSpec) or sink.solve_excluded:
+            continue
+        current = sink.current * factor
+        if not math.isfinite(current):
+            raise ValueError("Scaled current must be finite.")
+        edited.annotations.directives[i] = dataclasses.replace(sink, current=current)
+        count += 1
+    if not count:
+        raise ValueError("No active SINK currents to scale.")
+    return edited, count
 
 
 _UNSET = object()
@@ -1010,6 +1162,24 @@ def directive_label(d) -> str:
     return d.designator if ch_idx is None else f"{d.designator}#{ch_idx}"
 
 
+def _sink_rail_name(d, nets) -> str:
+    """The rail a SINK's copper-sensitivity field is shared on, per rail:
+    the net its + terminal's pins are on (the first, if several) - or its -
+    terminal's, when the + side is ground (a load on a negative rail)."""
+    from fypa.topology.net_aliases import is_gnd_alias
+
+    def first(term) -> str | None:
+        for pin in getattr(term, "pins", ()) or ():
+            idx = getattr(pin, "net_index", NO_NET)
+            if idx != NO_NET and 0 <= idx < len(nets):
+                return str(nets[idx].name)
+        return None
+    p = first(getattr(d, "p", None))
+    if p and is_gnd_alias(p):
+        return first(getattr(d, "n", None)) or p
+    return p or "?"
+
+
 def _directive_to_network(
     d: DirectiveSpec,
     layer_by_layer_and_net: dict[tuple[int, int], _pp.Layer],
@@ -1206,6 +1376,7 @@ def _directive_to_network(
             voltage=d.voltage, gain=d.gain,
             input_gain=regulator_input_gain(d),
             switch_legs=tuple(switch_leg_nodes),
+            share=float(getattr(d, "phase_share", 1.0) or 1.0),
             sense_p=sense_p, sense_n=sense_n,
         )
         # The cut part's own series resistance (inductor DCR, or RDSon for a
@@ -1480,6 +1651,84 @@ class _ViaSite:
     kind: str = "through"
 
 
+_NetPieces = dict[int, list[tuple[int, int, shapely.geometry.Polygon]]]
+
+
+def _copper_pieces_by_net(layers: dict[tuple[int, int], _pp.Layer]) -> _NetPieces:
+    """Index (layer, piece number, polygon) in the solver's layer order."""
+    pieces: _NetPieces = {}
+    for (lid, net), layer in layers.items():
+        if layer.geoms:
+            group = pieces.setdefault(net, [])
+            group.extend((lid, i, piece) for i, piece in enumerate(layer.geoms))
+    return pieces
+
+
+@dataclass(slots=True)
+class _ViaContacts:
+    points: np.ndarray
+    regions: np.ndarray
+    landed: list[list[int] | None]
+    missing: int
+    outside: int
+    # Per-net (piece index, global site index) pairs, before span filtering.
+    piece_hits: dict[int, tuple[np.ndarray, np.ndarray]]
+
+
+def _via_site_contacts(sites: list[_ViaSite], pieces_by_net: _NetPieces) -> _ViaContacts:
+    """Query each copper piece once for coupling and connectivity checks.
+
+    Index the points on each net and query with its polygons. This prepares
+    each large outline once for the whole batch. A point on an edge counts.
+    The electrical network uses exact coordinates in the physical span.
+    The connectivity diagnostic separately deduplicates XYs to a micron.
+    """
+    by_net: dict[int, list[int]] = {}
+    for i, site in enumerate(sites):
+        if site.net_index != NO_NET:
+            by_net.setdefault(site.net_index, []).append(i)
+    xy = np.asarray([(s.x_mm, s.y_mm) for s in sites], dtype=np.float64)
+    points = shapely.points(xy.reshape(-1, 2))
+    landed: list[list[int] | None] = [None] * len(sites)
+    piece_hits: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    missing = outside = 0
+    for net, members in by_net.items():
+        pieces = pieces_by_net.get(net)
+        if not pieces:
+            missing += len(members)
+            continue
+        tree = shapely.strtree.STRtree(points[members])
+        pi, cols = tree.query([p for _, _, p in pieces], predicate="intersects")
+        piece_hits[net] = (pi, np.asarray(members)[cols])
+        # A via may touch several pieces on a single layer. Test each piece
+        # independently so even overlapping outlines count as one contact.
+        row = {lid: i for i, lid in enumerate(dict.fromkeys(lid for lid, _, _ in pieces))}
+        piece_rows = np.fromiter((row[lid] for lid, _, _ in pieces),
+                                 dtype=np.intp, count=len(pieces))
+        hits = np.zeros((len(row), len(members)), dtype=bool)
+        hits[piece_rows[pi], cols] = True
+        by_layer = dict(zip(row, hits, strict=True))
+        for col, i in enumerate(members):
+            span = sites[i].span
+            lids = [lid for lid in span if lid in by_layer and by_layer[lid][col]]
+            if len(lids) >= 2:
+                landed[i] = lids
+            elif any(lid in by_layer for lid in span):
+                outside += 1
+            else:
+                missing += 1
+
+    # Only reached sites need drill patches. Reuse the exact Point objects
+    # already used for coverage. A missing drill keeps the point contact.
+    regions = np.full(len(sites), None, dtype=object)
+    drilled = [i for i, lids in enumerate(landed)
+               if lids is not None and sites[i].drill_diameter_mm > 0.0]
+    if drilled:
+        radii = np.asarray([0.5 * sites[i].drill_diameter_mm for i in drilled])
+        regions[drilled] = shapely.buffer(points[drilled], radii, quad_segs=8)
+    return _ViaContacts(points, regions, landed, missing, outside, piece_hits)
+
+
 def _coupling_networks(
     sites: list[_ViaSite],
     layer_by_layer_and_net: dict[tuple[int, int], _pp.Layer],
@@ -1487,6 +1736,8 @@ def _coupling_networks(
     plating_thickness_mm: float | None = None,
     conductive_fill_resistivity_ohm_mm: float | None = None,
     conductive_fill_mode: str | None = None,
+    *,
+    site_contacts: _ViaContacts | None = None,
 ) -> tuple[list[_pp.Network], list[dict]]:
     """Build small-Resistor networks coupling adjacent enabled copper layers
     at each through-hole / via location.
@@ -1516,12 +1767,6 @@ def _coupling_networks(
     if conductive_fill_mode is None:
         conductive_fill_mode = CONDUCTIVE_FILL_MODE
     networks: list[_pp.Network] = []
-    # Sites bucketed by net - the unit the coverage batch works over.
-    _sites_by_net: dict[int, list] = {}
-    for _st in sites:
-        if _st.net_index != NO_NET:
-            _sites_by_net.setdefault(_st.net_index, []).append(_st)
-
     segment_records: list[dict] = []
     skipped_unknown_net = 0
     # Hops that fell back to the fixed resistance instead of the
@@ -1529,86 +1774,16 @@ def _coupling_networks(
     fallback_hops = 0
     fallback_no_drill = 0
     fallback_no_z = 0
-    skipped_missing_layer = 0
-    skipped_xy_outside_copper = 0
-
-    # Coverage test, batched per (layer, net). Every via/PTH on a net probes
-    # the same handful of (layer, net) MultiPolygons with `covers`; done one
-    # point at a time that is 10⁵-10⁶ Python→GEOS round trips on a stitched
-    # board, even with a prepared geometry making each one O(log n).
-    #
-    # Instead, the first probe against a (layer, net) tests EVERY site on that
-    # net at once with a single vectorised ``shapely.covers`` call, and the
-    # result is memoised as a boolean array. ``covers`` is the same predicate
-    # as before - boundary included, which matters because a via whose centre
-    # sits exactly on the edge of a pad must still count - so the answer is
-    # identical, just computed in one C pass instead of thousands.
-    _site_index_by_net: dict[int, dict[int, int]] = {}
-    _site_points_by_net: dict[int, np.ndarray] = {}
-    for _net, _members in _sites_by_net.items():
-        _site_index_by_net[_net] = {id(st): i for i, st in enumerate(_members)}
-        _site_points_by_net[_net] = shapely.points(
-            np.fromiter((st.x_mm for st in _members), dtype=np.float64,
-                        count=len(_members)),
-            np.fromiter((st.y_mm for st in _members), dtype=np.float64,
-                        count=len(_members)),
-        )
-
-    _covers_cache: dict[tuple[int, int], np.ndarray] = {}
-
-    def _covers(key: tuple[int, int], layer, site) -> bool:
-        hits = _covers_cache.get(key)
-        if hits is None:
-            pts = _site_points_by_net.get(key[1])
-            if pts is None or pts.size == 0:
-                hits = np.zeros(0, dtype=bool)
-            else:
-                hits = np.asarray(
-                    shapely.covers(layer.shape, pts), dtype=bool,
-                )
-            _covers_cache[key] = hits
-        pos = _site_index_by_net[key[1]].get(id(site))
-        return bool(hits[pos]) if pos is not None else False
-
-    for site in sites:
+    if site_contacts is None:
+        site_contacts = _via_site_contacts(sites, _copper_pieces_by_net(layer_by_layer_and_net))
+    skipped_missing_layer = site_contacts.missing
+    skipped_xy_outside_copper = site_contacts.outside
+    for site, pt, drill_region, layers_for_net in zip(
+            sites, site_contacts.points, site_contacts.regions, site_contacts.landed, strict=True):
         if site.net_index == NO_NET:
             skipped_unknown_net += 1
             continue
-        pt = shapely.geometry.Point(site.x_mm, site.y_mm)
-        # ``pt`` is still needed below for the Connection geometry; the
-        # coverage test itself goes through the batched path.
-        # Only chain the via through layers where the net's copper
-        # actually covers the via's (x, y). Checking "net has copper
-        # SOMEWHERE on this layer" isn't enough: a through-hole via
-        # whose rail net also has copper on (say) 6 inner layers far
-        # from the via gets a phantom segment per inner layer. padne
-        # creates a Steiner point at the via xy on each of those
-        # layers - outside their actual copper - and the FEM
-        # interpolates a neighbour voltage there, opening a fake
-        # current path through the via. A test-point via with one
-        # real endpoint then reports a non-zero (and entirely
-        # fictional) current. ``covers`` includes the boundary so
-        # vias whose centre sits on the edge of a pad still count.
-        layers_for_net = [
-            lid for lid in site.span
-            if (L := layer_by_layer_and_net.get((lid, site.net_index))) is not None
-            and not L.shape.is_empty
-            and _covers((lid, site.net_index), L, site)
-        ]
-        if len(layers_for_net) < 2:
-            # Either the net has copper on <2 layers in the span at
-            # all, or - more usefully - the via xy isn't inside the
-            # net's copper on enough of those layers to bridge them.
-            has_copper_anywhere = False
-            for lid in site.span:
-                L_any = layer_by_layer_and_net.get((lid, site.net_index))
-                if L_any is not None and not L_any.shape.is_empty:
-                    has_copper_anywhere = True
-                    break
-            if has_copper_anywhere:
-                skipped_xy_outside_copper += 1
-            else:
-                skipped_missing_layer += 1
+        if layers_for_net is None:
             continue
         is_conductive_fill = _resolve_conductive_fill(
             site.ipc4761_via_type, site.fill_material, conductive_fill_mode,
@@ -1622,10 +1797,6 @@ def _coupling_networks(
         # spurious log-singular spreading resistance (~+80% on a 0.3 mm via
         # into a plane) that grows as the mesh is refined. No drill size →
         # keep the point contact (the hop is on the fallback R anyway).
-        drill_region = (
-            pt.buffer(0.5 * site.drill_diameter_mm, quad_segs=8)
-            if site.drill_diameter_mm > 0.0 else None
-        )
         plating_mm = (plating_override if plating_override is not None
                       else _plating_for_kind(site.kind))
         for lid_a, lid_b in zip(layers_for_net, layers_for_net[1:]):
@@ -1762,65 +1933,58 @@ def _build_stub_record(piece, layer_id: int, net_name: str) -> dict | None:
 
     Returns ``None`` for degenerate pieces (no exterior or <3 vertices).
     """
-    import numpy as np
-    exterior = getattr(piece, "exterior", None)
-    if exterior is None or exterior.is_empty:
+    if not isinstance(piece, shapely.geometry.Polygon) or piece.is_empty:
         return None
-    ext_coords = list(exterior.coords)
-    if len(ext_coords) >= 2 and ext_coords[0] == ext_coords[-1]:
-        ext_coords = ext_coords[:-1]
-    if len(ext_coords) < 3:
+    # GEOS LinearRings are closed. Leave out the repeated last vertex so
+    # Triangle sees one segment per vertex, including each closing edge.
+    rings = shapely.get_rings(piece)
+    lengths = shapely.get_num_coordinates(rings)
+    if not len(lengths) or lengths[0] < 4:
         return None
-    ext_arr = np.asarray(ext_coords, dtype=np.float32)
-
-    holes_arr: list = []
-    hole_rings_for_tri: list[list[tuple[float, float]]] = []
-    for hole in getattr(piece, "interiors", []):
-        if hole.is_empty:
-            continue
-        h_coords = list(hole.coords)
-        if len(h_coords) >= 2 and h_coords[0] == h_coords[-1]:
-            h_coords = h_coords[:-1]
-        if len(h_coords) < 3:
-            continue
-        holes_arr.append(np.asarray(h_coords, dtype=np.float32))
-        hole_rings_for_tri.append([(float(x), float(y)) for x, y in h_coords])
-
+    coords = shapely.get_coordinates(rings)
+    parts = []
+    start = 0
+    for end in np.cumsum(lengths).tolist():
+        if end - start >= 4:
+            parts.append(coords[start:end - 1])
+        start = end
     record: dict = {
         "layer_id": int(layer_id),
         "net": net_name,
-        "exterior": ext_arr,
-        "holes": holes_arr,
+        "exterior": parts[0].astype(np.float32),
+        "holes": [ring.astype(np.float32) for ring in parts[1:]],
     }
 
-    # Pre-triangulate via the triangle library. Same algorithm and switches
-    # the viewer used to call lazily on first open - running it at solve
-    # time means the cached pickle includes the fill geometry and the
-    # viewer just uploads a numpy buffer to the GPU.
+    # Keep double precision until after triangulation, just as the FEM does.
     try:
         import triangle as _tri
-        verts: list[tuple[float, float]] = [(float(x), float(y))
-                                            for x, y in ext_coords]
-        segs: list[tuple[int, int]] = [(i, (i + 1) % len(ext_coords))
-                                       for i in range(len(ext_coords))]
-        hole_markers: list[tuple[float, float]] = []
-        for h_ring in hole_rings_for_tri:
-            base = len(verts)
-            verts.extend(h_ring)
-            n = len(h_ring)
-            for i in range(n):
-                segs.append((base + i, base + (i + 1) % n))
+        verts = np.concatenate(parts) if len(parts) > 1 else parts[0]
+        segs = np.empty((len(verts), 2), dtype=np.int32)
+        segs[:, 0] = np.arange(len(verts))
+        segs[:, 1] = segs[:, 0] + 1
+        start = 0
+        for ring in parts:
+            end = start + len(ring)
+            segs[end - 1, 1] = start
+            start = end
+        tri_input = {"vertices": verts, "segments": segs}
+        if len(parts) > 1:
+            holes = rings[1:][lengths[1:] >= 4]
             try:
-                hp = shapely.geometry.Polygon(h_ring).representative_point()
-                hole_markers.append((float(hp.x), float(hp.y)))
-            except Exception as exc:
-                # Couldn't synthesise a hole marker - leave it; Triangle
-                # will mesh the hole as solid, the viewer renders it.
-                log.debug("stub hole-marker synthesis failed (net %s, layer "
-                          "%s): %s", net_name, layer_id, exc)
-        tri_input: dict = {"vertices": verts, "segments": segs}
-        if hole_markers:
-            tri_input["holes"] = hole_markers
+                points = shapely.point_on_surface(shapely.polygons(holes))
+                tri_input["holes"] = shapely.get_coordinates(points)
+            except Exception:
+                # Isolate bad holes. Preserve the other markers if one fails.
+                markers = []
+                for ring in parts[1:]:
+                    try:
+                        hp = shapely.geometry.Polygon(ring).representative_point()
+                        markers.append((float(hp.x), float(hp.y)))
+                    except Exception as exc:
+                        log.debug("stub hole-marker synthesis failed (net %s, layer "
+                                  "%s): %s", net_name, layer_id, exc)
+                if markers:
+                    tri_input["holes"] = markers
         out = _tri.triangulate(tri_input, "pQ")
         v_arr = np.asarray(out.get("vertices", []), dtype=np.float32)
         t_arr = np.asarray(out.get("triangles", []), dtype=np.int32)
@@ -1857,6 +2021,8 @@ def _primitive_visible_layer_ids(
 def _build_all_copper_records(
     per_net_layers: list[GeometryLayer] | None,
     net_name_fn,
+    *,
+    remember: bool = False,
 ) -> list[dict]:
     """Pack per-(layer, net) copper polygon rings for the Overlays
     control's per-layer "all copper" view.
@@ -1865,65 +2031,47 @@ def _build_all_copper_records(
     as :func:`_build_stub_record`)."""
     if not per_net_layers:
         return []
-    return _build_all_copper_records_vectorised(per_net_layers, net_name_fn)
+    return _build_all_copper_records_vectorised(
+        per_net_layers, net_name_fn, remember=remember)
 
 
-def _build_all_copper_records_vectorised(per_net_layers, net_name_fn) -> list[dict]:
+def _build_all_copper_records_vectorised(
+    per_net_layers, net_name_fn, *, remember: bool = False,
+) -> list[dict]:
     """:func:`_build_all_copper_records` with every polygon and ring of every
-    layer unpacked in three bulk shapely calls instead of ~10 Python-level
-    shapely calls per polygon (~190k polygons on a 16-layer, 81k-bucket board).
+    layer unpacked in bulk instead of ~10 Python-level Shapely calls
+    per polygon (~190k polygons on a 16-layer, 81k-bucket board).
     Same records, same order, same float32 arrays: per layer, each polygon's
     exterior then its non-empty interiors with ≥2 points; a polygon whose
     exterior is empty or shorter than 2 points is skipped with its holes."""
     import numpy as np
 
-    kept = [gl for gl in per_net_layers
-            if gl.shape is not None and not gl.shape.is_empty]
-    if not kept:
-        return []
-    parts, part_layer = shapely.get_parts(
-        np.array([gl.shape for gl in kept], dtype=object), return_index=True)
-    # get_rings yields each polygon's exterior first, then its interiors.
-    rings, ring_part = shapely.get_rings(parts, return_index=True)
-    coords, coord_ring = shapely.get_coordinates(rings, return_index=True)
-    coords = coords.astype(np.float32)
-    ring_start = np.searchsorted(coord_ring, np.arange(len(rings)), "left")
-    ring_end = np.searchsorted(coord_ring, np.arange(len(rings)), "right")
-    # Index of each part's first ring (its exterior); -1 for parts with none
-    # (an empty polygon contributes no rings).
-    first_ring = np.full(len(parts), -1, dtype=np.int64)
-    if len(rings):
-        is_first = np.ones(len(rings), dtype=bool)
-        is_first[1:] = ring_part[1:] != ring_part[:-1]
-        first_ring[ring_part[is_first]] = np.nonzero(is_first)[0]
+    shapes = np.asarray([gl.shape for gl in per_net_layers], dtype=object)
+    coords, ends, ring_parts, ring_layers = copper_rings(shapes, remember=remember)
 
     out: list[dict] = []
-    ring_polys_by_layer: dict[int, list[dict]] = {}
-    for p in range(len(parts)):
-        r0 = first_ring[p]
-        if r0 < 0:
+    current_layer = previous_part = -1
+    polygon = None
+    start = 0
+    # get_rings yields each polygon's exterior first, then its interiors.
+    for end, part, li in zip(ends, ring_parts, ring_layers):
+        ring = coords[start:end] if end - start >= 2 else None
+        start = end
+        if part == previous_part:
+            if polygon is not None and ring is not None:
+                polygon["holes"].append(ring)
             continue
-        n_ext = ring_end[r0] - ring_start[r0]
-        if n_ext < 2:
+        previous_part = part
+        if ring is None:
+            polygon = None
             continue
-        holes_arr = []
-        r = r0 + 1
-        while r < len(rings) and ring_part[r] == p:
-            if ring_end[r] - ring_start[r] >= 2:
-                holes_arr.append(coords[ring_start[r]:ring_end[r]])
-            r += 1
-        ring_polys_by_layer.setdefault(int(part_layer[p]), []).append(
-            {"exterior": coords[ring_start[r0]:ring_end[r0]],
-             "holes": holes_arr})
-    for li, gl in enumerate(kept):
-        ring_polys = ring_polys_by_layer.get(li)
-        if not ring_polys:
-            continue
-        out.append({
-            "layer_id": int(gl.layer_id),
-            "net": net_name_fn(gl.net_index),
-            "polygons": ring_polys,
-        })
+        if li != current_layer:
+            current_layer = li
+            gl = per_net_layers[li]
+            out.append({"layer_id": int(gl.layer_id),
+                        "net": net_name_fn(gl.net_index), "polygons": []})
+        polygon = {"exterior": ring, "holes": []}
+        out[-1]["polygons"].append(polygon)
     return out
 
 
@@ -2380,52 +2528,6 @@ def _build_overlay_records(proj: ExtractedProject, net_name_fn) -> dict:
     }
 
 
-def _build_bodies3d(proj: ExtractedProject, skip_designators) -> dict | None:
-    """The component 3D bodies for the viewer's 3D view, or ``None`` when the
-    design has none.
-
-    ``meshes`` is a list of :mod:`fypa.models3d` mesh dicts; instance ``i``
-    draws ``meshes[mesh[i]]`` placed by the 4x4 ``matrix[i]`` on the bottom
-    side where ``bottom[i]``. The simple bodies (extruded outlines,
-    cylinders) are merged into one mesh per board side. Parts in
-    ``skip_designators`` (not fitted) are left out."""
-    from fypa import models3d
-    from fypa.altium_geometry import _shape_based_outline_points
-
-    skip = {str(d).strip().upper() for d in (skip_designators or ())}
-    # getattr: a design-info pickle from before these fields has no such slot.
-    bodies = getattr(proj, "bodies3d", ())
-    meshes = list(getattr(proj, "models3d", ()))
-    mesh_ids: list[int] = []
-    bottoms: list[bool] = []
-    matrices: list = []
-    simple: dict[bool, list[dict]] = {False: [], True: []}
-    for b in bodies:
-        if b.designator.strip().upper() in skip:
-            continue
-        if b.mesh >= 0:
-            mesh_ids.append(b.mesh)
-            bottoms.append(b.bottom)
-            matrices.append(np.asarray(b.matrix, np.float32).reshape(4, 4))
-        else:
-            simple[b.bottom].append(models3d.extrude_ring(
-                _shape_based_outline_points(b.outline),
-                b.z0_mm, b.z1_mm, b.rgb))
-    for bottom, parts in simple.items():
-        merged = models3d.merge_meshes(parts)
-        if len(merged["idx"]):
-            mesh_ids.append(len(meshes))
-            bottoms.append(bottom)
-            matrices.append(np.eye(4, dtype=np.float32))
-            meshes.append(merged)
-    if not mesh_ids:
-        return None
-    return {"meshes": meshes,
-            "mesh": np.asarray(mesh_ids, np.int32),
-            "bottom": np.asarray(bottoms, bool),
-            "matrix": np.stack(matrices)}
-
-
 def _slot_record_fields(pad) -> dict:
     """Non-round-drill fields for a viewer metadata record (NPTH / PTH dict).
 
@@ -2640,7 +2742,10 @@ def _replace_regulator_gains(
                 gain = new_gains[key]
                 legs = d.switch_path_legs
                 if legs and d.smps_topology:
-                    ls_in, ls_out = _compute_ls_coeffs(d.smps_topology, gain)
+                    # Each phase of a multi-phase stage carries its share.
+                    ls_in, ls_out = (
+                        c * d.phase_share
+                        for c in _compute_ls_coeffs(d.smps_topology, gain))
                     # A freewheel leg's coefficient is set by the duty cycle
                     # the file states, not by the gain.
                     legs = tuple(
@@ -2650,6 +2755,13 @@ def _replace_regulator_gains(
                         ) if leg.kind in ("ls_in", "ls_out") else leg
                         for leg in legs
                     )
+                # A multi-phase editor regulator's other phases draw their
+                # input as legs: gain x share each, so they move with it.
+                legs = tuple(
+                    dataclasses.replace(leg, coeff=gain * d.phase_share)
+                    if leg.kind == "phase_in" else leg
+                    for leg in legs
+                )
                 d = dataclasses.replace(d, gain=gain, switch_path_legs=legs)
         updated.append(d)
     loaded.annotations.directives = updated
@@ -2759,17 +2871,25 @@ def _report_open_diodes(loaded: LoadedProject, names: list[str]) -> None:
 
 
 def build_board_thermal_model(loaded, problem, per_net_layers,
-                              heat_transfer_w_per_m2k: float):
+                              heat_transfer_w_per_m2k: float, *,
+                              reuse: list | None = None):
     """The layered board thermal model (:mod:`pdnsolver.thermal`) for the
     coupled electro-thermal solve: every enabled copper layer top to bottom
     with every net's copper on it, the laminate between them from the
     stackup, every plated barrel (any net) at its type's plating, and
     convection from both faces. Returns ``None`` - and the solve keeps the
     local model - when the board cannot be modelled (no copper, a stackup
-    without thicknesses), saying why."""
+    without thicknesses), saying why.
+
+    With ``reuse`` (a list), the model kept from the previous solve is
+    borrowed when it was built from the same copper geometries, stackup,
+    outline, barrels and coefficient, and a ticket is appended for
+    :func:`pdnsolver.thermal.return_board`. The caller then hands the board
+    back with that ticket, or closes it."""
     import shapely
     from pdnsolver import thermal as _th
 
+    board = None
     try:
         proj = loaded.extracted
         enabled = proj.enabled_copper_layer_ids()
@@ -2821,8 +2941,24 @@ def build_board_thermal_model(loaded, problem, per_net_layers,
                     else math.pi * (d * t - t * t))
             vias.append(_th.ThermalVia(site.x_mm, site.y_mm, min(top, bottom),
                                        max(top, bottom), area))
-        board = _th.build_thermal_board(
-            outline, layers, vias, heat_transfer_w_per_m2k)
+        if reuse is not None:
+            parts = [g for lid in enabled for g in copper_by_layer[lid]]
+            key = (
+                shapely.to_wkb(outline), float(heat_transfer_w_per_m2k),
+                tuple((len(copper_by_layer[lid]),
+                       float(by_id[lid].copper_thickness_mm),
+                       float(by_id[lid].dielectric_thickness_mm))
+                      for lid in enabled),
+                tuple((v.x_mm, v.y_mm, v.top, v.bottom, v.copper_area_mm2)
+                      for v in vias),
+            )
+            board, generation = _th.take_board(key, parts)
+            reuse.append((key, parts, generation))
+            if board is not None:
+                log.info("Reusing the board thermal model of the previous solve")
+        if board is None:
+            board = _th.build_thermal_board(
+                outline, layers, vias, heat_transfer_w_per_m2k)
         board.problem_layer_map = [
             pos.get(name_to_lid.get(lay.name), -1)
             if name_to_lid.get(lay.name) is not None else -1
@@ -2830,6 +2966,8 @@ def build_board_thermal_model(loaded, problem, per_net_layers,
         ]
         return board
     except Exception as exc:     # never let the thermal model sink a solve
+        if board is not None:
+            board.close()  # a borrowed model is not handed back half used
         log.warning("Board thermal model could not be built (%s); using the "
                     "local thermal model.", exc, exc_info=True)
         return None
@@ -2843,6 +2981,7 @@ def solve_problem_adaptive(
     stage_callback=None,
     thermal_config=None,
     per_net_layers=None,
+    report_only: bool = False,
 ) -> tuple[object, _pp.Problem, list[dict],
            dict[tuple[int, int], list], list[GeometryLayer], dict]:
     """Build, solve, and optionally iterate SMPS regulator gains.
@@ -2851,18 +2990,32 @@ def solve_problem_adaptive(
     thermal model's factorisation (MKL memory) once every solve is done.
 
     ``per_net_layers`` (optional) is the prebuilt per-net copper - see
-    :func:`build_problem`."""
+    :func:`build_problem`. The JSON-only check can omit sensitivity fields
+    and display geometry. Heat spreading still uses the entire board."""
     boards: list = []
+    if not getattr(thermal_config, "enabled", False):
+        # Electro-thermal is off: a board model kept from an earlier solve
+        # (its factor can be gigabytes) has no further use.
+        import sys
+        kept = sys.modules.get("pdnsolver.thermal")
+        if kept is not None:
+            kept.free_board_cache()
     try:
         return _solve_problem_adaptive_impl(
             loaded, mesher_config,
             adaptive_regulator_gain=adaptive_regulator_gain,
             stage_callback=stage_callback, thermal_config=thermal_config,
-            per_net_layers=per_net_layers,
+            per_net_layers=per_net_layers, report_only=report_only,
             _boards=boards)
     finally:
-        for b in boards:
-            b.close()
+        # Keep the model for the next solve of this design when memory
+        # allows, and free its factorisation otherwise.
+        from pdnsolver import solver as _pdn_solver
+        from pdnsolver import thermal as _th
+        for board, ticket in boards:
+            if ticket is None or not _th.return_board(
+                    *ticket[:2], board, ticket[2], _pdn_solver._available_memory):
+                board.close()
 
 
 def _solve_problem_adaptive_impl(
@@ -2874,6 +3027,7 @@ def _solve_problem_adaptive_impl(
     thermal_config=None,
     per_net_layers=None,
     _boards: list | None = None,
+    report_only: bool = False,
 ):
     """Build, solve, and optionally iterate SMPS regulator gains.
 
@@ -2912,6 +3066,12 @@ def _solve_problem_adaptive_impl(
     # Kept under its own name: ``per_net_layers`` is rebound below to what
     # build_problem hands back, and a rebuild further down needs the input.
     prebuilt = per_net_layers
+    if report_only and prebuilt is None and not getattr(thermal_config, "enabled", False):
+        # Only the connected electrical model is sampled by the JSON report.
+        # Keep the normal active-net filter, ordering, snap grid and repair.
+        active = _collect_active_nets(loaded.annotations.directives, loaded.extracted)
+        prebuilt, _ = build_per_net_geometry_layers_split(
+            loaded.extracted, active, include_inactive=False)
     problem, via_segment_records, stub_pieces_by_pair, per_net_layers = (
         build_problem(loaded, prebuilt)
     )
@@ -2920,19 +3080,25 @@ def _solve_problem_adaptive_impl(
             and getattr(thermal_config, "board", None) is None):
         if stage_callback is not None:
             stage_callback("Building the board thermal model…")
+        tickets: list = []
         board = build_board_thermal_model(
             loaded, problem, per_net_layers,
-            float(thermal_config.heat_transfer_w_per_m2k))
+            float(thermal_config.heat_transfer_w_per_m2k),
+            reuse=tickets if _boards is not None else None)
         if board is not None:
             if _boards is not None:
-                _boards.append(board)
+                _boards.append((board, tickets[0] if tickets else None))
             thermal_config = dataclasses.replace(thermal_config, board=board)
 
-    def _solve_once(msg: str):
+    def _solve_once(msg: str, fields: bool = True):
         if stage_callback is not None:
             stage_callback(msg)
         try:
-            return _pdn_solver.solve(problem, mesher_config=mesher_config,
+            model = problem
+            if (report_only or not fields) and problem.sensitivity_targets:
+                # Copper ROI is a viewer operation, independent of the DC fields.
+                model = dataclasses.replace(problem, sensitivity_targets=())
+            return _pdn_solver.solve(model, mesher_config=mesher_config,
                                      thermal=thermal_config)
         except _pdn_mesh.MeshingException as exc:
             # Meshing failed after the Problem was already built. Hand the
@@ -2958,6 +3124,16 @@ def _solve_problem_adaptive_impl(
 
     solution = None
     converged = False
+    # Copper sensitivity fields only matter for the solve that is returned.
+    # Solving an unchanged isothermal problem again costs little (the mesh,
+    # the factor and the forward solution are reused), so the iterations run
+    # without the fields and the final problem is solved once more with
+    # them. The first iteration keeps them when this design's last run
+    # converged: it then usually converges at once and nothing is repeated.
+    defer_fields = (not report_only
+                    and not getattr(thermal_config, "enabled", False))
+    settled = bool(getattr(loaded.annotations, "adaptive_settled", False))
+    has_fields = True
     for iteration in range(_ADAPTIVE_GAIN_MAX_ITERATIONS):
         what = " + ".join(w for w, on in (("adaptive SMPS gain", use_adaptive),
                                           ("diodes", curves)) if on)
@@ -2968,7 +3144,10 @@ def _solve_problem_adaptive_impl(
         )
         # ``problem`` was built from the gains currently in ``loaded``, so
         # this solution is consistent with those gains.
-        solution = _solve_once(msg)
+        has_fields = (not defer_fields or (iteration == 0 and settled)
+                      or not (isinstance(problem, _pp.Problem)
+                              and problem.sensitivity_targets))
+        solution = _solve_once(msg, fields=has_fields)
         adaptive_info["iterations"] = iteration + 1
         # Diodes: their lines onto their curves at the currents just solved, patched
         # into ``problem`` for the next solve (their specs in ``loaded`` with them).
@@ -2997,7 +3176,9 @@ def _solve_problem_adaptive_impl(
                 continue
             vin = _measured_regulator_vin(solution, loaded, d)
             label = _channel_label(d.designator, d.channel_index)
-            if vin is None or vin < _ADAPTIVE_GAIN_VIN_FLOOR_V:
+            # A size: a regulator fed from a negative rail has a negative
+            # Vin, and its target gain V / (Vin x eff) keeps the sign.
+            if vin is None or abs(vin) < _ADAPTIVE_GAIN_VIN_FLOOR_V:
                 log.warning(
                     "Adaptive gain: %s Vin=%s - keeping gain=%.4g",
                     label, vin, d.gain,
@@ -3086,6 +3267,11 @@ def _solve_problem_adaptive_impl(
                 build_problem(loaded, prebuilt)
             )
 
+    if not has_fields:
+        # ``problem`` is the one the last iteration solved: the same
+        # voltages, now with the sensitivity fields.
+        solution = _solve_once("Solving the copper sensitivity fields…")
+    loaded.annotations.adaptive_settled = converged
     adaptive_info["converged"] = converged
     adaptive_info["diodes_open"] = _diode_curve.off(loaded)
     _report_open_diodes(loaded, adaptive_info["diodes_open"])
@@ -3102,6 +3288,10 @@ def _solve_problem_adaptive_impl(
             stub_pieces_by_pair, per_net_layers, adaptive_info)
 
 
+# This builds millions of short coordinate lists on large boards. They are
+# retained by the result and acyclic, so a full GC halfway through the build
+# can do little except rescan them. Restore the caller's GC state on exit.
+@paused_gc()
 def build_solve_metadata(
     loaded: LoadedProject,
     problem: _pp.Problem | None = None,
@@ -3115,6 +3305,10 @@ def build_solve_metadata(
     mesh_failures: list[dict] | None = None,
     mesh_failed: bool = False,
     thermal_config=None,
+    compact_primitives: bool = False,
+    *,
+    viewer_geometry: ViewerGeometry | None = None,
+    report_only: bool = False,
 ) -> dict:
     """Collect every input the solve depended on into a serialisable dict.
 
@@ -3123,11 +3317,22 @@ def build_solve_metadata(
     solver convergence stats - everything the user might want to verify the
     tool is doing the right thing.
 
-    All values are JSON-safe primitives (no padne / shapely objects), so the
-    metadata can be serialised independently if needed.
+    By default primitive holes are writable lists. The viewer and pickle
+    writers can request read-only blocks for dense holes. Pickling those
+    blocks restores ordinary lists, including in earlier FYPA versions.
+    The in-process viewer may supply geometry from its unchanged board.
+    Only the immutable inputs are shared across metadata builds.
+    The JSON-only check requests just the electrical report inputs. Its
+    incomplete metadata must never be used for a solution file.
     """
-    import numpy as np
     proj = loaded.extracted
+    if viewer_geometry is not None and not viewer_geometry.matches(proj):
+        viewer_geometry = None
+    # The solve builds its heat spreading model internally. Read back the
+    # model it used, since requested spreading may fall back to local cooling.
+    if (thermal_config is None and getattr(solver_info, "thermal_iterations", 0)
+            and getattr(settings, "electrothermal", False)):
+        thermal_config = settings.thermal_config()
     nets = proj.nets
     merged_upper = {
         n.upper() for n in getattr(loaded, "merged_net_names", frozenset())
@@ -3257,6 +3462,10 @@ def build_solve_metadata(
             # grouping must not join the two rails across it.
             reverse_open = bool(getattr(d, "reverse_open", False))
             common["is_open"] = reverse_open or d.resistance >= OPEN_SERIES_OHMS
+            # A diode's forward drop: its loss is V x I across it, not the
+            # slope resistance's I^2 R (the heat export for FYTA reads it).
+            if getattr(d, "forward_v", None):
+                common["forward_v"] = float(d.forward_v)
             if reverse_open:
                 common["value_str"] = "open (reverse-biased)"
             common["terminals"] = {
@@ -3280,6 +3489,13 @@ def build_solve_metadata(
                 common["efficiency"] = d.efficiency
             if getattr(d, "smps_topology", None):
                 common["smps_topology"] = d.smps_topology
+            if getattr(d, "phase_nets", None):
+                common["phase_nets"] = list(d.phase_nets)
+            phases = (len(d.phase_nets) if getattr(d, "phase_nets", None)
+                      else 1 + sum(1 for leg in d.switch_path_legs or ()
+                                   if leg.kind == "phase"))
+            if phases > 1:
+                common["phases"] = phases
             if getattr(d, "freewheel_duty", None):
                 common["freewheel_duty"] = d.freewheel_duty
             if getattr(d, "switch_path_legs", None):
@@ -3305,6 +3521,12 @@ def build_solve_metadata(
 
     active_nets = sorted({_net_name(i) for i in _collect_active_nets(
         loaded.annotations.directives, proj)})
+    # The nets this run actually solved: those a directive left in the FEM
+    # touches. A rail with none of them (left out in the Run chooser, or
+    # open-loop) has nothing to show - the Rails control greys its eye.
+    solved_nets = sorted({_net_name(i) for i in _collect_active_nets(
+        [d for d in loaded.annotations.directives
+         if not getattr(d, "solve_excluded", False)], proj)})
 
     # Per-via segment records (one entry per inserted coupling Resistor),
     # returned alongside the Problem from build_problem so we can ship the
@@ -3427,6 +3649,289 @@ def build_solve_metadata(
             pth_rec.update(_slot_record_fields(p))
             pths.append(pth_rec)
 
+    # ``problem`` is None on the editor-mode stub path (an Altium project
+    # loaded without any SOURCE/REGULATOR directive, opened for manual setup
+    # like a Gerber import) - no FEM was assembled, so the network-derived
+    # counts are simply zero.
+    via_coupling_count = sum(
+        1 for n in problem.networks
+        # Heuristic: coupling networks have exactly 2 connections + 1 Resistor.
+        if len(n.connections) == 2 and len(n.elements) == 1
+    ) if problem is not None else 0
+
+    viewer_records = {} if report_only else _viewer_records(
+        loaded, enabled, _net_name, per_net_layers, stub_pieces_by_pair,
+        compact_primitives, viewer_geometry)
+
+    # Give every absorbed link a directive record so it renders exactly like a
+    # hand-written PDN_ROLE=SERIES: same RESISTOR role, so the same square
+    # marker, the same legend row, the same Setup entry. Without this the user
+    # sees nothing on the canvas for a part FYPA silently shorted, which is
+    # precisely the case they most need to notice. ``auto_bridged`` lets the UI
+    # label it as inferred rather than annotated.
+    for _mb in merged_bridges:
+        _shorted = (f"{_mb['p_net']} \u2194 {_mb['n_net']}"
+                    if _mb["p_net"] != _mb["n_net"] else _mb["canonical_net"])
+        directives.append({
+            # Its own role, not RESISTOR. An absorbed link's two pads both
+            # report the surviving net after the merge, so a RESISTOR record
+            # would be gated by the marker overlay's "is this net on a visible
+            # rail?" test and vanish whenever the user is looking at anything
+            # but that rail. AUTO_BRIDGE gets its own legend row, and the
+            # overlay's rail gate also matches it on ``shorted_nets``, so it
+            # shows whenever either shorted net is on a visible rail.
+            "role": "AUTO_BRIDGE",
+            "designator": _mb["designator"],
+            "channel_index": None,
+            "label": _mb["designator"],
+            "schdoc": "(auto-bridge)",
+            "value": _mb["resistance_ohm"],
+            "unit": "\u03a9",
+            "value_str": _mb["resistance_str"],
+            "auto_bridged": True,
+            "shorted_nets": _shorted,
+            "terminals": {
+                "P": {"pin_count": 1, "pins": [{
+                    "pad": "1", "layer_id": _mb["p_layer_id"],
+                    "net": _mb["canonical_net"],
+                    "x_mm": _mb["p_x_mm"], "y_mm": _mb["p_y_mm"],
+                    "area_mm2": 0.0,
+                }]},
+                "N": {"pin_count": 1, "pins": [{
+                    "pad": "2", "layer_id": _mb["n_layer_id"],
+                    "net": _mb["canonical_net"],
+                    "x_mm": _mb["n_x_mm"], "y_mm": _mb["n_y_mm"],
+                    "area_mm2": 0.0,
+                }]},
+            },
+        })
+
+    from fypa.altium.variants import variant_metadata
+
+    from fypa.design_source import is_kicad_without_schematic
+    from fypa.kicad import is_kicad_path
+
+    return {
+        # "kicad" for a KiCad design; absent for Altium (the long-standing
+        # default) - see fypa.design_source.source_kind.
+        **({"source_kind": "kicad"} if is_kicad_path(proj.prjpcb_path) else {}),
+        # A KiCad board read without its .kicad_sch beside it (recorded here,
+        # as the disk may differ when the solve is opened again later).
+        **({"kicad_no_schematic": True}
+           if is_kicad_without_schematic(proj.prjpcb_path) else {}),
+        "project_name": proj.prjpcb_path.stem,
+        "prjpcb_path": str(proj.prjpcb_path),
+        "pcbdoc_path": str(proj.pcbdoc_path),
+        # The Altium files this design was read from, path -> (modified
+        # time, size), as set by the solve worker; None when not recorded.
+        # The viewer compares them with the disk to say the design changed
+        # (fypa.viewer.design_watch).
+        "design_files": (dict(getattr(loaded, "design_files", None) or {})
+                         or None),
+        # Assembly variant this design was loaded with (Properties picker,
+        # Bridges banner); None for designs without Altium variants.
+        "variant": variant_metadata(loaded),
+        # Altium user-origin (Board6/ORIGINX,ORIGINY) in mm. Every x_mm/y_mm
+        # in this metadata - and the mesh vertices in the bundled solution -
+        # has already had this subtracted, so coordinates are in Altium's
+        # displayed frame. Absolute (file) coords: relative + board_origin.
+        "board_origin_mm": {
+            "x": float(proj.board_origin_mm.x),
+            "y": float(proj.board_origin_mm.y),
+        },
+        "extraction_summary": {
+            "tracks": len(proj.tracks),
+            "arcs": len(proj.arcs),
+            "vias": len(proj.vias),
+            "pads": len(proj.pads),
+            "regions": len(proj.regions),
+            "shape_based_regions": len(proj.shape_based_regions),
+            "fills": len(proj.fills),
+            "pcb_components": len(proj.pcb_components),
+            "nets": len(proj.nets),
+            "sch_components": len(proj.sch_components),
+        },
+        "enabled_copper_layer_ids": enabled,
+        # Altium PlaneClearance rule (anti-pad gap around a foreign-net
+        # via): the What-If via punch tool's default repour clearance.
+        "plane_clearance_mm": float(getattr(proj, "plane_clearance_mm", 0.0)
+                                    or 0.0),
+        "stackup": stackup_rows,
+        # This run's choice of loads and copper sensitivity (Run chooser,
+        # Settings > Copper sensitivity), so the viewer can say why a load
+        # has no Copper ROI field or wasn't solved.
+        "run_choice": {
+            "loads_off": sorted(RUN_LOADS_OFF),
+            "regulators_lumped": sorted(RUN_REGULATORS_LUMPED),
+            # Each lumped regulator this run actually solved as a load, and
+            # the input current it drew (amps).
+            "lumped_currents": {
+                label: float(spec.current)
+                for label, spec in (getattr(loaded, "lumped_regulators", ())
+                                    or ())},
+            "copper_sensitivity": bool(COPPER_SENSITIVITY),
+            "sensitivity_loads_off": sorted(SENSITIVITY_LOADS_OFF),
+            "sensitivity_per_rail": bool(SENSITIVITY_PER_RAIL),
+        },
+        "physics_constants": {
+            # Read the *current* module-level values so a Settings-tab
+            # override is faithfully recorded in the saved pickle.
+            "copper_conductivity_S_per_mm": (
+                __import__(
+                    "fypa.altium_geometry",
+                    fromlist=["COPPER_CONDUCTIVITY_S_PER_MM"],
+                ).COPPER_CONDUCTIVITY_S_PER_MM
+            ),
+            "copper_resistivity_ohm_mm": COPPER_RESISTIVITY_OHM_MM,
+            # 1 Ω·mm = 1e-3 Ω·m; 1 Ω·mm = 1e5 µΩ·cm.
+            "copper_resistivity_ohm_m": COPPER_RESISTIVITY_OHM_MM * 1.0e-3,
+            "copper_resistivity_microohm_cm": COPPER_RESISTIVITY_OHM_MM * 1.0e5,
+            # Settings-tab-tunable knobs (recorded so the next viewer open
+            # restores them faithfully). Defaults reflect the dataclass.
+            "temperature_c": (
+                settings.temperature_c if settings is not None else 20.0
+            ),
+            "copper_temp_coefficient_per_c": (
+                settings.copper_temp_coefficient_per_c
+                if settings is not None else 0.00393
+            ),
+            "copper_resistivity_20c_microohm_cm": (
+                settings.copper_resistivity_20c_microohm_cm
+                if settings is not None
+                else COPPER_RESISTIVITY_OHM_MM * 1.0e5
+            ),
+            # Per-layer overrides: the 20 °C inputs (by layer id, so
+            # SolveSettings.from_metadata restores the form) and the
+            # temperature-corrected conductivity the FEM used (by stackup
+            # name, for solve_copper_conductivity(metadata, layer_name)).
+            "layer_copper_resistivity_20c_microohm_cm": layer_rho20_by_id,
+            "layer_copper_conductivity_S_per_mm": layer_sigma_by_name,
+            "plating_thickness_mm": PLATING_THICKNESS_MM,
+            "plating_blind_mm": PLATING_BLIND_MM,
+            "plating_buried_mm": PLATING_BURIED_MM,
+            "plating_microvia_mm": PLATING_MICROVIA_MM,
+            "fallback_via_resistance_ohm": FALLBACK_VIA_RESISTANCE_OHM,
+            "coupling_resistance_ohm": COUPLING_RESISTANCE_OHM,
+            "area_weighted_pin_coupling": AREA_WEIGHTED_PIN_COUPLING,
+            "conductive_fill_resistivity_ohm_mm":
+                CONDUCTIVE_FILL_RESISTIVITY_OHM_MM,
+            "conductive_fill_mode": CONDUCTIVE_FILL_MODE,
+            "note_via_resistance": (
+                "Per-via inter-layer resistance is computed from the via's "
+                "drill diameter, the plating thickness for its type above "
+                "(through / PTH, blind, buried, microvia), and the "
+                "z-distance between the centres of the two copper layers it "
+                "bridges: R = rho_Cu * L_hop / (pi * (r_outer^2 - r_inner^2)). "
+                "Vias with an IPC-4761 conductive fill (copper / silver paste "
+                "and the like) add a parallel fill-rod resistor of resistivity "
+                "conductive_fill_resistivity_ohm_mm, so R_hop = R_wall || "
+                "R_fill. Hops where the geometry is unknown fall back to "
+                "fallback_via_resistance_ohm."
+            ),
+            "note_coupling_resistance": (
+                "When a directive terminal has multiple pins, each pin attaches "
+                "to a per-pin NodeID coupled back to the main terminal NodeID "
+                "via this resistance (padne star-coupling convention). When "
+                "area_weighted_pin_coupling is true, each pin's resistance is "
+                "scaled as R_i = R * A_mean / A_i so larger pads take more "
+                "current at equal copper potential."
+            ),
+        },
+        "directives": directives,
+        # Links the net-merge pass absorbed (Net Ties, 0 Ω resistors, wire
+        # jumpers, and any SERIES the user gave a sub-milliohm value). They
+        # are no longer directives - the merge collapsed their two nets into
+        # one - but they ARE still physically modelled as a same-net bridge
+        # resistor, and the user needs to see which nets got shorted and
+        # where. Drives both the SERIES markers and the Setup tab's
+        # "Bridged / shorted nets" table.
+        "merged_bridges": merged_bridges,
+        # Every part that joins two nets, and what FYPA did with it - the
+        # Bridges tab's model. Includes parts nothing models yet, which is
+        # the point: those are the ones whose copper is missing from the FEM.
+        "bridge_candidates": collect_bridge_candidates(loaded),
+        "net_canonical": build_net_canonical_map(
+            proj.compiled_netlist,
+            # Merged-away names are still in ``proj.nets`` but own no copper,
+            # so they must not veto a legitimate alias fold.
+            pcb_net_names={
+                n.name for n in proj.nets
+                if n.name.upper() not in merged_upper
+            },
+        ),
+        "active_nets": active_nets,
+        "solved_nets": solved_nets,
+        "vias": vias,
+        "pths": pths,
+        "npth": npth,
+        **viewer_records,
+        "annotation_warnings": list(loaded.annotations.warnings),
+        "annotation_errors": list(loaded.annotations.errors),
+        # Per-rail "won't be solved" notices (single-type rails) - surfaced as
+        # an active popup by the viewer on load / after Solve.
+        "open_loop_rails": list(
+            getattr(loaded.annotations, "open_loop_rails", [])
+        ),
+        # Per-net "source & sink on disconnected copper" notices - surfaced as
+        # an active popup by the viewer on load / after Solve.
+        "connectivity_breaks": list(
+            getattr(loaded.annotations, "connectivity_breaks", [])
+        ),
+        # Parts joining a solved rail to copper outside the FEM - advisory,
+        # surfaced by the viewer as a non-blocking notice.
+        "unannotated_bridges": list(
+            getattr(loaded.annotations, "unannotated_bridges", [])
+        ),
+        # ``mesh_failures`` carries the records the viewer highlights; it can
+        # legitimately be EMPTY on a real failure, because the degenerate
+        # sliver that makes Triangle abort is the same geometry
+        # ``_build_stub_record`` rejects. Anything asking "did meshing fail?"
+        # must read ``mesh_failed`` - testing the list for truthiness lets a
+        # failed solve pass as a successful one.
+        "mesh_failures": list(mesh_failures or []),
+        "mesh_failed": bool(mesh_failed) or bool(mesh_failures),
+        "fem_stats": {
+            "padne_layer_count": len(problem.layers) if problem is not None else 0,
+            "padne_network_count": (
+                len(problem.networks) if problem is not None else 0
+            ),
+            "via_coupling_network_count": via_coupling_count,
+        },
+        "mesher_config": mesh_metadata(settings, mesher_config),
+        # Electro-thermal settings actually used, so reopening a cached
+        # solve restores the checkbox and the reported rise means something.
+        "thermal_config": (
+            {
+                "enabled": bool(thermal_config.enabled),
+                "heat_transfer_w_per_m2k": float(
+                    thermal_config.heat_transfer_w_per_m2k),
+                "max_iterations": int(thermal_config.max_iterations),
+                "tolerance_c": float(thermal_config.tolerance_c),
+                "spreading": (getattr(thermal_config, "board", None) is not None
+                              or bool(getattr(solver_info, "thermal_spreading", False))),
+            } if thermal_config is not None else None
+        ),
+        "solver_stats": (
+            {
+                "residual_norm": float(solver_info.residual_norm),
+                "ground_node_current_A": float(solver_info.ground_node_current),
+            } if solver_info is not None else None
+        ),
+        "regulator_adaptive_gain": regulator_adaptive_gain,
+    }
+
+
+def _viewer_records(loaded, enabled, _net_name, per_net_layers, stub_pieces_by_pair,
+                    compact_primitives, viewer_geometry):
+    """Build only the extra records needed by the viewer and saved solutions."""
+    import numpy as np
+    from fypa.lean_solution import primitive_holes
+
+    proj = loaded.extracted
+    hole_blocks = None
+    if compact_primitives:
+        hole_blocks = viewer_geometry.hole_blocks() if viewer_geometry is not None else {}
+
     # Pad outlines for the viewer's Overlays control (the Pads row) -
     # every SMT or
     # through-hole pad reduced to its exterior copper polygon (no drill
@@ -3438,22 +3943,17 @@ def build_solve_metadata(
     if enabled:
         comp_des_by_idx_p = {i: c.designator
                              for i, c in enumerate(proj.pcb_components)}
-        for i, p in enumerate(proj.pads):
+        # Non-plated through holes have their own overlay. Extract all other
+        # exterior rings in one GEOS pass. Missing shapes and non-polygons
+        # contribute zero points, as on the scalar path.
+        pads = [p for p in proj.pads
+                if not (p.is_through_hole and not getattr(p, "is_plated", True))]
+        points, ends = pad_exteriors(pads, _batch_pad_outer_shapes, viewer_geometry)
+        start = 0
+        for i, (p, end) in enumerate(zip(pads, ends)):
             _gil_yield(i)
-            # Non-plated through holes are surfaced as the dedicated
-            # "Non Plated TH" overlay, not as a copper Pad.
-            if p.is_through_hole and not getattr(p, "is_plated", True):
-                continue
-            shape = _pad_outer_shape(p)
-            if shape is None or shape.is_empty:
-                continue
-            exterior = getattr(shape, "exterior", None)
-            if exterior is None or exterior.is_empty:
-                continue
-            # exterior.coords includes the closing vertex (last == first).
-            # get_coordinates copies the ring in C; the .tolist() gives the same
-            # [[x, y], ...] the per-vertex comprehension did.
-            ring = shapely.get_coordinates(exterior).tolist()
+            ring = points[start:end].tolist()
+            start = end
             if len(ring) < 3:
                 continue
             if p.is_through_hole or p.layer_id == 74:  # 74 = Multi-Layer
@@ -3564,8 +4064,7 @@ def build_solve_metadata(
                 rg.layer_id, rg.net_index, enabled, plane_layer_ids),
             "net": _net_name(rg.net_index),
             "outline": [[float(p.x), float(p.y)] for p in rg.outline],
-            "holes": [[[float(p.x), float(p.y)] for p in h]
-                      for h in rg.holes],
+            "holes": primitive_holes(rg.holes, hole_blocks),
             "kind_code": int(rg.kind),
             "is_polygon_outline": bool(rg.is_polygon_outline),
             "is_keepout": bool(rg.is_keepout),
@@ -3609,8 +4108,7 @@ def build_solve_metadata(
                 rg.layer_id, rg.net_index, enabled, plane_layer_ids),
             "net": _net_name(rg.net_index),
             "outline": pts,
-            "holes": [[[float(p.x), float(p.y)] for p in h]
-                      for h in rg.holes],
+            "holes": primitive_holes(rg.holes, hole_blocks),
             "arc_edge_count": arc_count,
             "kind_code": int(rg.kind),
             "is_polygon_outline": bool(rg.is_polygon_outline),
@@ -3634,6 +4132,9 @@ def build_solve_metadata(
             "rotation_deg": float(f.rotation_deg),
             "is_keepout": bool(f.is_keepout),
         })
+    if viewer_geometry is not None and hole_blocks:
+        viewer_geometry.remember_holes(hole_blocks)
+
     # Internal-plane copper is a flooded negative sheet synthesised in
     # altium_geometry - it has no Altium source primitive, so without this it
     # would be unselectable in the viewer. Emit one selectable record per plane
@@ -3666,29 +4167,12 @@ def build_solve_metadata(
                 "is_keepout": False,
             })
 
-    # ``problem`` is None on the editor-mode stub path (an Altium project
-    # loaded without any SOURCE/REGULATOR directive, opened for manual setup
-    # like a Gerber import) - no FEM was assembled, so the network-derived
-    # counts are simply zero.
-    via_coupling_count = sum(
-        1 for n in problem.networks
-        # Heuristic: coupling networks have exactly 2 connections + 1 Resistor.
-        if len(n.connections) == 2 and len(n.elements) == 1
-    ) if problem is not None else 0
-
     # Stub copper - pieces the FEM stub filter dropped. Each entry carries
     # the layer_id, net name, and the polygon's exterior ring (and any
     # holes) so the viewer can redraw them as a neutral grey overlay,
     # preserving the visual "yes, copper exists here" cue even though no
     # FEM result is computed for them.
-    stubs: list[dict] = []
-    if stub_pieces_by_pair:
-        for (lid, ni), pieces in stub_pieces_by_pair.items():
-            net_name = _net_name(ni)
-            for piece in pieces:
-                stub = _build_stub_record(piece, int(lid), net_name)
-                if stub is not None:
-                    stubs.append(stub)
+    stubs = stub_records(stub_pieces_by_pair or {}, _net_name, _build_stub_record)
 
     # Per-(layer, net) copper outline rings for every net on the board -
     # active rails, other rails, and signal nets alike. Lets the viewer's
@@ -3696,277 +4180,31 @@ def build_solve_metadata(
     # selected rail. Rings stored as float32 (x, y) arrays - same
     # compact representation used by ``stubs``.
     all_copper: list[dict] = _build_all_copper_records(
-        per_net_layers, _net_name,
+        per_net_layers, _net_name, remember=True,
     )
 
     # Silkscreen lines, component bounding boxes and reference-designator
     # text for the viewer's Overlays control (Board tab).
     overlay_records = _build_overlay_records(proj, _net_name)
 
-    # Give every absorbed link a directive record so it renders exactly like a
-    # hand-written PDN_ROLE=SERIES: same RESISTOR role, so the same square
-    # marker, the same legend row, the same Setup entry. Without this the user
-    # sees nothing on the canvas for a part FYPA silently shorted, which is
-    # precisely the case they most need to notice. ``auto_bridged`` lets the UI
-    # label it as inferred rather than annotated.
-    for _mb in merged_bridges:
-        _shorted = (f"{_mb['p_net']} \u2194 {_mb['n_net']}"
-                    if _mb["p_net"] != _mb["n_net"] else _mb["canonical_net"])
-        directives.append({
-            # Its own role, not RESISTOR. An absorbed link's two pads both
-            # report the surviving net after the merge, so a RESISTOR record
-            # would be gated by the marker overlay's "is this net on a visible
-            # rail?" test and vanish whenever the user is looking at anything
-            # but that rail. AUTO_BRIDGE gets its own legend row, and the
-            # overlay's rail gate also matches it on ``shorted_nets``, so it
-            # shows whenever either shorted net is on a visible rail.
-            "role": "AUTO_BRIDGE",
-            "designator": _mb["designator"],
-            "channel_index": None,
-            "label": _mb["designator"],
-            "schdoc": "(auto-bridge)",
-            "value": _mb["resistance_ohm"],
-            "unit": "\u03a9",
-            "value_str": _mb["resistance_str"],
-            "auto_bridged": True,
-            "shorted_nets": _shorted,
-            "terminals": {
-                "P": {"pin_count": 1, "pins": [{
-                    "pad": "1", "layer_id": _mb["p_layer_id"],
-                    "net": _mb["canonical_net"],
-                    "x_mm": _mb["p_x_mm"], "y_mm": _mb["p_y_mm"],
-                    "area_mm2": 0.0,
-                }]},
-                "N": {"pin_count": 1, "pins": [{
-                    "pad": "2", "layer_id": _mb["n_layer_id"],
-                    "net": _mb["canonical_net"],
-                    "x_mm": _mb["n_x_mm"], "y_mm": _mb["n_y_mm"],
-                    "area_mm2": 0.0,
-                }]},
-            },
-        })
-
-    from fypa.altium.variants import variant_metadata
-
-    from fypa.design_source import is_kicad_without_schematic
-    from fypa.kicad import is_kicad_path
-
     return {
-        # "kicad" for a KiCad design; absent for Altium (the long-standing
-        # default) - see fypa.design_source.source_kind.
-        **({"source_kind": "kicad"} if is_kicad_path(proj.prjpcb_path) else {}),
-        # A KiCad board read without its .kicad_sch beside it (recorded here,
-        # as the disk may differ when the solve is opened again later).
-        **({"kicad_no_schematic": True}
-           if is_kicad_without_schematic(proj.prjpcb_path) else {}),
-        "project_name": proj.prjpcb_path.stem,
-        "prjpcb_path": str(proj.prjpcb_path),
-        "pcbdoc_path": str(proj.pcbdoc_path),
-        # The Altium files this design was read from, path -> (modified
-        # time, size), as set by the solve worker; None when not recorded.
-        # The viewer compares them with the disk to say the design changed
-        # (fypa.viewer.design_watch).
-        "design_files": (dict(getattr(loaded, "design_files", None) or {})
-                         or None),
-        # Assembly variant this design was loaded with (Properties picker,
-        # Bridges banner); None for designs without Altium variants.
-        "variant": variant_metadata(loaded),
-        # Altium user-origin (Board6/ORIGINX,ORIGINY) in mm. Every x_mm/y_mm
-        # in this metadata - and the mesh vertices in the bundled solution -
-        # has already had this subtracted, so coordinates are in Altium's
-        # displayed frame. Absolute (file) coords: relative + board_origin.
-        "board_origin_mm": {
-            "x": float(proj.board_origin_mm.x),
-            "y": float(proj.board_origin_mm.y),
-        },
-        "extraction_summary": {
-            "tracks": len(proj.tracks),
-            "arcs": len(proj.arcs),
-            "vias": len(proj.vias),
-            "pads": len(proj.pads),
-            "regions": len(proj.regions),
-            "shape_based_regions": len(proj.shape_based_regions),
-            "fills": len(proj.fills),
-            "pcb_components": len(proj.pcb_components),
-            "nets": len(proj.nets),
-            "sch_components": len(proj.sch_components),
-        },
-        "enabled_copper_layer_ids": enabled,
-        # Altium PlaneClearance rule (anti-pad gap around a foreign-net
-        # via): the What-If via punch tool's default repour clearance.
-        "plane_clearance_mm": float(getattr(proj, "plane_clearance_mm", 0.0)
-                                    or 0.0),
-        "stackup": stackup_rows,
-        "physics_constants": {
-            # Read the *current* module-level values so a Settings-tab
-            # override is faithfully recorded in the saved pickle.
-            "copper_conductivity_S_per_mm": (
-                __import__(
-                    "fypa.altium_geometry",
-                    fromlist=["COPPER_CONDUCTIVITY_S_PER_MM"],
-                ).COPPER_CONDUCTIVITY_S_PER_MM
-            ),
-            "copper_resistivity_ohm_mm": COPPER_RESISTIVITY_OHM_MM,
-            # 1 Ω·mm = 1e-3 Ω·m; 1 Ω·mm = 1e5 µΩ·cm.
-            "copper_resistivity_ohm_m": COPPER_RESISTIVITY_OHM_MM * 1.0e-3,
-            "copper_resistivity_microohm_cm": COPPER_RESISTIVITY_OHM_MM * 1.0e5,
-            # Settings-tab-tunable knobs (recorded so the next viewer open
-            # restores them faithfully). Defaults reflect the dataclass.
-            "temperature_c": (
-                settings.temperature_c if settings is not None else 20.0
-            ),
-            "copper_temp_coefficient_per_c": (
-                settings.copper_temp_coefficient_per_c
-                if settings is not None else 0.00393
-            ),
-            "copper_resistivity_20c_microohm_cm": (
-                settings.copper_resistivity_20c_microohm_cm
-                if settings is not None
-                else COPPER_RESISTIVITY_OHM_MM * 1.0e5
-            ),
-            # Per-layer overrides: the 20 °C inputs (by layer id, so
-            # SolveSettings.from_metadata restores the form) and the
-            # temperature-corrected conductivity the FEM used (by stackup
-            # name, for solve_copper_conductivity(metadata, layer_name)).
-            "layer_copper_resistivity_20c_microohm_cm": layer_rho20_by_id,
-            "layer_copper_conductivity_S_per_mm": layer_sigma_by_name,
-            "plating_thickness_mm": PLATING_THICKNESS_MM,
-            "plating_blind_mm": PLATING_BLIND_MM,
-            "plating_buried_mm": PLATING_BURIED_MM,
-            "plating_microvia_mm": PLATING_MICROVIA_MM,
-            "fallback_via_resistance_ohm": FALLBACK_VIA_RESISTANCE_OHM,
-            "coupling_resistance_ohm": COUPLING_RESISTANCE_OHM,
-            "area_weighted_pin_coupling": AREA_WEIGHTED_PIN_COUPLING,
-            "conductive_fill_resistivity_ohm_mm":
-                CONDUCTIVE_FILL_RESISTIVITY_OHM_MM,
-            "conductive_fill_mode": CONDUCTIVE_FILL_MODE,
-            "note_via_resistance": (
-                "Per-via inter-layer resistance is computed from the via's "
-                "drill diameter, the plating thickness for its type above "
-                "(through / PTH, blind, buried, microvia), and the "
-                "z-distance between the centres of the two copper layers it "
-                "bridges: R = rho_Cu * L_hop / (pi * (r_outer^2 - r_inner^2)). "
-                "Vias with an IPC-4761 conductive fill (copper / silver paste "
-                "and the like) add a parallel fill-rod resistor of resistivity "
-                "conductive_fill_resistivity_ohm_mm, so R_hop = R_wall || "
-                "R_fill. Hops where the geometry is unknown fall back to "
-                "fallback_via_resistance_ohm."
-            ),
-            "note_coupling_resistance": (
-                "When a directive terminal has multiple pins, each pin attaches "
-                "to a per-pin NodeID coupled back to the main terminal NodeID "
-                "via this resistance (padne star-coupling convention). When "
-                "area_weighted_pin_coupling is true, each pin's resistance is "
-                "scaled as R_i = R * A_mean / A_i so larger pads take more "
-                "current at equal copper potential."
-            ),
-        },
-        "directives": directives,
-        # Links the net-merge pass absorbed (Net Ties, 0 Ω resistors, wire
-        # jumpers, and any SERIES the user gave a sub-milliohm value). They
-        # are no longer directives - the merge collapsed their two nets into
-        # one - but they ARE still physically modelled as a same-net bridge
-        # resistor, and the user needs to see which nets got shorted and
-        # where. Drives both the SERIES markers and the Setup tab's
-        # "Bridged / shorted nets" table.
-        "merged_bridges": merged_bridges,
-        # Every part that joins two nets, and what FYPA did with it - the
-        # Bridges tab's model. Includes parts nothing models yet, which is
-        # the point: those are the ones whose copper is missing from the FEM.
-        "bridge_candidates": collect_bridge_candidates(loaded),
-        "net_canonical": build_net_canonical_map(
-            proj.compiled_netlist,
-            # Merged-away names are still in ``proj.nets`` but own no copper,
-            # so they must not veto a legitimate alias fold.
-            pcb_net_names={
-                n.name for n in proj.nets
-                if n.name.upper() not in merged_upper
-            },
-        ),
-        "active_nets": active_nets,
-        "vias": vias,
-        "pths": pths,
-        "npth": npth,
         "pads": pads_outline,
         "stubs": stubs,
         "all_copper": all_copper,
         # Copper of nets the low-Ω merge folded into another, under the
-        # ORIGINAL name - the hover's "Net = +12V (HS_SNS)".
-        "premerged_copper": build_premerged_copper_records(loaded),
+        # ORIGINAL name - the hover's "Net: HS_SNS → +12V".
+        "premerged_copper": build_premerged_copper_records(loaded, viewer_geometry),
         "primitives": primitives,
         # Overlays-control geometry (Board tab): silkscreen lines,
         # component bounding boxes, reference-designator text.
         "silkscreen": overlay_records["silkscreen"],
         "components": overlay_records["components"],
         "designators": overlay_records["designators"],
-        # Component 3D bodies (the "3D bodies" row; 3D view only).
-        "bodies3d": _build_bodies3d(
-            proj, getattr(getattr(loaded, "variant_choice", None),
-                          "not_fitted", None)),
         # Closed polyline (list of [x_mm, y_mm]) of the PCB's mechanical
         # board outline. Empty list when the project has no outline.
         # Drawn as the "Show board outline" overlay in the viewer.
         "board_outline": [[float(p.x), float(p.y)]
                           for p in proj.board_outline],
-        "annotation_warnings": list(loaded.annotations.warnings),
-        "annotation_errors": list(loaded.annotations.errors),
-        # Per-rail "won't be solved" notices (single-type rails) - surfaced as
-        # an active popup by the viewer on load / after Solve.
-        "open_loop_rails": list(
-            getattr(loaded.annotations, "open_loop_rails", [])
-        ),
-        # Per-net "source & sink on disconnected copper" notices - surfaced as
-        # an active popup by the viewer on load / after Solve.
-        "connectivity_breaks": list(
-            getattr(loaded.annotations, "connectivity_breaks", [])
-        ),
-        # Parts joining a solved rail to copper outside the FEM - advisory,
-        # surfaced by the viewer as a non-blocking notice.
-        "unannotated_bridges": list(
-            getattr(loaded.annotations, "unannotated_bridges", [])
-        ),
-        # ``mesh_failures`` carries the records the viewer highlights; it can
-        # legitimately be EMPTY on a real failure, because the degenerate
-        # sliver that makes Triangle abort is the same geometry
-        # ``_build_stub_record`` rejects. Anything asking "did meshing fail?"
-        # must read ``mesh_failed`` - testing the list for truthiness lets a
-        # failed solve pass as a successful one.
-        "mesh_failures": list(mesh_failures or []),
-        "mesh_failed": bool(mesh_failed) or bool(mesh_failures),
-        "fem_stats": {
-            "padne_layer_count": len(problem.layers) if problem is not None else 0,
-            "padne_network_count": (
-                len(problem.networks) if problem is not None else 0
-            ),
-            "via_coupling_network_count": via_coupling_count,
-        },
-        "mesher_config": (
-            {
-                "minimum_angle_deg": mesher_config.minimum_angle,
-                "maximum_size_mm": mesher_config.maximum_size,
-                "adaptive_mesh": mesher_config.is_variable_density,
-            } if mesher_config is not None else None
-        ),
-        # Electro-thermal settings actually used, so reopening a cached
-        # solve restores the checkbox and the reported rise means something.
-        "thermal_config": (
-            {
-                "enabled": bool(thermal_config.enabled),
-                "heat_transfer_w_per_m2k": float(
-                    thermal_config.heat_transfer_w_per_m2k),
-                "max_iterations": int(thermal_config.max_iterations),
-                "tolerance_c": float(thermal_config.tolerance_c),
-                "spreading": bool(getattr(thermal_config, "board", None)
-                                  is not None),
-            } if thermal_config is not None else None
-        ),
-        "solver_stats": (
-            {
-                "residual_norm": float(solver_info.residual_norm),
-                "ground_node_current_A": float(solver_info.ground_node_current),
-            } if solver_info is not None else None
-        ),
-        "regulator_adaptive_gain": regulator_adaptive_gain,
     }
 
 
@@ -4031,11 +4269,21 @@ def _terminal_summary(term, nets) -> dict:
 
 def _collect_pin_xys_per_layer_net(
     directives,
+    absorbed_bridges=(),
 ) -> dict[tuple[int, int], list[tuple[float, float]]]:
     """Index every directive pin by (layer_id, net_index) → list of (x, y).
 
     Used by :func:`_filter_stub_pieces` to decide which disjoint copper
     sub-pieces are anchored by a SOURCE/SINK/REGULATOR/SERIES pin.
+
+    The two pads of every absorbed low-Ω link count too, on its canonical
+    net. The merge drops the part's directive, but build_problem re-emits it
+    as a coupling resistor at those pads - so copper reached only through
+    such parts is anchored by them. A hot-swap sense node is the usual case:
+    the copper between the sense resistor and the FET has no via, and both
+    parts merge, so without this the stub filter dropped it as floating and
+    the re-emitted links snapped to whatever copper was nearest, leaving the
+    input side cut off from the rail it feeds.
     """
     out: dict[tuple[int, int], list[tuple[float, float]]] = {}
     for d in directives:
@@ -4044,6 +4292,11 @@ def _collect_pin_xys_per_layer_net(
                 out.setdefault((pin.layer_id, pin.net_index), []).append(
                     (pin.point.x, pin.point.y),
                 )
+    for b in absorbed_bridges or ():
+        for layer_id, x, y in ((b.p_layer_id, b.p_x_mm, b.p_y_mm),
+                               (b.n_layer_id, b.n_x_mm, b.n_y_mm)):
+            out.setdefault((layer_id, b.canonical_net_index), []).append(
+                (x, y))
     return out
 
 
@@ -4058,8 +4311,9 @@ def _collect_via_xys_per_layer_net(
     """
     out: dict[tuple[int, int], list[tuple[float, float]]] = {}
     for s in sites:
+        xy = (s.x_mm, s.y_mm)
         for lid in s.span:
-            out.setdefault((lid, s.net_index), []).append((s.x_mm, s.y_mm))
+            out.setdefault((lid, s.net_index), []).append(xy)
     return out
 
 
@@ -4074,18 +4328,14 @@ def _build_anchor_index(
     touch a single mesh vertex per layer, so they anchor a piece once, not once
     per span. Points ``0..pin_count-1`` are pins; the rest are the unique vias.
 
-    ``_filter_stub_pieces`` and ``_filter_tiny_pieces`` run back-to-back on the
-    same (layer, net) inputs, so the caller builds this once and hands it to
-    both instead of each rebuilding the identical point list, via dedupe, and
-    tree.
+    Construct the geometries in one call for the entire (layer, net).
     """
-    pin_pts = [shapely.geometry.Point(x, y) for x, y in pin_xys]
     unique_via_xys = list({(round(x * 1000), round(y * 1000)): (x, y)
                            for x, y in via_xys}.values())
-    via_pts = [shapely.geometry.Point(x, y) for x, y in unique_via_xys]
-    all_pts = pin_pts + via_pts
-    tree = shapely.strtree.STRtree(all_pts) if all_pts else None
-    return all_pts, len(pin_pts), tree
+    if not pin_xys and not unique_via_xys:
+        return [], 0, None
+    pts = shapely.points(np.asarray([*pin_xys, *unique_via_xys], dtype=np.float64))
+    return pts.tolist(), len(pin_xys), shapely.strtree.STRtree(pts)
 
 
 def _filter_stub_pieces(
@@ -4142,53 +4392,20 @@ def _filter_stub_pieces(
     """
     if shape.is_empty:
         return shape, []
-    geoms = (list(shape.geoms)
-             if shape.geom_type == "MultiPolygon" else [shape])
-    # The point set / via dedupe / STRtree are shared with _filter_tiny_pieces,
-    # so accept a prebuilt index from the caller (see _build_anchor_index) and
-    # only rebuild when called standalone. The tree accelerates the "which
-    # points fall inside which piece" test: without it the naive nested loop is
-    # O(pieces × (pins + vias)); querying one tree per piece is
-    # O((pieces + points) · log(points)) inside C.
-    all_pts, pin_count, tree = (
+    geoms = shapely.get_parts(shape)
+    _, _, tree = (
         anchor_index if anchor_index is not None
         else _build_anchor_index(pin_xys, via_xys))
-
-    kept: list = []
-    dropped: list = []
-    for piece in geoms:
-        if tree is None:
-            # No driver geometry at all on this (layer, net) - every piece
-            # is a stub.
-            dropped.append(piece)
-            continue
-        cand_idx = tree.query(piece)  # bbox-prefilter against this piece
-        has_pin = False
-        n_via = 0
-        for j in cand_idx:
-            j = int(j)
-            pt = all_pts[j]
-            if not piece.intersects(pt):
-                continue
-            if j < pin_count:
-                has_pin = True
-                break  # one pin is enough to keep
-            n_via += 1
-            break  # one via anchors the piece to the rest of the stack
-        if has_pin or n_via >= 1:
-            kept.append(piece)
-        else:
-            dropped.append(piece)
-    # Always return a MultiPolygon - padne's Layer accesses ``shape.geoms``.
-    if not kept:
-        return shapely.geometry.MultiPolygon(), dropped
-    return shapely.geometry.MultiPolygon(kept), dropped
-
-
-# Copper islands smaller than this (mm²) with no directive pin and no via are
-# dropped from the FEM and shown as grey stubs. They are usually union
-# artefacts or micro-slivers that make Triangle fail with "invalid geometry".
-_MIN_FEM_MESH_PIECE_AREA_MM2 = 1e-6
+    if tree is None:
+        return shapely.geometry.MultiPolygon(), geoms.tolist()
+    # A single point of either kind anchors a piece. Query every polygon
+    # at once, including points on its boundary. The mask preserves the
+    # original piece order even when GEOS returns hits out of order.
+    anchored = np.zeros(len(geoms), dtype=bool)
+    anchored[tree.query(geoms, predicate="intersects")[0]] = True
+    if anchored.all() and shape.geom_type == "MultiPolygon":
+        return shape, []
+    return shapely.multipolygons(geoms[anchored]), geoms[~anchored].tolist()
 
 
 def _filter_tiny_pieces(
@@ -4455,6 +4672,12 @@ def _drop_unreachable_layers(
     # Edges come from coupling networks (2 connections = 1 edge).
     neighbours: dict[int, set[int]] = {id(L): set() for L in pp_layers}
     for net in coupling_networks:
+        if len(net.connections) == 2:
+            a, b = id(net.connections[0].layer), id(net.connections[1].layer)
+            if a in neighbours and b in neighbours:
+                neighbours[a].add(b)
+                neighbours[b].add(a)
+            continue
         ids = [id(c.layer) for c in net.connections if id(c.layer) in neighbours]
         for i, a in enumerate(ids):
             for b in ids[i + 1:]:
@@ -4505,11 +4728,8 @@ def _drop_unreachable_layers(
         dropped_layer = layer_by_layer_and_net.pop(key, None)
         if dropped_layer is None or dropped_layer.shape.is_empty:
             continue
-        geoms = (list(dropped_layer.shape.geoms)
-                 if dropped_layer.shape.geom_type == "MultiPolygon"
-                 else [dropped_layer.shape])
         stub_pieces_by_pair.setdefault(key, []).extend(
-            p for p in geoms if not p.is_empty
+            p for p in dropped_layer.geoms if not p.is_empty
         )
 
     kept_layers = [L for L in pp_layers if id(L) not in unreachable_ids]
@@ -4534,28 +4754,53 @@ def _rail_display_name(net_names: set[str]) -> str:
     return ordered[0] if ordered else "(rail)"
 
 
-def _analyze_open_loop_rails(
-    directives: list, nets: list,
-) -> tuple[set[int], list[str]]:
-    """Pure open-loop analysis - no mutation.
+def _likely_rail_drivers(
+    directives: list, extracted, rail_nets: set[int],
+) -> list[str]:
+    """Parts that may be driving an unsupplied rail: a hint, never a guess
+    the solve acts on.
 
-    Rails are nets joined by series elements (``ResistorSpec``); return
-    terminals (N / OUT_N / IN_N, normally GND) do not join rails - see
-    :mod:`fypa.open_loop`, which holds the rules: a sink needs its rail
-    supplied by a source (through any regulators), a source needs a load on
-    its rail, a regulator needs both. Returns ``(excluded_directive_indices,
-    warnings)``.
-
-    Shared by :func:`_flag_open_loop_rails` (which applies the exclusion and
-    surfaces the warnings) and :attr:`LoadedProject.is_solveable` (which only
-    needs to know whether any source survives) so the two never disagree - the
-    exact bug where ``is_solveable`` counted a source that the FEM build then
-    excluded, producing an empty ``Problem`` and a cryptic mesh failure.
+    A rail with a load and no source is often a driven output - a DAC or
+    driver whose output pin feeds a connector load. Candidates are parts with
+    a pad on the rail that carry a directive on some *other* rail (an
+    annotated IC); failing those, ICs (``U`` designators) with a pad on it.
+    The parts hosting the rail's own sinks are left out.
     """
-    from fypa import open_loop as OL
+    comps = getattr(extracted, "pcb_components", None)
+    pads = getattr(extracted, "pads", None)
+    if not comps or not pads or not rail_nets:
+        return []
+    on_rail: set[str] = set()
+    for pad in pads:
+        if pad.net_index in rail_nets and 0 <= pad.component_index < len(comps):
+            on_rail.add(comps[pad.component_index].designator)
+    if not on_rail:
+        return []
 
-    def _net_name(idx: int) -> str:
-        return nets[idx].name if 0 <= idx < len(nets) else "?"
+    def _nets(d) -> set[int]:
+        out: set[int] = set()
+        for term in (getattr(d, "p", None), getattr(d, "n", None),
+                     getattr(d, "out_p", None), getattr(d, "in_p", None)):
+            if term is not None:
+                out |= {p.net_index for p in term.pins}
+        return out
+
+    load_hosts = {d.designator for d in directives
+                  if isinstance(d, SinkSpec) and _nets(d) & rail_nets}
+    annotated = {d.designator for d in directives} - load_hosts
+    picks = sorted(on_rail & annotated)
+    if not picks:
+        picks = sorted(
+            des for des in on_rail - load_hosts
+            if des[:1].upper() == "U" and des[1:2].isdigit()
+        )
+    return picks
+
+
+def _open_loop_items(directives: list) -> list:
+    """Each directive reduced to the nets :mod:`fypa.open_loop` reasons
+    about (net indices), in the same order."""
+    from fypa import open_loop as OL
 
     def tnets(term) -> set[int]:
         if term is None:
@@ -4578,6 +4823,43 @@ def _analyze_open_loop_rails(
             items.append(OL.Item("series", out=tnets(d.p), inp=tnets(d.n)))
         else:
             items.append(OL.Item("ignore"))
+    return items
+
+
+def _unpowered_feeders(directives: list, items: list, rails, sink) -> list[str]:
+    """Labels of the regulators whose output lies on ``sink``'s rail - all
+    of them unpowered, or the sink would have been supplied."""
+    rail = rails.of(sink.inp)
+    return sorted({
+        directive_label(d) for d, it in zip(directives, items)
+        if it.kind == "regulator" and rails.of(it.out) & rail
+    })
+
+
+def _analyze_open_loop_rails(
+    directives: list, nets: list, extracted=None,
+) -> tuple[set[int], list[str]]:
+    """Pure open-loop analysis - no mutation.
+
+    Rails are nets joined by series elements (``ResistorSpec``); return
+    terminals (N / OUT_N / IN_N, normally GND) do not join rails - see
+    :mod:`fypa.open_loop`, which holds the rules: a sink needs its rail
+    supplied by a source (through any regulators), a source needs a load on
+    its rail, a regulator needs both. Returns ``(excluded_directive_indices,
+    warnings)``.
+
+    Shared by :func:`_flag_open_loop_rails` (which applies the exclusion and
+    surfaces the warnings) and :attr:`LoadedProject.is_solveable` (which only
+    needs to know whether any source survives) so the two never disagree - the
+    exact bug where ``is_solveable`` counted a source that the FEM build then
+    excluded, producing an empty ``Problem`` and a cryptic mesh failure.
+    """
+    from fypa import open_loop as OL
+
+    def _net_name(idx: int) -> str:
+        return nets[idx].name if 0 <= idx < len(nets) else "?"
+
+    items = _open_loop_items(directives)
     dropped, rails = OL.analyse(items)
 
     def rail_name(nets_of: set[int]) -> str:
@@ -4586,13 +4868,29 @@ def _analyze_open_loop_rails(
             names |= {_net_name(n) for n in OL.rail_members(rails, items, root)}
         return _rail_display_name(names or {_net_name(n) for n in nets_of})
 
+    def left_out_sources(nets_of: set[int]) -> str:
+        """The COPPER_LOAD sources on that rail, for a downstream message."""
+        return ", ".join(sorted({
+            directive_label(directives[j])
+            for j in OL.ideal_feeders(items, dropped, rails, nets_of)}))
+
     warnings: list[str] = []
     seen: set[tuple[str, str]] = set()
-    for i in sorted(dropped):
+    # The cause first: a source left out for its return strands everything
+    # below it, and those messages point back to this one.
+    order = sorted(dropped, key=lambda i: (dropped[i] != OL.COPPER_LOAD, i))
+    for i in order:
         d, it, why = directives[i], items[i], dropped[i]
         if isinstance(d, RegulatorSpec):
             label = directive_label(d)
-            if why == OL.INPUT_UNFED:
+            fed_by = (left_out_sources(it.inp) if why == OL.INPUT_UNFED
+                      else "")
+            if fed_by:
+                msg = (f"Regulator {label}: its input rail "
+                       f"{rail_name(it.inp)!r} is supplied only by {fed_by}, "
+                       f"which is left out (see its message), so it and the "
+                       f"loads it feeds will NOT be solved.")
+            elif why == OL.INPUT_UNFED:
                 msg = (f"Regulator {label}: nothing supplies its input rail "
                        f"{rail_name(it.inp)!r}, so it and the loads it feeds "
                        f"will NOT be solved. Add a SOURCE (or a regulator) on "
@@ -4602,6 +4900,25 @@ def _analyze_open_loop_rails(
                        f"{rail_name(it.out)!r}, so no current can flow and it "
                        f"will NOT be solved. Add a SINK (load) on that rail.")
             key = ("reg", label)
+        elif isinstance(d, SourceSpec) and why == OL.COPPER_LOAD:
+            rail = rail_name(it.out)
+            label = directive_label(d)
+            who = ("A source marker" if label.startswith("EDIT_")
+                   else f"Source {label}")
+            loads = OL.copper_loads(items, rails, it.out)
+            names = sorted({directive_label(directives[j]) for j in loads})
+            gnds = sorted({_net_name(n) for j in loads
+                           for n in (items[j].ret or
+                                     (items[j].out | items[j].inp) & rails.returns)})
+            shown = ", ".join(names[:4]) + (", ..." if len(names) > 4 else "")
+            gnd = " / ".join(gnds) or "a ground net"
+            msg = (f"{who} on rail {rail!r} has an ideal return (no ground "
+                   f"net), but {shown or 'a load'} on that rail return"
+                   f"{'s' if len(names) == 1 else ''} through {gnd} copper, "
+                   f"so that current has no way back to the source and the "
+                   f"rail has no valid solution. It will NOT be solved. Give "
+                   f"the source a ground net ({gnd}).")
+            key = ("srcret", label)
         elif isinstance(d, SourceSpec):
             rail = rail_name(it.out)
             msg = (f"Rail {rail!r}: has a SOURCE but no SINK - no current can "
@@ -4621,11 +4938,41 @@ def _analyze_open_loop_rails(
             key = ("noret", label)
         else:
             rail = rail_name(it.inp)
-            msg = (f"Rail {rail!r}: has a SINK but no SOURCE - no current can "
-                   f"flow, so this rail will NOT be solved. Add a SOURCE (supply) "
-                   f"on this rail to solve it. The sink marker is kept on the "
-                   f"design.")
+            feeders = _unpowered_feeders(directives, items, rails, it)
+            fed_by = left_out_sources(it.inp)
+            if fed_by:
+                feeders = [fed_by]   # no "add a driver" hint either
+                msg = (f"Rail {rail!r}: has a SINK, but its only supply "
+                       f"{fed_by} is left out (see its message), so this "
+                       f"rail will NOT be solved. The sink marker is kept on "
+                       f"the design.")
+            elif feeders:
+                # The rail has a supply - a regulator whose own input is
+                # unfed. "Add a SOURCE on this rail" would be wrong advice.
+                msg = (f"Rail {rail!r}: has a SINK, but the regulator that "
+                       f"supplies it ({', '.join(feeders)}) has no supply of "
+                       f"its own - no current can flow, so this rail will NOT "
+                       f"be solved. Supply the regulator's input to solve it. "
+                       f"The sink marker is kept on the design.")
+            else:
+                msg = (f"Rail {rail!r}: has a SINK but no SOURCE - no current "
+                       f"can flow, so this rail will NOT be solved. Add a "
+                       f"SOURCE (supply) on this rail to solve it. The sink "
+                       f"marker is kept on the design.")
             key = ("sink", rail)
+            if key not in seen and extracted is not None and not feeders:
+                members: set[int] = set()
+                for root in rails.of(it.inp):
+                    members |= set(OL.rail_members(rails, items, root))
+                drivers = _likely_rail_drivers(
+                    directives, extracted, members or set(it.inp))
+                if drivers:
+                    shown = ", ".join(drivers[:3]) + (
+                        ", ..." if len(drivers) > 3 else "")
+                    msg += (f" If {shown} drives this rail (a DAC or driver "
+                            f"output feeding the load), model that output as "
+                            f"PDN<n>_ROLE=DRIVER, which passes the load's "
+                            f"current through from its supply pin.")
         if key not in seen:
             seen.add(key)
             warnings.append(msg)
@@ -5049,7 +5396,7 @@ def collect_bridge_candidates(loaded: LoadedProject) -> list[dict]:
                 and getattr(series, "auto_reason", None)):
             # A low-value resistor FYPA modelled on its own: "auto", so the
             # Bridges tab offers "Disable auto-bridge" for it like a 0 Ω link.
-            # One the merge absorbed (sub-0.9 mΩ) is explained by the absorbed
+            # One the merge absorbed (sub-0.6 mΩ) is explained by the absorbed
             # branch instead - its nets really were merged.
             state = "auto"
             resistance = float(series.resistance)
@@ -5232,6 +5579,180 @@ def _flag_unannotated_bridges(loaded: LoadedProject) -> list[str]:
     return messages
 
 
+def _lumped_stand_in(d: RegulatorSpec, current: float) -> SinkSpec:
+    """A lumped regulator as a plain load drawing ``current`` from its
+    input. An external-FET stage moved IN_P onto its switch node (see
+    :func:`fypa.altium.smps_stage.finalize_smps_stages`), so it draws from
+    its VIN-side pads instead."""
+    p, n = d.in_p, d.in_n
+    if d.cut_resistance is not None and d.vin_sense_p is not None:
+        p, n = d.vin_sense_p, d.vin_sense_n or d.in_n
+    return SinkSpec(designator=d.designator, schdoc_name=d.schdoc_name,
+                    current=float(current), p=p, n=n,
+                    channel_index=d.channel_index)
+
+
+def _run_choice_exclusions(
+    directives: list, nets: list, extracted, off_idx: set[int],
+    lumped_idx: set[int],
+) -> tuple[set[int], list[str], dict[int, float]]:
+    """The Run chooser's choice applied to the open-loop analysis:
+    ``(excluded directive indices, warnings, {lumped regulator index: input
+    current})``.
+
+    Unticked loads (``off_idx``) are left out. Each lumped regulator
+    (``lumped_idx``) is analysed as a load on its input, so its output rail
+    - and everything that rail feeds - has no supply and drops out, while
+    its input rail keeps the draw. That draw is ``gain x`` the current of
+    the loads it leaves out (through any regulators between, each scaled by
+    its own gain and plus its quiescent current), plus its own quiescent
+    current. It ignores the copper losses beyond it, and a rail fed by two
+    lumped regulators is counted under each. A lumped regulator whose
+    output has no ticked load, or whose input nothing supplies, is simply
+    left out."""
+    from fypa import open_loop as OL
+    kept = [i for i in range(len(directives)) if i not in off_idx]
+    sub = [directives[i] for i in kept]
+    base_sub, base_warnings = _analyze_open_loop_rails(
+        sub, nets, extracted=extracted)
+    base = {kept[j] for j in base_sub} | off_idx
+    lump = {i for i in lumped_idx if i not in base}
+    if not lump:
+        return base, base_warnings, {}
+
+    trial = [_lumped_stand_in(directives[i], 0.0) if i in lump
+             else directives[i] for i in kept]
+    trial_sub, warnings = _analyze_open_loop_rails(
+        trial, nets, extracted=extracted)
+    excluded = {kept[j] for j in trial_sub} | off_idx
+    left_out = excluded - base           # what the lumping leaves out
+
+    # Walk each lumped regulator's output with the real directives (a
+    # nested lumped regulator is still a regulator here).
+    items = _open_loop_items(sub)
+    rails = OL.Rails(items)
+    draws: dict = {}
+    for j, i in enumerate(kept):
+        if i in left_out and items[j].kind in ("sink", "regulator"):
+            for r in rails.of(items[j].inp):
+                draws.setdefault(r, []).append(j)
+
+    def input_current(j: int, seen: set) -> float:
+        d = sub[j]
+        out = 0.0
+        for r in rails.of(items[j].out):
+            if r in seen:
+                continue
+            seen.add(r)
+            for k in draws.get(r, ()):
+                if k == j:
+                    continue
+                if isinstance(sub[k], SinkSpec):
+                    out += float(sub[k].current)
+                else:
+                    out += input_current(k, seen)
+        return (float(d.gain) * out
+                + float(getattr(d, "quiescent_current", 0.0) or 0.0))
+
+    pos = {i: j for j, i in enumerate(kept)}
+    lumped = {i: input_current(pos[i], set()) for i in sorted(lump)
+              if i not in excluded}
+    return excluded | lump, warnings, lumped
+
+
+def _reverse_sinks_on_negative_rails(loaded: LoadedProject) -> None:
+    """Turn round the current of every load on a negative rail.
+
+    A load is written with P on its rail and N on its return and a positive
+    current, and the solve draws that current out of P and returns it at N.
+    On a -15 V rail the real current runs the other way - out of GND,
+    through the load, into the -15 V copper - so the load's current is
+    negated there; P / N keep their places, so the rail stays the rail the
+    open-loop check groups by. A rail is negative when every SOURCE /
+    REGULATOR output on it is below 0 V; a rail with no supply, or supplies
+    of both signs, is left alone.
+
+    Idempotent - only a positive current is turned round - so a rebuild
+    (adaptive gain) is safe, and a load written with a negative ``PDN_I``
+    on a negative rail (the old workaround) is already right and stays.
+    The legacy negative-output form, ``OUT_P = GND`` with a positive
+    ``PDN_V``, puts no negative supply on any rail and is unaffected.
+    """
+    from fypa import open_loop as OL
+
+    directives = loaded.annotations.directives
+    items = _open_loop_items(directives)
+    rails = OL.Rails(items)
+    signs: dict = {}
+    for d, it in zip(directives, items):
+        if isinstance(d, (SourceSpec, RegulatorSpec)) and d.voltage:
+            for root in rails.of(it.out):
+                signs.setdefault(root, set()).add(d.voltage < 0)
+    negative = {root for root, s in signs.items() if s == {True}}
+    if not negative:
+        return
+    turned = 0
+    for i, (d, it) in enumerate(zip(directives, items)):
+        if (isinstance(d, SinkSpec) and d.current > 0
+                and rails.of(it.inp) & negative):
+            directives[i] = dataclasses.replace(d, current=-d.current)
+            turned += 1
+    if turned:
+        log.info("%d load(s) on a negative rail: their current flows from "
+                 "the return into the rail.", turned)
+
+
+def _voltage_points(d) -> tuple | None:
+    """Where a SOURCE / REGULATOR holds its voltage, as a hashable key: the
+    pads its constraint reads (the sense pads, else the output pads) on each
+    side; an ideal return is keyed by its return group. ``None`` for any
+    other directive."""
+    if isinstance(d, SourceSpec):
+        p, n = d.sense_p or d.p, d.sense_n or d.n
+    elif isinstance(d, RegulatorSpec):
+        p = d.out_sense_p or d.out_p
+        n = d.out_sense_n or d.out_n
+    else:
+        return None
+
+    def side(term):
+        if term is None:
+            return ("ideal", getattr(d, "return_group", None))
+        return frozenset((pin.layer_id, pin.net_index,
+                          round(float(pin.point.x), 4),
+                          round(float(pin.point.y), 4)) for pin in term.pins)
+
+    return side(p), side(n)
+
+
+def _refuse_shared_voltage_points(loaded: LoadedProject) -> None:
+    """Stop the solve when two supplies hold a voltage between exactly the
+    same points - the same sense (or output) pads on both sides.
+
+    Each SOURCE / REGULATOR adds one "V(p) - V(n) = V" row to the system;
+    two identical rows leave it with no unique answer, and the solve comes
+    back with voltages in the megavolts behind a warning that blames
+    floating copper. The usual cause is a multi-phase converter set up as
+    one REGULATOR per phase, all sensing the same point."""
+    seen: dict[tuple, object] = {}
+    for d in loaded.annotations.directives:
+        if getattr(d, "solve_excluded", False):
+            continue
+        key = _voltage_points(d)
+        if key is None:
+            continue
+        other = seen.get(key)
+        if other is None:
+            seen[key] = d
+            continue
+        raise ValueError(
+            f"{directive_label(other)} and {directive_label(d)} both hold "
+            "their voltage between the same pads, so the solve has no "
+            "single answer. Two supplies can't both set one voltage: for a "
+            "multi-phase converter use one REGULATOR with PDN_PHASE_NETS "
+            "(user guide 4.7), otherwise remove or move one of them.")
+
+
 def _flag_open_loop_rails(loaded: LoadedProject) -> list[str]:
     """Find rails that can't carry current - an analysis group holding only
     sources (``SourceSpec`` / ``RegulatorSpec``) or only sinks (``SinkSpec``)
@@ -5256,7 +5777,57 @@ def _flag_open_loop_rails(loaded: LoadedProject) -> list[str]:
     if not hasattr(loaded.annotations, "open_loop_rails"):
         loaded.annotations.open_loop_rails = []
 
-    excluded_idx, warnings = _analyze_open_loop_rails(directives, nets)
+    # Loads left out of this run (the Run chooser): analyse the rails as if
+    # they weren't there, so a rail left with no load is left out too - its
+    # source, and a regulator feeding it, then draw nothing either.
+    off_idx = {i for i, d in enumerate(directives)
+               if isinstance(d, SinkSpec)
+               and directive_label(d).upper() in RUN_LOADS_OFF}
+    # Regulators whose output copper is left out (the Run chooser's Output
+    # copper column): each is solved as a load on its input rail.
+    lumped_idx = {i for i, d in enumerate(directives)
+                  if isinstance(d, RegulatorSpec)
+                  and directive_label(d).upper() in RUN_REGULATORS_LUMPED}
+    loaded.lumped_regulators = []
+    if off_idx or lumped_idx:
+        excluded_idx, sub_warnings, lumped = _run_choice_exclusions(
+            directives, nets, loaded.extracted, off_idx, lumped_idx)
+        # A rail emptied by the choice is no design fault: keep only the
+        # warnings a full run would give too.
+        _full_excluded, full_warnings = _analyze_open_loop_rails(
+            directives, nets, extracted=loaded.extracted,
+        )
+        warnings = [w for w in sub_warnings if w in set(full_warnings)]
+        emptied = sorted({directive_label(directives[i])
+                          for i in excluded_idx - off_idx - _full_excluded
+                          - lumped.keys()})
+        if off_idx:
+            off_labels = sorted(directive_label(directives[i])
+                                for i in off_idx)
+            log.info("This run leaves out %d load(s) unticked in the Run "
+                     "chooser: %s", len(off_labels), ", ".join(off_labels))
+        for i, current in sorted(lumped.items()):
+            d = directives[i]
+            loaded.lumped_regulators.append(
+                (directive_label(d), _lumped_stand_in(d, current)))
+            log.info("Regulator %s: output copper left out in the Run "
+                     "chooser, so it is solved as a %.4g A load on its "
+                     "input (gain %.4g x the loads beyond it, plus "
+                     "quiescent)", directive_label(d), current, d.gain)
+        if emptied:
+            log.info("…and with them, nothing left to supply: %s",
+                     ", ".join(emptied))
+        if not any(i not in excluded_idx
+                   and isinstance(d, (SourceSpec, RegulatorSpec))
+                   for i, d in enumerate(directives)):
+            raise ValueError(
+                "The loads ticked for this run leave no rail with both a "
+                "supply and a load, so there is nothing to solve. Tick at "
+                "least one load on a supplied rail in the Run chooser.")
+    else:
+        excluded_idx, warnings = _analyze_open_loop_rails(
+            directives, nets, extracted=loaded.extracted,
+        )
 
     # Reconcile (don't accumulate). The GUI hands the worker its in-memory
     # LoadedProject back for every Solve, so this can run repeatedly on the
@@ -5416,6 +5987,10 @@ def _split_prebuilt_per_net_layers(
     return active, done
 
 
+# Thousands of small networks, connections and resistors, all kept by the
+# result: a full collection partway through finds nothing to free and cost
+# 0.3 s on large boards. Restore the caller's GC state on exit.
+@paused_gc()
 def build_problem(
     loaded: LoadedProject,
     per_net_layers: list[GeometryLayer] | None = None,
@@ -5454,14 +6029,15 @@ def build_problem(
       belonging to other rails / signal nets via the Overlays control.
       The FEM itself only uses the active subset.
     """
-    import numpy as np
 
     # Flag (and warn about) single-type rails - only sources or only sinks,
     # which can't carry current. Their directives are marked solve_excluded
     # and left out of the networks below, but kept in
     # ``loaded.annotations.directives`` so the viewer still draws the markers.
     # Their copper stays an "active" net so it's still visible in the result.
+    _reverse_sinks_on_negative_rails(loaded)
     _flag_open_loop_rails(loaded)
+    _refuse_shared_voltage_points(loaded)
 
     # Build padne Layers per (physical_layer, net) - so each net is its own
     # conductor in the FEM and cross-net unioning artefacts cannot bleed
@@ -5482,6 +6058,7 @@ def build_problem(
     # Build the (layer, net) → pin/via XY indexes used by the stub filter.
     pin_xys_by_pair = _collect_pin_xys_per_layer_net(
         loaded.annotations.directives,
+        getattr(loaded, "absorbed_bridges", ()) or (),
     )
     via_xys_by_pair = _collect_via_xys_per_layer_net(active_sites)
 
@@ -5527,9 +6104,11 @@ def build_problem(
     layer_by_layer_and_net: dict[tuple[int, int], _pp.Layer] = {}
     stub_pieces_by_pair: dict[tuple[int, int], list] = {}
     skipped_empty_pairs = 0
-    for gl in active_layers:
-        if active_nets and gl.net_index not in active_nets:
-            continue  # belt-and-braces - active_layers is already filtered
+    solver_layers = [g for g in active_layers if not active_nets or g.net_index in active_nets]
+    geometry_key, geometry = _problem_geometry.lookup(
+        solver_layers, pin_xys_by_pair, active_sites)
+    filtered_pieces = []
+    for i, gl in enumerate(solver_layers):
         key = (gl.layer_id, gl.net_index)
         # Drop only truly-floating stub pieces - copper sub-islands with no
         # directive pin AND no via touchdown at all. Those have no reference
@@ -5537,29 +6116,20 @@ def build_problem(
         # dead-end island is KEPT: its via anchors it to the layer it
         # bridges to, so the FEM solves it cleanly (it takes that far-side
         # voltage at zero current) - see _filter_stub_pieces for the why.
-        # Both filters query the same pin/via anchor index for this
-        # (layer, net) - build it once and share it.
-        anchor_index = _build_anchor_index(
-            pin_xys_by_pair.get(key, []),
-            via_xys_by_pair.get(key, []),
-        )
-        filtered_shape, dropped_pieces = _filter_stub_pieces(
-            gl.shape,
-            pin_xys_by_pair.get(key, []),
-            via_xys_by_pair.get(key, []),
-            anchor_index=anchor_index,
-        )
+        # The stub filter already requires an anchor for every kept piece,
+        # including tiny slivers. A second area pass cannot drop anything.
+        if geometry is None:
+            filtered_shape, dropped_pieces = _filter_stub_pieces(
+                gl.shape, pin_xys_by_pair.get(key, []), via_xys_by_pair.get(key, []))
+            if geometry_key is not None:
+                filtered_pieces.append((
+                    None if filtered_shape is gl.shape else filtered_shape, tuple(dropped_pieces)))
+        else:
+            filtered_shape, dropped_pieces = geometry.pieces[i]
+            if filtered_shape is None:
+                filtered_shape = gl.shape
         if dropped_pieces:
             stub_pieces_by_pair.setdefault(key, []).extend(dropped_pieces)
-        filtered_shape, tiny_dropped = _filter_tiny_pieces(
-            filtered_shape,
-            _MIN_FEM_MESH_PIECE_AREA_MM2,
-            pin_xys_by_pair.get(key, []),
-            via_xys_by_pair.get(key, []),
-            anchor_index=anchor_index,
-        )
-        if tiny_dropped:
-            stub_pieces_by_pair.setdefault(key, []).extend(tiny_dropped)
         if filtered_shape.is_empty:
             # Every piece on this (layer, net) was a stub - skip the
             # padne Layer entirely. Directives/vias that wanted to land
@@ -5607,9 +6177,7 @@ def build_problem(
         for key, padne_layer in layer_by_layer_and_net.items():
             lid, ni = key
             net_name = _diag_net_name(ni)
-            geoms = (list(padne_layer.shape.geoms)
-                     if padne_layer.shape.geom_type == "MultiPolygon"
-                     else [padne_layer.shape])
+            geoms = padne_layer.geoms
             # Dedupe vias by 1µm to match the stub filter.
             via_xys_raw = via_xys_by_pair.get(key, [])
             via_xys_unique = list(
@@ -5664,30 +6232,28 @@ def build_problem(
     # "ferrite bead's pads aren't on the same electrical island as the loads."
     nets_with_pins: dict[int, list[tuple[int, int, str, str]]] = {}
     # ↑ {net_idx: [(layer_id, piece_idx, designator, role), ...]}
-    pieces_by_net: dict[int, list[tuple[int, int, shapely.geometry.base.BaseGeometry]]] = {}
-    # ↑ {net_idx: [(layer_id, piece_idx, piece_polygon), ...]}
-    via_xys_by_net: dict[int, list[tuple[float, float]]] = {}
+    pieces_by_net = _copper_pieces_by_net(layer_by_layer_and_net)
+    if geometry is None:
+        site_contacts = _via_site_contacts(active_sites, pieces_by_net)
+        if geometry_key is not None:
+            _problem_geometry.remember(
+                solver_layers, geometry_key, filtered_pieces, site_contacts, pp_layers)
+    else:
+        site_contacts = geometry.contacts
+    via_xys_by_net: dict[int, dict[tuple[int, int], tuple[float, float]]] = {}
     for key, padne_layer in layer_by_layer_and_net.items():
         lid, ni = key
-        geoms = (list(padne_layer.shape.geoms)
-                 if padne_layer.shape.geom_type == "MultiPolygon"
-                 else [padne_layer.shape])
-        for pi, piece in enumerate(geoms):
-            pieces_by_net.setdefault(ni, []).append((lid, pi, piece))
+        geoms = padne_layer.geoms
         for x, y, des, role in pin_owner_by_pair.get(key, []):
+            pt = shapely.geometry.Point(x, y)
             for pi, piece in enumerate(geoms):
-                if piece.intersects(shapely.geometry.Point(x, y)):
+                if piece.intersects(pt):
                     nets_with_pins.setdefault(ni, []).append((lid, pi, des, role))
                     break
-        # Collect via XYs for this net (deduped)
-        if ni not in via_xys_by_net:
-            via_xys_by_net[ni] = []
-        seen = {(round(x*1000), round(y*1000)) for x, y in via_xys_by_net[ni]}
-        for x, y in via_xys_by_pair.get(key, []):
-            k_xy = (round(x*1000), round(y*1000))
-            if k_xy not in seen:
-                seen.add(k_xy)
-                via_xys_by_net[ni].append((x, y))
+        # The warning has always used the first XY in each micron cell.
+        first_xy = via_xys_by_net.setdefault(ni, {})
+        for xy in via_xys_by_pair.get(key, []):
+            first_xy.setdefault((round(xy[0]*1000), round(xy[1]*1000)), xy)
 
     # User-facing connectivity warnings - a SOURCE and SINK that should drive
     # current through this net but land on copper islands with no path between
@@ -5697,6 +6263,8 @@ def build_problem(
     # current). The viewer lists them in its Design issues panel.
     connectivity_warnings: list[str] = []
     for ni, pieces in pieces_by_net.items():
+        if len(pieces) < 2 or len(nets_with_pins.get(ni, ())) < 2:
+            continue  # A split across two components requires at least two pins.
         # Union-Find over piece indices for this net.
         parent = list(range(len(pieces)))
         def _find(i: int) -> int:
@@ -5708,33 +6276,20 @@ def build_problem(
             ra, rb = _find(a), _find(b)
             if ra != rb:
                 parent[rb] = ra
-        # For each via XY on this net, union all pieces containing it.
-        # The naive form tested every via against every piece -
-        # O(vias x pieces) Python-level shapely calls, which on a ground net
-        # with tens of thousands of vias and dozens of fragmented pieces was
-        # the dominant cost of build_problem. One STRtree over the net's
-        # pieces plus a single vectorised point query does the whole net's
-        # containment test in C; the (input, piece) pairs come back sorted by
-        # input index, so consecutive equal-input rows are exactly the pieces
-        # one via touches.
-        via_list = via_xys_by_net.get(ni, [])
-        if via_list and len(pieces) > 1:
-            piece_geoms = [piece for (_, _, piece) in pieces]
-            tree = shapely.strtree.STRtree(piece_geoms)
-            via_points = shapely.points(
-                np.asarray(via_list, dtype=np.float64)
-            )
-            qi, ti = tree.query(via_points, predicate="intersects")
-            start = 0
-            n_hits = qi.shape[0]
-            while start < n_hits:
-                end = start + 1
-                while end < n_hits and qi[end] == qi[start]:
-                    end += 1
-                base = int(ti[start])
-                for k in range(start + 1, end):
-                    _union(base, int(ti[k]))
-                start = end
+        # Reuse the exact point-in-piece hits. Only this diagnostic uses the
+        # rounded selection above, including pieces outside a barrel's span.
+        if ni in site_contacts.piece_hits:
+            via_list = set(via_xys_by_net[ni].values())
+            pi, vi = site_contacts.piece_hits[ni]
+            first: dict[tuple[float, float], int] = {}
+            for piece_id, via_id in zip(pi.tolist(), vi.tolist()):
+                site = active_sites[via_id]
+                point_xy = (site.x_mm, site.y_mm)
+                if point_xy not in via_list:
+                    continue
+                base = first.setdefault(point_xy, piece_id)
+                if base != piece_id:
+                    _union(base, piece_id)
 
         _union_absorbed_bridge_ends(loaded.absorbed_bridges, ni, pieces, _union)
 
@@ -5912,8 +6467,12 @@ def build_problem(
 
     networks: list[_pp.Network] = []
     # Every SINK is a copper-sensitivity target, keyed by the same label the
-    # solve metadata gives it ("U5", "U7#1") so the viewer can match them.
+    # solve metadata gives it ("U5", "U7#1") so the viewer can match them -
+    # unless Settings > Copper sensitivity turns it off, or leaves the load
+    # out (COPPER_SENSITIVITY / SENSITIVITY_LOADS_OFF). Per rail, a rail's
+    # loads share one field (SENSITIVITY_PER_RAIL).
     sensitivity_targets: list[tuple[str, _pp.BaseLumped]] = []
+    sensitivity_rails: dict[str, list[str]] = {}
     # Each diode with a curve's network, so the solve can move it onto its curve.
     diode_networks: dict[str, _pp.Network] = {}
     for d in loaded.annotations.directives:
@@ -5927,12 +6486,29 @@ def build_problem(
                         type(d).__name__, d.designator)
             continue
         networks.append(net)
-        if isinstance(d, SinkSpec) and isinstance(
-                net.elements[0], _pp.CurrentSource):
+        if (COPPER_SENSITIVITY and isinstance(d, SinkSpec)
+                and isinstance(net.elements[0], _pp.CurrentSource)
+                and directive_label(d).upper() not in SENSITIVITY_LOADS_OFF):
             sensitivity_targets.append((directive_label(d), net.elements[0]))
+            if SENSITIVITY_PER_RAIL:
+                rail = _sink_rail_name(d, loaded.extracted.nets)
+                sensitivity_rails.setdefault(rail, []).append(
+                    directive_label(d))
         if _diode_curve.is_diode(d):
             diode_networks[_channel_label(d.designator, d.channel_index)] = net
     loaded.diode_networks = diode_networks
+    # Regulators whose output copper this run leaves out: their regulator
+    # directive is solve_excluded above, and a load on their input stands
+    # in for them (see _run_choice_exclusions). Not a Copper ROI target.
+    for label, stand_in in getattr(loaded, "lumped_regulators", ()) or ():
+        net = _directive_to_network(stand_in, layer_by_layer_and_net,
+                                    return_ref_nodes)
+        if net is None:
+            log.warning("Regulator %s: its input pads landed on no copper, "
+                        "so its lumped %.4g A load is left out of this run.",
+                        label, stand_in.current)
+            continue
+        networks.append(net)
 
     # Warn when a REGULATOR draws input current from a net that is also
     # downstream of a SERIES element (ferrite bead, inductor DCR, etc.).
@@ -5996,17 +6572,11 @@ def build_problem(
         # pieces of the same net - i.e. doing useful work).
         p_pt = shapely.geometry.Point(bridge.p_x_mm, bridge.p_y_mm)
         n_pt = shapely.geometry.Point(bridge.n_x_mm, bridge.n_y_mm)
-        p_geoms = (list(p_layer.shape.geoms)
-                   if p_layer.shape.geom_type == "MultiPolygon"
-                   else [p_layer.shape])
-        n_geoms = (list(n_layer.shape.geoms)
-                   if n_layer.shape.geom_type == "MultiPolygon"
-                   else [n_layer.shape])
         p_piece_idx = next(
-            (i for i, g in enumerate(p_geoms) if g.intersects(p_pt)), None
+            (i for i, g in enumerate(p_layer.geoms) if g.intersects(p_pt)), None
         )
         n_piece_idx = next(
-            (i for i, g in enumerate(n_geoms) if g.intersects(n_pt)), None
+            (i for i, g in enumerate(n_layer.geoms) if g.intersects(n_pt)), None
         )
         log.info(
             "Bridge %s (R=%.4g Ω): P→piece#%s @(%.3f, %.3f), "
@@ -6060,6 +6630,7 @@ def build_problem(
     layer_z_mm = _layer_z_centers_mm(loaded.extracted, enabled)
     coupling, segment_records = _coupling_networks(
         active_sites, layer_by_layer_and_net, layer_z_mm,
+        site_contacts=site_contacts,
     )
     if coupling:
         log.info("Added %d inter-layer coupling network(s) from %d active-net "
@@ -6086,6 +6657,9 @@ def build_problem(
         networks=networks,
         project_name=loaded.project_name,
         sensitivity_targets=tuple(sensitivity_targets),
+        sensitivity_groups=tuple(
+            (f"rail:{rail}", tuple(keys))
+            for rail, keys in sorted(sensitivity_rails.items())),
     )
     # Join the backgrounded non-active-net union - it has been running while
     # the FEM assembly above ran. per_net_layers must carry every net: the
@@ -6104,7 +6678,9 @@ def _count_user_net_references(proj: ExtractedProject) -> dict[str, int]:
     schematic parameters. Used to pick a sensible canonical when merging
     nets: the net the user wrote in their annotations stays as-is, so
     no annotation updates are required after the merge."""
-    pdn_net_key_re = re.compile(r"^PDN(\d+)?_.*_NET$", re.IGNORECASE)
+    pdn_net_key_re = re.compile(
+        r"^PDN(\d+)?(\[[^\]]*\])?_.*_NET$", re.IGNORECASE,
+    )
     counts: dict[str, int] = {}
     for comp in proj.sch_components:
         for key, value in comp.parameters.items():
@@ -6419,9 +6995,40 @@ def _premerge_primitive_nets(
     return out
 
 
-def build_premerged_copper_records(loaded: LoadedProject) -> list[dict]:
+def _premerged_layers(proj, assignments):
+    """Build just the moved primitives, in the saved order and original nets."""
+    from fypa.altium_geometry import (
+        _shapes_to_geometry_layers,
+        build_net_layer_shapes,
+    )
+    replaced: dict = {}
+    canonical_of: dict[int, int] = {}
+    for kind, idx_map in zip(_REMAPPED_PRIMITIVE_KINDS, assignments, strict=True):
+        items = getattr(proj, kind, ()) or ()
+        keep = []
+        for i, orig in idx_map:
+            if 0 <= i < len(items):
+                canonical_of[orig] = int(items[i].net_index)
+                keep.append(dataclasses.replace(items[i], net_index=orig))
+        replaced[kind] = tuple(keep)
+    # Plane floods are reported as whole-layer records above; building
+    # them here would flood each plane with its (canonical) net again.
+    replaced["stackup"] = tuple(
+        dataclasses.replace(s, plane_net_name=None) if s.is_plane else s
+        for s in proj.stackup)
+    sub = dataclasses.replace(proj, **replaced)
+    enabled = sub.enabled_copper_layer_ids()
+    shapes = build_net_layer_shapes(sub, enabled, include_vias=True)
+    shapes = {k: v for k, v in shapes.items() if k[1] in canonical_of}
+    layers = _shapes_to_geometry_layers(sub, shapes)
+    return layers, canonical_of
+
+
+def build_premerged_copper_records(
+    loaded: LoadedProject, viewer_geometry: ViewerGeometry | None = None,
+) -> list[dict]:
     """Copper outlines of every net the low-Ω merge folded away, under its
-    ORIGINAL name, for the viewer's hover ("Net = +12V (HS_SNS)").
+    ORIGINAL name, for the viewer's hover ("Net: HS_SNS → +12V").
 
     After the merge each primitive carries only the canonical net, so the
     copper that used to be HS_SNS is indistinguishable from +12V's own. This
@@ -6450,38 +7057,21 @@ def build_premerged_copper_records(loaded: LoadedProject) -> list[dict]:
                     "canonical": canonical or "", "whole_layer": True,
                     "polygons": []})
     try:
-        from fypa.altium_geometry import (
-            _shapes_to_geometry_layers,
-            build_net_layer_shapes,
-        )
-        replaced: dict = {}
-        canonical_of: dict[int, int] = {}
-        for kind in _REMAPPED_PRIMITIVE_KINDS:
-            idx_map = moved.get(kind)
-            if not idx_map:
-                if kind != "split_planes":
-                    replaced[kind] = ()
-                continue
-            items = getattr(proj, kind, ()) or ()
-            keep = []
-            for i, orig in idx_map.items():
-                if 0 <= i < len(items):
-                    canonical_of[orig] = int(items[i].net_index)
-                    keep.append(dataclasses.replace(items[i], net_index=orig))
-            replaced[kind] = tuple(keep)
-        replaced.setdefault("split_planes", ())
-        # Plane floods are reported as whole-layer records above; building
-        # them here would flood each plane with its (canonical) net again.
-        replaced["stackup"] = tuple(
-            dataclasses.replace(s, plane_net_name=None) if s.is_plane else s
-            for s in proj.stackup)
-        sub = dataclasses.replace(proj, **replaced)
-        enabled = sub.enabled_copper_layer_ids()
-        shapes = build_net_layer_shapes(sub, enabled, include_vias=True)
-        shapes = {k: v for k, v in shapes.items() if k[1] in canonical_of}
-        layers = _shapes_to_geometry_layers(sub, shapes)
+        # The mapping is mutable. Freeze its order and positions once for
+        # both the key and the build, so they cannot describe different edits.
+        key = tuple(tuple((moved.get(k) or {}).items()) for k in _REMAPPED_PRIMITIVE_KINDS)
+        if viewer_geometry is not None and not viewer_geometry.matches(proj):
+            viewer_geometry = None
+        cached = viewer_geometry.hover if viewer_geometry is not None else None
+        if cached is not None and cached[0] == key:
+            _, layers, aliases = cached
+        else:
+            layers, canonical_of = _premerged_layers(proj, key)
+            aliases = canonical_of.items()
+            if viewer_geometry is not None:
+                viewer_geometry.remember_hover(key, layers, canonical_of)
         records = _build_all_copper_records(layers, _name)
-        by_name = {_name(o): _name(c) for o, c in canonical_of.items()}
+        by_name = {_name(o): _name(c) for o, c in aliases}
         for rec in records:
             rec["canonical"] = by_name.get(rec["net"], "")
             out.append(rec)
@@ -6571,6 +7161,9 @@ def load_project(prjpcb_path: str | Path,
                  cache_dir: str | Path | None = None,
                  read_cache: bool = True,
                  variant: str | None = None,
+                 *,
+                 strict_inputs: bool = False,
+                 on_stage=None,
                  ) -> LoadedProject:
     """Load and prepare an Altium project for PDN analysis.
 
@@ -6607,13 +7200,25 @@ def load_project(prjpcb_path: str | Path,
     parameters replace the base ones. Like ``no_auto_bridge`` it has to act
     here, before the net merge. See :mod:`fypa.altium.variants`.
 
+    With ``strict_inputs``, a missing named variant or a power tree that
+    cannot be read stops a headless check. The GUI can still recover.
+
+    ``on_stage(text, done, total)``, when given, is told as each stage
+    starts - the viewer's background design load shows it on a progress
+    toast. It runs on the loading thread.
+
     Auto-merge pass: SERIES directives below
     :data:`NET_MERGE_RESISTANCE_THRESHOLD_OHM` are detected as electrical
     shorts and their two nets are merged into one before geometry
     building. This eliminates the fragile two-net topology that creates
     large ground-balancing currents in the FEM solver.
     """
+    def _stage(text: str, done: int) -> None:
+        if on_stage is not None:
+            on_stage(text, done, 2)
+
     log.info("Stage 1/2: extracting %s", Path(prjpcb_path).name)
+    _stage("Reading the board and schematics", 0)
     _t = time.monotonic()
     extracted = extract_project(prjpcb_path, pcbdoc_selector=pcbdoc_selector,
                                 cache_dir=cache_dir,
@@ -6639,6 +7244,8 @@ def load_project(prjpcb_path: str | Path,
             applied = applied_designators(params, extracted)
             new_extracted, more = apply_to_project(extracted, params)
         except Exception as e:
+            if strict_inputs:
+                raise ValueError(f"Cannot apply power tree {pdn_json}. {e}") from e
             pdn_notes = [f"pdn.json: {Path(pdn_json).name} not applied "
                          f"({type(e).__name__}: {e}); the design is loaded without it"]
             log.warning("  %s", pdn_notes[0])
@@ -6654,6 +7261,8 @@ def load_project(prjpcb_path: str | Path,
     from fypa.altium.variants import (apply_param_overrides, bind_to_board,
                                       read_variants, resolve_variant)
     variant_choice = resolve_variant(read_variants(prjpcb_path), variant)
+    if strict_inputs and variant and variant_choice.note:
+        raise ValueError(f"Unknown assembly variant {variant!r}.")
     # Point each entry at the part Altium means (by UniqueId), not the
     # designator the variant was written with - see bind_to_board.
     variant_choice = _dc_replace(variant_choice, variant=bind_to_board(
@@ -6693,11 +7302,14 @@ def load_project(prjpcb_path: str | Path,
                 f"Altium's unique ID as Altium does ({shown}{more})")
 
     log.info("Stage 2/2: parsing PDN_* annotations (pass 1: discover merges)")
+    _stage("Reading the PDN settings", 1)
     _t = time.monotonic()
-    initial_annotations = parse_annotations(
-        extracted, enabled_layers=enabled, no_auto_bridge=no_auto_bridge,
-        auto_series_max_ohm=auto_series_max_ohm,
-        skip_designators=not_fitted or None)
+    from fypa.altium.annotations import sheet_netlist_cache
+    with sheet_netlist_cache(cache_dir):
+        initial_annotations = parse_annotations(
+            extracted, enabled_layers=enabled, no_auto_bridge=no_auto_bridge,
+            auto_series_max_ohm=auto_series_max_ohm,
+            skip_designators=not_fitted or None)
     log.info("Stage 2/2: annotations (pass 1) done in %.2fs",
              time.monotonic() - _t)
 

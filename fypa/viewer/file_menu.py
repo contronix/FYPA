@@ -125,57 +125,42 @@ class _FileMenuMixin:
         """File menu so the viewer can be used standalone - pick a .PrjPcb
         to solve and view, save the current solution, or open a
         previously-pickled solution."""
-        from fypa.viewer.app_menus import _build_help_menu
+        from fypa.viewer.app_menus import _build_design_menu, _build_help_menu
         from fypa.viewer.project_open import (
-            KICAD_IMPORT_CLEAN_LABEL,
-            KICAD_IMPORT_CLEAN_SHORTCUT,
-            KICAD_IMPORT_LABEL,
-            KICAD_IMPORT_SHORTCUT,
-            _altium_import_auto_solve_status_tip,
-            _altium_import_clean_status_tip,
-            _kicad_import_status_tip,
+            OPEN_DESIGN_CLEAN_LABEL,
+            OPEN_DESIGN_CLEAN_SHORTCUT,
+            OPEN_DESIGN_LABEL,
+            open_design_status_tip,
         )
         mb = self.menuBar()
         file_menu = mb.addMenu("&File")
 
-        open_proj = QAction("&Import Altium Design…", self)
-        open_proj.setShortcut(QKeySequence.Open)         # Ctrl+O
-        open_proj.setStatusTip(
-            _altium_import_auto_solve_status_tip(
-                load_auto_solve_on_import(),
-            )
-        )
-        open_proj.triggered.connect(
-            lambda: self._on_menu_open_project(clean=False)
-        )
-        file_menu.addAction(open_proj)
-        self._act_import_altium = open_proj
+        open_design = QAction(OPEN_DESIGN_LABEL, self)
+        open_design.setShortcut(QKeySequence.Open)         # Ctrl+O
+        open_design.setStatusTip(
+            open_design_status_tip(load_auto_solve_on_import()))
+        open_design.triggered.connect(
+            lambda: self._on_menu_open_design(clean=False))
+        file_menu.addAction(open_design)
+        self._act_open_design = open_design
 
-        open_proj_clean = QAction("Import Altium Design (&Clean)…", self)
-        open_proj_clean.setShortcut("Ctrl+Shift+L")
-        open_proj_clean.setStatusTip(
-            _altium_import_clean_status_tip(load_auto_solve_on_import()),
-        )
-        open_proj_clean.triggered.connect(
-            lambda: self._on_menu_open_project(clean=True)
-        )
-        file_menu.addAction(open_proj_clean)
+        open_design_clean = QAction(OPEN_DESIGN_CLEAN_LABEL, self)
+        open_design_clean.setShortcut(OPEN_DESIGN_CLEAN_SHORTCUT)
+        open_design_clean.setStatusTip(
+            open_design_status_tip(load_auto_solve_on_import(), clean=True))
+        open_design_clean.triggered.connect(
+            lambda: self._on_menu_open_design(clean=True))
+        file_menu.addAction(open_design_clean)
 
-        open_kicad = QAction(KICAD_IMPORT_LABEL, self)
-        open_kicad.setShortcut(KICAD_IMPORT_SHORTCUT)
-        open_kicad.setStatusTip(
-            _kicad_import_status_tip(load_auto_solve_on_import()))
-        open_kicad.triggered.connect(
-            lambda: self._on_menu_open_kicad(clean=False))
-        file_menu.addAction(open_kicad)
-
-        open_kicad_clean = QAction(KICAD_IMPORT_CLEAN_LABEL, self)
-        open_kicad_clean.setShortcut(KICAD_IMPORT_CLEAN_SHORTCUT)
-        open_kicad_clean.setStatusTip(
-            _kicad_import_status_tip(load_auto_solve_on_import(), clean=True))
-        open_kicad_clean.triggered.connect(
-            lambda: self._on_menu_open_kicad(clean=True))
-        file_menu.addAction(open_kicad_clean)
+        open_gerber = QAction("Import &Gerber Files…", self)
+        open_gerber.setShortcut("Ctrl+G")
+        open_gerber.setStatusTip(
+            "Pick a set of Gerber (RS-274X) + Excellon drill files; "
+            "FYPA imports them and opens the editor so you can add "
+            "sources / sinks."
+        )
+        open_gerber.triggered.connect(self._on_menu_import_gerber)
+        file_menu.addAction(open_gerber)
 
         reload_design = QAction("Reload &Design", self)
         reload_design.setShortcut("Ctrl+R")
@@ -188,7 +173,7 @@ class _FileMenuMixin:
         file_menu.addAction(reload_design)
         self._act_reload_design = reload_design
 
-        solve = QAction("Sol&ve", self)
+        solve = QAction("R&un", self)
         solve.setShortcut("F5")
         solve.setStatusTip(
             "Run the solver with the current setup and settings - the Solve "
@@ -201,27 +186,8 @@ class _FileMenuMixin:
         # "Solve automatically on import" is set in Settings > General options,
         # not the File menu; the import flow reads the persisted pref directly.
 
-        open_gerber = QAction("Import &Gerber Files…", self)
-        open_gerber.setShortcut("Ctrl+G")
-        open_gerber.setStatusTip(
-            "Pick a set of Gerber (RS-274X) + Excellon drill files; "
-            "FYPA imports them and opens the editor so you can add "
-            "sources / sinks."
-        )
-        open_gerber.triggered.connect(self._on_menu_import_gerber)
-        file_menu.addAction(open_gerber)
-
         from fypa.viewer.tomachie_menu import add_load_custom_menu
         add_load_custom_menu(self, file_menu)
-
-        open_projfile = QAction("Open &Project File…", self)
-        open_projfile.setShortcut("Ctrl+Shift+P")
-        open_projfile.setStatusTip(
-            "Open a .fypa project file - its linked solution plus any "
-            "editor-mode changes."
-        )
-        open_projfile.triggered.connect(self._on_menu_open_project_file)
-        file_menu.addAction(open_projfile)
 
         # Main window only (the launcher has the Recent side panel): one
         # item, no submenu - it pops up the same list the launcher shows.
@@ -294,6 +260,26 @@ class _FileMenuMixin:
         export_paraview.triggered.connect(self._on_menu_export_paraview)
         export_menu.addAction(export_paraview)
 
+        export_topology = QAction("&Topology Debug Files…", self)
+        export_topology.setStatusTip(
+            "Write topology.pkl, wiring.json and topology.svg (the Topology "
+            "tab's diagram and wiring) into a folder of your choice, for "
+            "offline debugging."
+        )
+        export_topology.triggered.connect(self._topology_dump_debug)
+        export_menu.addAction(export_topology)
+
+        export_fyta = QAction("Heat for &FYTA…", self)
+        export_fyta.setStatusTip(
+            "Write the solved part powers and copper heat as a .fyheat file "
+            "for FYTA, the thermal analyser (File > Import FYPA Results…)."
+        )
+        export_fyta.triggered.connect(self._on_menu_export_fyta_heat)
+        export_menu.addAction(export_fyta)
+
+        file_menu.addSeparator()
+        self._add_settings_file_actions(file_menu)
+
         file_menu.addSeparator()
         close_proj = QAction("&Close Project", self)
         close_proj.setShortcut("Ctrl+W")
@@ -309,8 +295,9 @@ class _FileMenuMixin:
         quit_act.triggered.connect(self.close)
         file_menu.addAction(quit_act)
 
-        # Menu bar order: File, View, Reports, Help.
+        # Menu bar order: File, View, Design, Reports, Help.
         self._build_view_menu()
+        _build_design_menu(self)
         self._build_reports_menu()
         _build_help_menu(self)
 
@@ -433,6 +420,18 @@ class _FileMenuMixin:
         )
         fit_act.triggered.connect(self._fit_board_to_view)
         view_menu.addAction(fit_act)
+
+        # Ctrl+F is the window hotkey's (see _install_hotkeys); the label
+        # echoes it, as the other View entries do.
+        find_act = QAction("Find part or pad… (Ctrl+F)", self)
+        find_act.setStatusTip(
+            "Find a part on the board by its designator or part number, or a "
+            "pad as U1-1 (Board tab). In editor mode a part is selected as if "
+            "clicked; otherwise the yellow ring marks it. A pad is selected "
+            "as if clicked and ringed. Zoom to frames it too."
+        )
+        find_act.triggered.connect(self._open_find_bar)
+        view_menu.addAction(find_act)
 
     def _refresh_view_menu_labels(self) -> None:
         """Update the View menu item labels to track the current display
@@ -577,6 +576,7 @@ class _FileMenuMixin:
             new_win = PdnViewer(
                 stub_solution,
                 metadata=metadata,
+                initial_settings=self._gerber_initial_settings(metadata),
                 loaded_project=loaded,
                 project=pf,
             )
@@ -588,7 +588,6 @@ class _FileMenuMixin:
             elif prev_maximized:
                 new_win.showMaximized()
             else:
-                new_win._pending_maximize = False
                 new_win.show()
             _force_native_window_icon(new_win)
             _set_window_aumid(new_win)
@@ -603,22 +602,14 @@ class _FileMenuMixin:
         record_recent_gerber(result, pseudo)
         QTimer.singleShot(0, lambda: _retire_viewer(self))
 
-    def _on_menu_open_project(self, *, clean: bool = False) -> None:
-        """File > Import Altium Design[ (Clean)]  →  pick a .PrjPcb (or a
-        lone .PcbDoc, board only) and load it into this viewer. Clean
-        ignores caches; both paths honour the auto-solve preference."""
-        from fypa.viewer.project_open import _open_altium_project_at, pick_altium_design
-        path = pick_altium_design(self, self._menu_start_dir(), clean=clean)
+    def _on_menu_open_design(self, *, clean: bool = False) -> None:
+        """File > Open Design[ (Clean)]: pick an Altium or KiCad design (or,
+        not clean, a .fypa project); the file type picks the importer.
+        Clean ignores caches; both honour the auto-solve preference."""
+        from fypa.viewer.project_open import open_design_at, pick_design
+        path = pick_design(self, self._menu_start_dir(), clean=clean)
         if path is not None:
-            _open_altium_project_at(self, path, None, clean=clean)
-
-    def _on_menu_open_kicad(self, *, clean: bool = False) -> None:
-        """File > Import KiCad Design (beta)[, Clean]: pick a .kicad_pro or
-        .kicad_pcb and load it through the Altium import path."""
-        from fypa.viewer.project_open import _open_altium_project_at, pick_kicad_design
-        path = pick_kicad_design(self, self._menu_start_dir(), clean=clean)
-        if path is not None:
-            _open_altium_project_at(self, path, None, clean=clean)
+            open_design_at(self, path, clean=clean)
 
     def _on_menu_save_solution(self) -> None:
         """File > Save Solution…  →  prompt for a path (defaulting to this
@@ -746,6 +737,81 @@ class _FileMenuMixin:
             f"{out_dir_str}",
         )
 
+    def _on_menu_export_fyta_heat(self) -> None:
+        """File > Export > Heat for FYTA…: work out the run's part powers and
+        copper heat off the GUI thread, let the user tick what to include,
+        then write the ``.fyheat`` (:mod:`fypa.fyta_export`)."""
+        log = logging.getLogger(__name__)
+        # The base design's run, as the report documents, not a what-if.
+        ensure_base = getattr(self, "_whatif_ensure_base", None)
+        if ensure_base is not None:
+            ensure_base()
+        if self.solution is None or not self._has_solve_results():
+            QMessageBox.information(
+                self, "Nothing to export",
+                "Run the design first - the heat for FYTA comes from the "
+                "solved results.")
+            return
+        from fypa.fyta_export import FILE_FILTER, SUFFIX, build_export
+        from fypa.viewer.fyta_export_dialog import FytaHeatDialog
+        from fypa.viewer.session import _run_background_load
+
+        solution, metadata = self.solution, self.metadata or {}
+        # The Vias tab's rows when it has worked them out; else the worker does.
+        via_rows = getattr(self, "_vias_rows_cache", None)
+
+        def _work():
+            try:
+                return build_export(solution, metadata, via_rows=via_rows)
+            except Exception:
+                log.exception("Heat for FYTA: working out the export failed")
+                raise
+
+        def _fail(exc_type: str, message: str) -> None:
+            QMessageBox.critical(
+                self, "Export Failed",
+                f"Couldn't work out the heat for FYTA:\n\n{exc_type}: {message}"
+                "\n\nSee the Messages tab for details.")
+
+        def _chosen(export) -> None:
+            dlg = FytaHeatDialog(self, export)
+            if dlg.exec() != QDialog.Accepted:
+                return
+            parts, copper = dlg.include_parts, dlg.include_copper
+            stem = (Path(export.design_name).stem
+                    or str(metadata.get("project_name") or "design"))
+            start = Path(self._menu_start_dir()) / f"{stem}{SUFFIX}"
+            path_str, _ = QFileDialog.getSaveFileName(
+                self, "Save Heat for FYTA", str(start), FILE_FILTER,
+                options=_file_dialog_options())
+            if not path_str:
+                return
+            path = Path(path_str)
+            if path.suffix.lower() != SUFFIX:
+                path = path.with_name(path.name + SUFFIX)
+
+            def _write():
+                try:
+                    return export.write(path, parts=parts, copper=copper)
+                except Exception:
+                    log.exception("Heat for FYTA: writing %s failed", path)
+                    raise
+
+            def _written(_p) -> None:
+                log.info("Heat for FYTA written to %s", path)
+                label = getattr(self, "_settings_status_label", None)
+                if label is not None:
+                    label.setText(f"<span style='color:{_T()['ok']};'>Saved "
+                                  f"heat for FYTA to {_esc(str(path))}</span>")
+                self.statusBar().showMessage(f"Saved heat for FYTA to {path}", 5000)
+
+            _run_background_load(self, _write, _written, _fail,
+                                 title="Heat for FYTA", label="Writing the file…")
+
+        _run_background_load(
+            self, _work, _chosen, _fail, title="Heat for FYTA",
+            label="Working out the part powers and the copper heat…")
+
     # --- Project file save / open -------------------------------------------
 
     def _project_pickle_paths(self) -> tuple[str | None, str | None]:
@@ -799,6 +865,9 @@ class _FileMenuMixin:
         # materialised (reading them is what the Capacitors tab / Settings
         # group does on first use). Overlay visibility is stored even when
         # overlay colours are not yet initialised.
+        canvas = getattr(self, "_canvas", None)
+        if canvas is not None:
+            proj.viewer_settings["canvas"] = canvas.state()
         caploop = getattr(self, "_caploop_settings_obj", None)
         if caploop is not None:
             proj.viewer_settings["caploop"] = caploop.to_dict()
@@ -814,55 +883,11 @@ class _FileMenuMixin:
         if isinstance(sidebar_w, int) and sidebar_w > 0:
             proj.viewer_settings["sidebar_content_w"] = int(sidebar_w)
 
-        overlay_state = getattr(self, "_overlay_state", None)
-        if overlay_state:
-            proj.viewer_settings["overlay_state"] = {
-                key: {
-                    "split": bool(st.get("split", False)),
-                    **{
-                        variant: {
-                            "vis": sub.get("vis"),
-                            "solid": bool(sub.get("solid", False)),
-                            "alpha_step": int(sub.get("alpha_step", 0)),
-                        }
-                        for variant, sub in st.items()
-                        if variant in ("both", "top", "bottom")
-                        and isinstance(sub, dict)
-                    },
-                }
-                for key, st in overlay_state.items()
-                if isinstance(st, dict)
-            }
-            # Via-kind sub-rows of the Vias row: the kinds set apart from
-            # the row, and whether the sub-rows are unfolded.
-            vias_st = overlay_state.get("vias")
-            if isinstance(vias_st, dict) and "kinds" in vias_st:
-                saved_vias = proj.viewer_settings["overlay_state"]["vias"]
-                saved_vias["kinds"] = {
-                    kind: {"vis": sub.get("vis")}
-                    for kind, sub in vias_st["kinds"].items()
-                }
-                saved_vias["kinds_open"] = bool(vias_st.get("kinds_open"))
-
-        colors = getattr(self, "_overlay_colors", None)
-        if not colors:
-            return
-        bottoms = getattr(self, "_overlay_bottom_colors", {})
-
-        def _enc(rgb) -> list[float]:
-            return [round(float(c), 6) for c in rgb]
-
-        out: dict[str, dict] = {}
-        for key, rgb in colors.items():
-            entry = {"primary": _enc(rgb)}
-            bot = bottoms.get(key)
-            if bot is not None:
-                entry["bottom"] = _enc(bot)
-            kind_colors = getattr(self, "_via_kind_colors", None)
-            if key == "vias" and kind_colors:
-                entry["kinds"] = {k: _enc(c) for k, c in kind_colors.items()}
-            out[key] = entry
-        proj.viewer_settings["overlay_colors"] = out
+        # Board Features: the layer views' rows and colours, and the
+        # realistic board's (see fypa.viewer.panels.overlays).
+        settings = getattr(self, "_overlay_settings", None)
+        if callable(settings):
+            proj.viewer_settings.update(settings())
 
     def _save_project(self, path: Path | None = None, *,
                       solution_target: Path | None = None) -> bool:
@@ -1007,10 +1032,12 @@ class _FileMenuMixin:
             except OSError:
                 return str(src)
 
+        # A project-only save keeps its linked solve. With no link, save
+        # the displayed result: the shared board cache may hold another
+        # mesh quality or a different run of the same board.
         proj.solve_pickle = _adopt(
-            proj.solve_pickle, sv_cache, "_solve.pkl", "solution")
-        # Fall back to the in-memory solution when no pickle exists on disk
-        # yet (e.g. a board solved this session whose cache was cleared).
+            proj.solve_pickle, sv_cache if solution is None else None,
+            "_solve.pkl", "solution")
         if (not proj.solve_pickle
                 or not Path(proj.solve_pickle).exists()) \
                 and solution is not None:
@@ -1020,8 +1047,9 @@ class _FileMenuMixin:
                 save_solution_file(solve_target, solution, metadata,
                                    status=status)
                 proj.solve_pickle = str(solve_target)
-            except Exception:
-                pass
+            except Exception as exc:
+                raise _SaveStageError(
+                    "Couldn't save solution", solve_target, exc) from exc
 
         proj.design_info_pickle = _adopt(
             proj.design_info_pickle, di_cache, "_design-info.pkl",
@@ -1065,20 +1093,6 @@ class _FileMenuMixin:
         closes it and opens that entry in this window."""
         from fypa.viewer.recent_panel import RecentDialog
         RecentDialog(self).exec()
-
-    def _on_menu_open_project_file(self) -> None:
-        """File > Open Project File… → load a ``.fypa`` and open a viewer
-        bound to it (its linked solution + editor directives)."""
-        from fypa.viewer.project_open import _open_project_file_at
-        start = self._menu_start_dir()
-        path_str, _ = QFileDialog.getOpenFileName(
-            self, "Open project file", start,
-            "FYPA project (*.fypa);;All files (*)",
-            options=_file_dialog_options(),
-        )
-        if not path_str:
-            return
-        _open_project_file_at(self, Path(path_str))
 
     def _on_menu_open_solution(self) -> None:
         """File > Load Solution…  →  load a pickled LeanSolution + metadata
@@ -1136,6 +1150,14 @@ class _FileMenuMixin:
             )
             return
 
+        # Use the same base design and pending setup as Run. Otherwise a
+        # mesh-only re-solve can silently lose the project's sources or loads.
+        self._whatif_ensure_base()
+        setup = self._solve_setup_or_none()
+        if setup is None:
+            return
+        editor_directives, copper_names = setup
+
         # 2. Read the form fields into a SolveSettings + display values
         # + stackup overrides.
         try:
@@ -1178,6 +1200,10 @@ class _FileMenuMixin:
             prjpcb_path, new_settings, warn_a, pct,
             stackup_overrides=stackup_overrides,
             pcbdoc_selector=pcbdoc_selector,
+            editor_directives=editor_directives,
+            copper_names=copper_names,
+            loaded_project=self._loaded_project,
+            is_resolve=True,
             dialog_title="Re-running solver",
             dialog_text=("Re-solving with new parameters…\n"
                          "This can take 10-60 s depending on board size "
@@ -1287,6 +1313,7 @@ class _FileMenuMixin:
             pcbdoc_selector=pcbdoc_selector,
             use_design_cache=False,
             refresh_design_cache=True,
+            is_resolve=not load_only,
             editor_directives=editor_directives,
             copper_names=copper_names,
             load_only=load_only,
@@ -1345,7 +1372,7 @@ class _FileMenuMixin:
         """Show an indeterminate progress dialog and run :class:`_SolveWorker`
         off-thread; on success, refresh this viewer in place via
         :meth:`_apply_solve_result`. Called by the Re-run button (with the
-        Settings-tab form values) and by File > Import Altium Design (with
+        Settings-tab form values) and by File > Open Design (with
         defaults from the current viewer). Set ``use_design_cache=False`` for
         the "Clean" / Reload Design flows that must re-extract.
 
@@ -1407,7 +1434,7 @@ class _FileMenuMixin:
             load_only=load_only,
             adaptive_regulator_gain=adaptive_regulator_gain,
             # Bridges-tab opt-outs. Read from the live project rather than
-            # passed in: every solve path (Solve button, Re-run, import) must
+            # passed in: every solve path (Run button, Re-run, import) must
             # honour them, and they live with the editor directives.
             no_auto_bridge={
                 d.strip().upper()

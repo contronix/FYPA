@@ -27,6 +27,7 @@ class _FakeWindow(QWidget):
         self.tabs = QTabWidget()
         self._heatmap_tab_index = self.tabs.addTab(QWidget(), "Board")
         self._topology_tab_index = self.tabs.addTab(QWidget(), "Topology")
+        self._sources_sinks_tab_index = self.tabs.addTab(QWidget(), "Sources")
         self.tabs.setCurrentIndex(self._topology_tab_index)
         self._editor_toggle_btn = QPushButton()
         self._editor_toggle_btn.setCheckable(True)
@@ -36,7 +37,8 @@ class _FakeWindow(QWidget):
     def _topology_run_autosetup(self) -> None:
         self.calls.append("auto")
 
-    def _topology_run_manual_setup(self) -> None:
+    def _open_sources_sinks(self) -> None:
+        self.tabs.setCurrentIndex(self._sources_sinks_tab_index)
         self.calls.append("manual")
 
     def statusBar(self):
@@ -89,13 +91,13 @@ def test_dont_show_box_only_on_the_automatic_prompt(qapp):
 @pytest.mark.parametrize("route, tab, call", [
     ("board", "_heatmap_tab_index", None),
     ("auto", "_topology_tab_index", "auto"),
-    ("manual", "_topology_tab_index", "manual"),
+    ("manual", "_sources_sinks_tab_index", "manual"),
 ])
 def test_routes_open_the_right_place(qapp, route, tab, call):
     from fypa.viewer.setup_chooser import run_setup_route
 
     win = _FakeWindow()
-    win.tabs.setCurrentIndex(1 - getattr(win, tab))
+    win.tabs.setCurrentIndex((getattr(win, tab) + 1) % win.tabs.count())
     run_setup_route(win, route)
     assert win.tabs.currentIndex() == getattr(win, tab)
     assert win.calls == ([call] if call else [])
@@ -191,7 +193,7 @@ def test_panel_solve_state_and_no_action(qapp):
     got = []
     p = EmptyStatePanel(got.append)
     p.set_state("Not solved yet", "Run a solve.", "solve")
-    assert p.button.text() == "Solve" and p._links.isHidden()
+    assert p.button.text() == "Run" and p._links.isHidden()
     p.button.click()
     assert got == ["solve"]
     p.set_state("", "Needs component data.", None)
@@ -230,8 +232,9 @@ def test_topology_panel_covers_the_view_greys_solve_keeps_whatif(qapp):
             self._topology_view.set_empty_panel(EmptyStatePanel())
             self._topology_whatif_btn = QPushButton("What-If")
             self._topology_whatif_btn.setToolTip("what-if tip")
-            # The window's one Solve button (on the tab row).
-            self._solve_btn = QPushButton("Solve")
+            # The window's one Run button (on the tab row).
+            from fypa.viewer.solve_button import SolveButton
+            self._solve_btn = SolveButton()
             self.solveable = False
 
         def _resolve_button_enabled(self):
@@ -251,8 +254,9 @@ def test_topology_panel_covers_the_view_greys_solve_keeps_whatif(qapp):
     assert panel.geometry() == v._topology_view.viewport().geometry()
     # What-If stays selectable, like the Board's: its panel says why.
     assert v._topology_whatif_btn.isEnabled()
-    # Solve is greyed out and says what is missing.
-    assert not v._solve_btn.isEnabled()
+    # Run is greyed out and says what is missing (a Ctrl+click still
+    # reaches it, to solve anyway).
+    assert v._solve_btn.blocked
     assert "nothing to solve yet" in v._solve_btn.toolTip().lower()
 
     v.solveable = True

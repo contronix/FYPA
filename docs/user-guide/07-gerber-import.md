@@ -16,7 +16,7 @@ the input changes.
 
 If you do have an Altium project, prefer [Section 1](01-sources-and-sinks.md);
 for a KiCad design, import the KiCad files instead
-([Section 10](10-kicad-import.md), beta). Those paths carry net names, pads,
+([Section 10](10-kicad-import.md)). Those paths carry net names, pads,
 components, and any schematic `PDN_*` directives - Gerber carries none of
 those.
 
@@ -123,7 +123,7 @@ Gerber-imported board are:
   a SERIES directive bridging the two layers or a second source / sink
   on each layer.
 
-Press **Solve**. The first solve replaces the
+Press **Run**. The first solve replaces the
 blank stub solution with a real heatmap.
 
 ## 7.5 Saving the project
@@ -136,7 +136,7 @@ records:
 - The stackup you entered.
 - Every editor directive and copper-name rename you placed.
 
-Opening the `.fypa` later via **File → Open Project File…** re-imports
+Opening the `.fypa` later via **File → Open Design…** re-imports
 the Gerbers using the saved settings - the import window is skipped.
 
 ## 7.6 Limitations

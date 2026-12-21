@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
     QIcon,
@@ -36,10 +36,10 @@ _ICON_PATH_ICO: Path = _ICON_DIR / "icon.ico"
 _ICON_PATH_SVG: Path = _ICON_DIR / "icon.svg"
 
 
-# Title-bar variant - text-only "FYPA" wordmark. Used as ICON_SMALL so the
-# title bar shows the wordmark while the taskbar (ICON_BIG) keeps the
-# full fang logo. Optional: if missing we fall back to icon.ico for both.
-_ICON_PATH_ICO_TITLE: Path = _ICON_DIR / "icon_titlebar.ico"
+# Title-bar icon (ICON_SMALL, and the Qt-side icon every dialog inherits).
+# Since 4 Dec 2026 this is the same PA tile as the taskbar, as in FYTA and
+# FYSA; the old text-only wordmark (icon_titlebar.ico) read as dots at 16 px.
+_ICON_PATH_ICO_TITLE: Path = _ICON_PATH_ICO
 
 
 # Cache the multi-resolution QIcon once we've built it.
@@ -52,19 +52,17 @@ def _load_app_icon() -> QIcon | None:
     """Return a multi-resolution :class:`QIcon` for use in
     ``QApplication.setWindowIcon`` / ``QMainWindow.setWindowIcon``.
 
-    Prefers ``assets/icon_titlebar.ico`` (text-only "FYPA" wordmark) so
-    that QDialog / QMessageBox popups - which aren't routed through
-    :func:`_force_native_window_icon` - inherit the wordmark in their
-    title bar instead of the fang logo. Falls back to ``icon.ico`` if
-    the title-bar variant is missing, then to rendering ``icon.svg``
-    directly when running an unbuilt working tree.
+    Loads ``assets/icon.ico`` (the PA tile), so the main window and the
+    QDialog / QMessageBox popups - which aren't routed through
+    :func:`_force_native_window_icon` - all show the PA tile. Falls back
+    to rendering ``icon.svg`` directly when the .ico is missing.
     """
     global _ICON_CACHE
     if _ICON_CACHE is not None:
         return _ICON_CACHE
-    # Preferred: text-only wordmark - covers all dialogs and the main
+    # Preferred: the pre-built .ico - covers all dialogs and the main
     # window's Qt-side icon. Main windows additionally call
-    # _force_native_window_icon to set ICON_BIG to the full fang logo.
+    # _force_native_window_icon to push it through WM_SETICON.
     for candidate in (_ICON_PATH_ICO_TITLE, _ICON_PATH_ICO):
         if candidate.is_file():
             icon = QIcon(str(candidate))
@@ -208,35 +206,46 @@ def _question_badge_pixmap(badge: str, mark: str) -> QPixmap:
     return pm
 
 
-def _play_badge_pixmap(badge: str, mark: str) -> QPixmap:
-    """A filled circle with a play triangle knocked out of it - the Solve
-    icon, drawn in the same style as the What-If question badge. 20 x 20
-    logical px at 2x."""
-    scale = 2
-    pm = QPixmap(20 * scale, 20 * scale)
-    pm.setDevicePixelRatio(scale)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor(badge))
-    p.drawEllipse(QRectF(1.5, 1.5, 17.0, 17.0))
-    # Pointing right, set a touch right of centre: a triangle centred on
-    # its bounding box looks pushed to the left.
-    p.setBrush(QColor(mark))
-    p.drawPolygon(QPolygonF([QPointF(7.5, 5.7), QPointF(14.6, 10.0),
-                             QPointF(7.5, 14.3)]))
-    p.end()
-    return pm
+# --- the Run button's icon ---------------------------------------------------
+# Copied from FYSA (github.com/anarthrous-eda/FYSA) fysa/viewer/prelayout/window.py at
+# commit 4999f4b (_shape_icon, run_icon), as FYTA's Run button uses it.
+# AGPL-3.0-or-later; see NOTICE.
+
+#: The Run button's colour: a green play.
+SOLVE_GREEN = "#2fb344"
 
 
-def _solve_icon(green: str, bg: str, dim: str) -> QIcon:
-    """Icon for the Solve button: a green play badge, grey when the button
-    is disabled."""
+def _shape_icon(colour: str, draw) -> QIcon:
+    """A small icon of one shape, drawn at 16, 24 and 32 px: shaded from a
+    lighter top to *colour*, with a thin near-black outline."""
+    from PySide6.QtGui import QBrush, QLinearGradient
+
     icon = QIcon()
-    icon.addPixmap(_play_badge_pixmap(green, bg), QIcon.Normal)
-    icon.addPixmap(_play_badge_pixmap(dim, bg), QIcon.Disabled)
+    base = QColor(colour)
+    for size in (16, 24, 32):
+        pm = QPixmap(size, size)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        grad = QLinearGradient(QPointF(0, size * 0.2), QPointF(0, size * 0.8))
+        grad.setColorAt(0.0, base.lighter(135))
+        grad.setColorAt(1.0, base.darker(110))
+        p.setBrush(QBrush(grad))
+        pen = QPen(QColor("#111111"), max(1.0, size / 22))
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        draw(p, size)
+        p.end()
+        icon.addPixmap(pm)
     return icon
+
+
+def _solve_icon() -> QIcon:
+    """Run: a green play triangle (FYTA's Run icon)."""
+    def draw(p, n):
+        p.drawPolygon(QPolygonF([QPointF(n * 0.28, n * 0.21), QPointF(n * 0.80, n * 0.5),
+                                 QPointF(n * 0.28, n * 0.79)]))
+    return _shape_icon(SOLVE_GREEN, draw)
 
 
 def _sparkle_badge_pixmap(badge: str, mark: str) -> QPixmap:
@@ -268,47 +277,11 @@ def _sparkle_badge_pixmap(badge: str, mark: str) -> QPixmap:
     return pm
 
 
-def _spanner_badge_pixmap(badge: str, mark: str) -> QPixmap:
-    """A filled circle with a diagonal open-ended spanner knocked out of
-    it - the Manual setup icon, in the Solve / What-If badge style.
-    20 x 20 logical px at 2x."""
-    scale = 2
-    pm = QPixmap(20 * scale, 20 * scale)
-    pm.setDevicePixelRatio(scale)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor(badge))
-    p.drawEllipse(QRectF(1.5, 1.5, 17.0, 17.0))
-    # Drawn along the x axis (head to the right), then rotated so the
-    # head sits top-right.
-    p.translate(10.0, 10.0)
-    p.rotate(-45.0)
-    p.setBrush(QColor(mark))
-    # Handle with a rounded tail, and the round head.
-    p.drawRoundedRect(QRectF(-6.0, -1.25, 9.0, 2.5), 1.25, 1.25)
-    p.drawEllipse(QPointF(3.6, 0.0), 2.9, 2.9)
-    # Jaw opening: cut back out of the head in the badge colour.
-    p.setBrush(QColor(badge))
-    p.drawRect(QRectF(3.7, -1.2, 3.5, 2.4))
-    p.end()
-    return pm
-
-
 def _autosetup_icon(accent: str, bg: str) -> QIcon:
     """Icon for the Topology tab's Auto setup button: an accent sparkle
     badge."""
     icon = QIcon()
     icon.addPixmap(_sparkle_badge_pixmap(accent, bg), QIcon.Normal)
-    return icon
-
-
-def _manual_setup_icon(accent: str, bg: str) -> QIcon:
-    """Icon for the Topology tab's Manual setup button: an accent spanner
-    badge."""
-    icon = QIcon()
-    icon.addPixmap(_spanner_badge_pixmap(accent, bg), QIcon.Normal)
     return icon
 
 
@@ -387,7 +360,70 @@ def _load_fypa_text_pixmap(height: int) -> QPixmap | None:
 
 
 
+def fypa_wordmark_pixmap(height: int, dark: bool,
+                         text_colour: str = "#e6e6e6",
+                         outline_px: float = 1.5) -> QPixmap | None:
+    """The launcher wordmark, as FYTA and FYSA draw theirs: black letters on
+    a light theme; on a dark one the letters in *text_colour* with an
+    *outline_px* black edge.
+
+    The PNG's letters are pure black on transparent, so the light-theme form
+    is the PNG itself. For the dark form the letters are recoloured
+    (SourceIn) and stamped over a black copy offset round a small circle,
+    which gives an even edge everywhere. The PNG is cropped tight to the
+    letters, so the result is padded by *outline_px* (rounded up) on every
+    side to keep the edge from being clipped; the letters stay *height* px.
+    """
+    from math import ceil, cos, pi, sin
+
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QColor, QGuiApplication, QPainter
+
+    if not dark:
+        return _load_fypa_text_pixmap(height)
+    if not _FYPA_TEXT_PATH_PNG.is_file():
+        return None
+    src = QPixmap(str(_FYPA_TEXT_PATH_PNG))
+    if src.isNull():
+        return None
+    app = QGuiApplication.instance()
+    dpr = app.devicePixelRatio() if isinstance(app, QGuiApplication) else 1.0
+    pad = ceil(outline_px)
+    letters = src.scaledToHeight(round(height * dpr), Qt.SmoothTransformation)
+
+    def _tinted(colour: str) -> QPixmap:
+        pm = QPixmap(letters.size())
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.drawPixmap(0, 0, letters)
+        p.setCompositionMode(QPainter.CompositionMode_SourceIn)
+        p.fillRect(pm.rect(), QColor(colour))
+        p.end()
+        return pm
+
+    edge = letters  # already black
+    face = _tinted(text_colour)
+    out = QPixmap(letters.width() + round(2 * pad * dpr),
+                  letters.height() + round(2 * pad * dpr))
+    out.fill(Qt.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
+    origin = QPointF(pad * dpr, pad * dpr)
+    rad = outline_px * dpr
+    for k in range(16):
+        a = 2.0 * pi * k / 16
+        p.drawPixmap(origin + QPointF(rad * cos(a), rad * sin(a)), edge)
+    p.drawPixmap(origin, face)
+    p.end()
+    out.setDevicePixelRatio(dpr)
+    return out
+
+
+
+
 _AUMID: str = "cutreedesigns.fypa.viewer"
+_HICONS: dict[tuple[str, int], int] = {}
 
 
 
@@ -417,6 +453,44 @@ def _set_windows_app_user_model_id() -> None:
 
 
 def _force_native_window_icon(window) -> None:
+    """Push the native icon now, again once the window is up, and whenever
+    Qt recreates the native window.
+
+    Callers run this around ``show()`` and then set the per-window AUMID,
+    which makes the taskbar regroup the window. Now and then the taskbar
+    builds its button after our ``WM_SETICON``, finds no icon and shows a
+    generic one for the life of the window, so the push is repeated after
+    the window is up. A new HWND has neither icon nor AUMID, so both are
+    applied again when Qt recreates it.
+    """
+    _push_native_icon(window)
+    if sys.platform != "win32":
+        return
+    from PySide6.QtCore import QTimer
+    for ms in (0, 300, 1500):
+        # The window as context: a timer for a closed window is dropped.
+        QTimer.singleShot(ms, window, lambda w=window: _push_native_icon(w))
+    if not getattr(window, "_fypa_winid_filter", None):
+        window._fypa_winid_filter = _WinIdWatcher(window)
+        window.installEventFilter(window._fypa_winid_filter)
+
+
+class _WinIdWatcher(QObject):
+    """Re-applies the native icon and AUMID when the window gets a new HWND."""
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt override)
+        if event.type() == QEvent.Type.WinIdChange:
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0, obj, lambda w=obj: _reapply_native(w))
+        return False
+
+
+def _reapply_native(window) -> None:
+    _set_window_aumid(window)
+    _push_native_icon(window)
+
+
+def _push_native_icon(window) -> None:
     """Push the ``assets/icon.ico`` file straight into the window via
     Win32 ``WM_SETICON`` - bypasses Qt's ``setWindowIcon`` path entirely.
 
@@ -427,7 +501,8 @@ def _force_native_window_icon(window) -> None:
     Win32 way and is bulletproof.
 
     Sizing strategy: load *larger* frames than the bare system metrics
-    suggest (256×256 for ICON_BIG, 64×64 for ICON_SMALL by default).
+    suggest (256×256 for ICON_BIG). ICON_SMALL, the title bar's, is loaded
+    at exactly the size Windows draws it, so its hinted .ico frame is used.
     The taskbar in Windows 10/11 paints icons in slots that are bigger
     than the legacy ICON_SMALL metric (~16px) - pulling a 256/64 frame
     from our multi-res .ico lets Windows scale **down** (sharp) instead
@@ -468,24 +543,45 @@ def _force_native_window_icon(window) -> None:
             big_size = int(os.environ.get("FYPA_ICON_BIG", "256"))
         except ValueError:
             big_size = 256
-        try:
-            small_size = int(os.environ.get("FYPA_ICON_SMALL", "64"))
-        except ValueError:
-            small_size = 64
-
         hwnd = int(window.winId())
+        # ICON_SMALL is the title bar's icon: loaded at the size Windows
+        # draws it (SM_CXSMICON at the window's DPI, 20 px at 125 %), so it
+        # uses the .ico frame drawn for that size (bolder, its letters on the
+        # pixel grid) instead of Windows shrinking the 64 px frame, which
+        # left the A thin and lopsided.
+        try:
+            small_size = int(os.environ.get("FYPA_ICON_SMALL", "0"))
+        except ValueError:
+            small_size = 0
+        if small_size <= 0:
+            SM_CXSMICON = 49
+            try:
+                user32.GetDpiForWindow.restype = wintypes.UINT
+                user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+                user32.GetSystemMetricsForDpi.restype = ctypes.c_int
+                user32.GetSystemMetricsForDpi.argtypes = [ctypes.c_int, wintypes.UINT]
+                small_size = user32.GetSystemMetricsForDpi(
+                    SM_CXSMICON, user32.GetDpiForWindow(hwnd) or 96)
+            except AttributeError:  # before Windows 10 1607
+                small_size = user32.GetSystemMetrics(SM_CXSMICON)
+            if small_size <= 0:
+                small_size = 16
         ico_big = str(_ICON_PATH_ICO)
-        # ICON_SMALL drives the title bar bitmap; use the text-only
-        # wordmark when available so the title bar reads "FYPA" while
-        # the taskbar (ICON_BIG) still gets the fang logo.
+        # ICON_SMALL drives the title bar bitmap; ICON_BIG the taskbar.
+        # Both are the PA tile.
         ico_small = (str(_ICON_PATH_ICO_TITLE)
                      if _ICON_PATH_ICO_TITLE.is_file() else ico_big)
-        hicon_big = user32.LoadImageW(
-            None, ico_big, IMAGE_ICON, big_size, big_size, LR_LOADFROMFILE,
-        )
-        hicon_small = user32.LoadImageW(
-            None, ico_small, IMAGE_ICON, small_size, small_size, LR_LOADFROMFILE,
-        )
+        # Loaded once and kept: the icon is pushed to each window several
+        # times, and the window does not own (or free) the handles.
+        def load(path: str, size: int):
+            key = (path, size)
+            if not _HICONS.get(key):
+                _HICONS[key] = user32.LoadImageW(
+                    None, path, IMAGE_ICON, size, size, LR_LOADFROMFILE,
+                )
+            return _HICONS[key]
+        hicon_big = load(ico_big, big_size)
+        hicon_small = load(ico_small, small_size)
         if debug:
             sys.stderr.write(
                 f"[altium_viewer] icon: hwnd=0x{hwnd:x} "
@@ -496,7 +592,13 @@ def _force_native_window_icon(window) -> None:
             user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
         if hicon_small:
             user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
-            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL2, hicon_small)
+        # ICON_SMALL2 keeps the 64 px frame: the taskbar draws it larger than
+        # the title bar (about 30 px at 125 %), so it must scale down from a
+        # big frame to stay sharp, not up from the title bar's 20 px one.
+        hicon_small2 = load(ico_small, 64)
+        if hicon_small2:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL2, hicon_small2)
+        _set_class_icon(user32, hwnd, hicon_big, hicon_small2)
     except Exception as e:
         sys.stderr.write(
             f"[altium_viewer] native WM_SETICON failed ({e}); "
@@ -504,6 +606,35 @@ def _force_native_window_icon(window) -> None:
         )
 
 
+
+
+def _set_class_icon(user32, hwnd: int, hicon_big, hicon_small) -> None:
+    """Make the PA tile the icon of the window's *class*, not just the window.
+
+    When the taskbar builds a button it asks the window for its icon
+    (``WM_GETICON``) with a timeout. If the UI thread is busy just then, for
+    example drawing a large board for the first time, the request times out
+    and the taskbar uses the class icon instead, for the life of the button.
+    Qt registers its window classes (``Qt6…QWindowIcon``, and
+    ``Qt6…QWindowOwnDCIcon`` for the GL-backed viewer) with the host exe's
+    ``IDI_ICON1`` resource. python.exe and our PyInstaller exe have none, so
+    Qt falls back to the stock ``IDI_APPLICATION`` icon, which is the generic
+    taskbar icon you sometimes see. The class icon is read straight from the
+    class with no message round trip, so setting it here makes that fallback
+    the PA tile too. It applies to every window of the class in this process,
+    and those are all ours.
+    """
+    import ctypes
+    from ctypes import wintypes
+    GCLP_HICON = -14
+    GCLP_HICONSM = -34
+    setter = getattr(user32, "SetClassLongPtrW", None) or user32.SetClassLongW
+    setter.restype = ctypes.c_size_t
+    setter.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_size_t]
+    if hicon_big:
+        setter(hwnd, GCLP_HICON, hicon_big)
+    if hicon_small:
+        setter(hwnd, GCLP_HICONSM, hicon_small)
 
 
 def _set_window_aumid(window) -> None:
