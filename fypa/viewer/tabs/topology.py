@@ -42,6 +42,21 @@ _TOPOLOGY_MAX_SCALE = 32.0
 _TOPOLOGY_PAN_STEP = 48
 
 
+# Middle-button drag zoom: pixels of vertical drag that double / halve the
+# zoom - the same rate as the Board view (GLMeshViewer).
+_TOPOLOGY_MIDDLE_ZOOM_PX_PER_DOUBLING = 150.0
+
+
+# Pan limit: along each axis the diagram keeps at least this fraction of
+# the smaller of the view and the diagram on screen - zoomed in, it covers a
+# quarter of the view; zoomed out, a quarter of it stays in view.
+_TOPOLOGY_PAN_KEEP = 0.25
+
+
+# Roles with a row on the Sources & Sinks tab (series parts are on Bridges).
+_SS_ROLES = ("SOURCE", "SINK", "REGULATOR")
+
+
 
 
 class _TopologyView(QGraphicsView):
@@ -83,20 +98,23 @@ class _TopologyView(QGraphicsView):
         self.setRenderHint(QPainter.Antialiasing)
         self.setRenderHint(QPainter.TextAntialiasing)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
-        # Scroll bars always shown: if they appeared mid-zoom, the viewport
-        # would shrink under the cursor-anchored zoom and the resize would
-        # re-anchor the view, so the point under the cursor would drift.
+        # A canvas, like the Board: no scroll bars (they still place the
+        # view internally - see _show_centered). Never shown, so they can't
+        # appear mid-zoom, shrink the viewport and make the cursor drift.
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setDragMode(QGraphicsView.NoDrag)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
 
-        self._space_pan = False
+        # Mouse gestures match the Board view: right-drag pans, the wheel
+        # zooms about the cursor, middle-drag up / down zooms in / out.
         self._panning = False
         self._pan_anchor: QPointF | None = None
-        self._pan_scroll = (0, 0)
+        self._pan_center = QPointF()
+        # (press position, zoom at the press) while a middle-drag zoom runs.
+        self._zoom_drag: tuple[QPointF, float] | None = None
         self._click_anchor: QPointF | None = None
 
     def set_background(self, color: str) -> None:
@@ -199,8 +217,7 @@ class _TopologyView(QGraphicsView):
 
         kept = None
         if keep_view and self._diagram_loaded:
-            kept = (self.transform(), self.horizontalScrollBar().value(),
-                    self.verticalScrollBar().value())
+            kept = (self.transform(), self._view_center())
         self.resetTransform()
         self._clear_net_highlight()
         self._svg_renderer = QSvgRenderer(svg_data)
@@ -217,8 +234,7 @@ class _TopologyView(QGraphicsView):
         self._scene.setSceneRect(bounds)
         if kept is not None:
             self.setTransform(kept[0])
-            self.horizontalScrollBar().setValue(kept[1])
-            self.verticalScrollBar().setValue(kept[2])
+            self._show_centered(kept[1])
             return
         QTimer.singleShot(0, self._deferred_fit_in_view)
 
@@ -254,7 +270,7 @@ class _TopologyView(QGraphicsView):
             return
         if anchor is None:
             anchor = QPointF(self.viewport().rect().center())
-        # Zoom about ``anchor`` (the cursor for Ctrl+wheel): the diagram
+        # Zoom about ``anchor`` (the cursor for the wheel): the diagram
         # point under it stays under it. A scrollable QGraphicsView positions
         # the scene with its scroll bars (translate() is ignored), and centres
         # a diagram smaller than the view, so neither can hold an arbitrary
@@ -274,9 +290,35 @@ class _TopologyView(QGraphicsView):
             vp.width() / s,
             vp.height() / s,
         )
-        self._scene.setSceneRect(self._diagram_bounds().united(visible))
-        self.centerOn(visible.center())
+        self._show_centered(visible.center())
         self.setTransformationAnchor(prev_anchor)
+
+    def _view_center(self) -> QPointF:
+        """The scene point at the middle of the viewport."""
+        return self.mapToScene(self.viewport().rect()).boundingRect().center()
+
+    def _show_centered(self, center: QPointF) -> None:
+        """Centre the view on ``center`` at the current zoom - past the
+        diagram's edge too, up to the pan limit (_TOPOLOGY_PAN_KEEP).
+
+        The view is placed by its (hidden) scroll bars, which have no range
+        once the diagram fits inside the window (and centreOn() can't take a
+        point near the edge to the middle). So stretch the scene over the
+        area the view is to show; fit_in_view() shrinks it back."""
+        s = self._current_scale()
+        vp = self.viewport().rect()
+        w, h = vp.width() / s, vp.height() / s
+        d = self._diagram_bounds()
+
+        def clamp(c: float, lo: float, hi: float, span: float) -> float:
+            keep = _TOPOLOGY_PAN_KEEP * min(span, hi - lo)
+            return min(max(c, lo + keep - span / 2), hi - keep + span / 2)
+
+        center = QPointF(clamp(center.x(), d.left(), d.right(), w),
+                         clamp(center.y(), d.top(), d.bottom(), h))
+        visible = QRectF(center.x() - w / 2, center.y() - h / 2, w, h)
+        self._scene.setSceneRect(self._diagram_bounds().united(visible))
+        self.centerOn(center)
 
     def _diagram_bounds(self) -> QRectF:
         if self._svg_renderer is not None:
@@ -297,7 +339,7 @@ class _TopologyView(QGraphicsView):
             return
         if self._current_scale() < 0.7:
             self._zoom_by(0.9 / self._current_scale())
-        self.centerOn(QPointF(point[0], point[1]))
+        self._show_centered(QPointF(point[0], point[1]))
         if net:
             self._highlighted_net = None
             self._set_highlighted_net(net)
@@ -312,7 +354,7 @@ class _TopologyView(QGraphicsView):
         if getattr(model, "layout", "") == "rows":
             # A rows diagram is tall and narrow: fitting it whole can shrink
             # it past legibility. Fit the width instead (never above 1.5×)
-            # and start at the top; scroll down for the rest.
+            # and start at the top; pan down for the rest.
             rect = self._svg_item.boundingRect()
             vp = self.viewport().rect()
             if rect.width() > 0 and rect.height() > 0 and vp.width() > 0:
@@ -330,10 +372,11 @@ class _TopologyView(QGraphicsView):
             self._zoom_by(_TOPOLOGY_MIN_SCALE / self._current_scale())
 
     def pan_by(self, dx: int, dy: int) -> None:
-        h = self.horizontalScrollBar()
-        v = self.verticalScrollBar()
-        h.setValue(h.value() - dx)
-        v.setValue(v.value() - dy)
+        """Move the diagram ``dx``, ``dy`` viewport pixels - at any zoom."""
+        if not self._diagram_loaded:
+            return
+        s = self._current_scale()
+        self._show_centered(self._view_center() - QPointF(dx / s, dy / s))
 
     def diagram_pos(self, view_pos: QPointF) -> tuple[float, float]:
         scene_pos = self._map_view_to_scene(view_pos)
@@ -396,44 +439,19 @@ class _TopologyView(QGraphicsView):
         self._fade_highlight_to(1.0)
 
     def wheelEvent(self, event) -> None:
+        # As on the Board: the wheel zooms about the cursor, 1.2x a notch,
+        # whatever modifier is held. Never passed on, so it never scrolls.
         self._hide_tip()
-        delta_y = event.angleDelta().y()
-        delta_x = event.angleDelta().x()
-        mods = event.modifiers()
-
-        if mods & Qt.ControlModifier:
-            delta = delta_y if delta_y else delta_x
-            if delta == 0:
-                return
-            factor = pow(_TOPOLOGY_ZOOM_STEP, delta / 120.0)
-            self._zoom_by(factor, anchor=event.position())
-            event.accept()
+        event.accept()
+        delta = event.angleDelta().y()
+        if delta == 0 or not self._diagram_loaded:
             return
-
-        if mods & Qt.ShiftModifier:
-            delta = delta_y if delta_y else delta_x
-            if delta == 0:
-                return
-            self.pan_by(int(-delta / 120.0 * _TOPOLOGY_PAN_STEP), 0)
-            event.accept()
-            return
-
-        if delta_y != 0:
-            super().wheelEvent(event)
-            return
-        if delta_x != 0:
-            self.pan_by(int(-delta_x / 120.0 * _TOPOLOGY_PAN_STEP), 0)
-            event.accept()
+        self._zoom_by(pow(_TOPOLOGY_ZOOM_STEP, delta / 120.0),
+                      anchor=event.position())
 
     def keyPressEvent(self, event) -> None:
         self._hide_tip()
         key = event.key()
-        if key == Qt.Key_Space and not event.isAutoRepeat():
-            self._space_pan = True
-            self.setDragMode(QGraphicsView.ScrollHandDrag)
-            self.setCursor(Qt.OpenHandCursor)
-            event.accept()
-            return
         step = _TOPOLOGY_PAN_STEP
         mods = event.modifiers()
         if mods & Qt.ControlModifier:
@@ -470,26 +488,21 @@ class _TopologyView(QGraphicsView):
             return
         super().keyPressEvent(event)
 
-    def keyReleaseEvent(self, event) -> None:
-        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
-            self._space_pan = False
-            self.setDragMode(QGraphicsView.NoDrag)
-            self.unsetCursor()
+    def mouseMoveEvent(self, event) -> None:
+        if self._zoom_drag is not None and event.buttons() & Qt.MiddleButton:
+            # Relative to the zoom at the press, so dragging back to the
+            # start restores it; pivots on the press point (as the Board).
+            origin, start_scale = self._zoom_drag
+            dy = event.position().y() - origin.y()
+            target = start_scale * pow(
+                2.0, -dy / _TOPOLOGY_MIDDLE_ZOOM_PX_PER_DOUBLING)
+            self._zoom_by(target / self._current_scale(), anchor=origin)
             event.accept()
             return
-        super().keyReleaseEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:
-        if self._panning and (
-            event.buttons() & (Qt.MiddleButton | Qt.RightButton)
-            or (event.buttons() & Qt.LeftButton and self._space_pan)
-        ):
-            if self._pan_anchor is not None:
+        if self._panning and event.buttons() & Qt.RightButton:
+            if self._pan_anchor is not None and self._diagram_loaded:
                 delta = event.position() - self._pan_anchor
-                h = self.horizontalScrollBar()
-                v = self.verticalScrollBar()
-                h.setValue(int(self._pan_scroll[0] - delta.x()))
-                v.setValue(int(self._pan_scroll[1] - delta.y()))
+                self._show_centered(self._pan_center - delta / self._current_scale())
             event.accept()
             return
         from fypa.topology import topology_tooltip_at
@@ -509,25 +522,24 @@ class _TopologyView(QGraphicsView):
                 self._show_tip(tip)
             else:
                 self._hide_tip()
-            if not self._space_pan:
-                from fypa.topology.hit_test import (
-                    find_component_at,
-                    find_jump_icon_at,
-                    find_tag_at,
-                )
+            from fypa.topology.hit_test import (
+                find_component_at,
+                find_jump_icon_at,
+                find_tag_at,
+            )
 
-                tag = find_tag_at(model, x, y)
-                clickable = (
-                    (tag is not None and (tag.target is not None
-                                          or tag.kind in ("undriven", "end", "add")))
-                    or find_jump_icon_at(model, x, y) is not None
-                    or find_component_at(model, x, y) is not None
-                    or band is not None
-                )
-                if clickable:
-                    self.setCursor(Qt.PointingHandCursor)
-                else:
-                    self.unsetCursor()
+            tag = find_tag_at(model, x, y)
+            clickable = (
+                (tag is not None and (tag.target is not None
+                                      or tag.kind in ("undriven", "end", "add")))
+                or find_jump_icon_at(model, x, y) is not None
+                or find_component_at(model, x, y) is not None
+                or band is not None
+            )
+            if clickable:
+                self.setCursor(Qt.PointingHandCursor)
+            else:
+                self.unsetCursor()
             self._set_highlighted_net(topology_net_at(model, x, y))
         else:
             self._clear_net_highlight()
@@ -592,15 +604,15 @@ class _TopologyView(QGraphicsView):
 
     def mousePressEvent(self, event) -> None:
         self._hide_tip()
-        if event.button() in (Qt.MiddleButton, Qt.RightButton) or (
-            event.button() == Qt.LeftButton and self._space_pan
-        ):
+        if event.button() == Qt.MiddleButton:
+            if self._diagram_loaded:
+                self._zoom_drag = (QPointF(event.position()), self._current_scale())
+            event.accept()
+            return
+        if event.button() == Qt.RightButton:
             self._panning = True
             self._pan_anchor = event.position()
-            self._pan_scroll = (
-                self.horizontalScrollBar().value(),
-                self.verticalScrollBar().value(),
-            )
+            self._pan_center = self._view_center()
             self.setCursor(Qt.ClosedHandCursor)
             event.accept()
             return
@@ -609,17 +621,17 @@ class _TopologyView(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
-        if event.button() in (Qt.MiddleButton, Qt.RightButton, Qt.LeftButton):
+        if event.button() == Qt.MiddleButton:
+            self._zoom_drag = None
+            event.accept()
+            return
+        if event.button() == Qt.RightButton:
             self._panning = False
-            if self._space_pan:
-                self.setCursor(Qt.OpenHandCursor)
-            else:
-                self.unsetCursor()
-        if (
-            event.button() == Qt.LeftButton
-            and not self._space_pan
-            and self._click_anchor is not None
-        ):
+            self._pan_anchor = None
+            self.unsetCursor()
+            event.accept()
+            return
+        if event.button() == Qt.LeftButton and self._click_anchor is not None:
             moved = (event.position() - self._click_anchor).manhattanLength()
             if moved < 6.0:
                 self._viewer._on_topology_view_clicked(event)
@@ -655,7 +667,6 @@ class _TopologyTabMixin:
             ("+", "Zoom in (Ctrl++, +)", self._topology_zoom_in),
             ("−", "Zoom out (Ctrl+-, −)", self._topology_zoom_out),
             ("Fit", "Fit diagram (Ctrl+0)", self._topology_fit),
-            ("Dump", "Write topology.pkl, wiring.json, topology.svg", self._topology_dump_debug),
         ):
             btn = QToolButton()
             btn.setText(label)
@@ -726,8 +737,8 @@ class _TopologyTabMixin:
             "Add handles",
             "Show a dashed \"+ SINK (n)\" tap under each rail's last load when "
             "more parts on the rail (ICs, connectors) could be a load. Click one "
-            "to add a SINK there in Manual setup. Needs the Altium / KiCad design "
-            "loaded.",
+            "to add a SINK there, in a panel beside the diagram. Needs the "
+            "Altium / KiCad design loaded.",
             self._topology_show_add_handles,
             self._on_topology_add_handles_toggled)
         view_menu.addSeparator()
@@ -768,7 +779,6 @@ class _TopologyTabMixin:
         # padding for the label.
         from fypa.viewer.assets import (
             _autosetup_icon,
-            _manual_setup_icon,
             _whatif_icon,
         )
 
@@ -796,7 +806,6 @@ class _TopologyTabMixin:
             b.clicked.connect(slot)
             return b
 
-        accent = _t["accent"]
         # Auto setup: pastel yellow, a touch deeper on the light theme so the
         # label still reads against near-white.
         from fypa.viewer.theme import current_theme_mode
@@ -809,11 +818,6 @@ class _TopologyTabMixin:
             "design (and a datasheet folder, if you have one), then review "
             "and apply them.",
             self._topology_run_autosetup)
-        self._topology_manual_btn = _big_btn(
-            "Manual setup…", _manual_setup_icon(accent, _t["bg"]), accent,
-            "Add and edit sources, regulators and sinks by hand: pick a net, "
-            "the part on it and its pins, in one list per kind.",
-            self._topology_run_manual_setup)
         # Same pastel orange and badge as the Board's What-If button. Shows
         # the What-If panel on this tab's right-hand side, in place of the
         # part sidebar; open / closed is kept apart from the Board's.
@@ -855,8 +859,7 @@ class _TopologyTabMixin:
         # by hand.
         from fypa.viewer.editor.hover_expand import HoverExpander
 
-        setup_btns = (self._topology_autosetup_btn, self._topology_manual_btn,
-                      self._topology_whatif_btn)
+        setup_btns = (self._topology_autosetup_btn, self._topology_whatif_btn)
         y = 8
         for b in setup_btns:
             b.setParent(self._topology_view)
@@ -868,8 +871,6 @@ class _TopologyTabMixin:
         self._topology_expanders = {
             self._topology_autosetup_btn: HoverExpander(
                 self._topology_autosetup_btn, lambda: "Auto setup…", always),
-            self._topology_manual_btn: HoverExpander(
-                self._topology_manual_btn, lambda: "Manual setup…", always),
             wbtn: HoverExpander(wbtn, lambda: "What-If", always),
         }
         self._topology_setup_btns = setup_btns
@@ -877,9 +878,15 @@ class _TopologyTabMixin:
         self._topology_split.addWidget(self._topology_view)
         self._topology_sidebar = self._build_topology_sidebar()
         self._topology_split.addWidget(self._topology_sidebar)
+        # The add panel (click-to-add) shares the right-hand side with the
+        # part sidebar and What-If: one of them at a time.
+        self._topology_add_side = self._build_topology_add_side()
+        self._topology_split.addWidget(self._topology_add_side)
         self._topology_split.setStretchFactor(0, 1)
         self._topology_split.setStretchFactor(1, 0)
+        self._topology_split.setStretchFactor(2, 0)
         self._topology_sidebar.hide()
+        self._topology_add_side.hide()
         # View controls sit over the diagram only, so the What-If panel to
         # the right runs from the top of the tab.
         diagram_col = QVBoxLayout()
@@ -948,6 +955,9 @@ class _TopologyTabMixin:
         self._topology_side_jump.setToolTip("Switch to the Board and zoom to this part")
         self._topology_side_jump.clicked.connect(self._topology_side_jump_clicked)
         lay.addWidget(self._topology_side_jump)
+        self._topology_side_ss = QPushButton("Show on Sources && Sinks")
+        self._topology_side_ss.clicked.connect(self._topology_side_ss_clicked)
+        lay.addWidget(self._topology_side_ss)
         self._topology_side_hint = QLabel("")
         self._topology_side_hint.setWordWrap(True)
         self._topology_side_hint.setStyleSheet(f"color: {_t['fg_muted']};")
@@ -1027,6 +1037,7 @@ class _TopologyTabMixin:
         sel = self._topology_node_selection(node)
         if sel is None:
             return
+        self._topology_close_add()
         # One right-hand panel at a time: the part form replaces What-If.
         # It edits the base design, so put the base back on screen.
         if getattr(self, "_whatif_open", {}).get("topology"):
@@ -1040,6 +1051,13 @@ class _TopologyTabMixin:
             f"<b>{_esc(node.label)}</b> &nbsp;<span style='color:{_T()['fg_muted']};'>"
             f"{_esc(role.replace('_', ' ').title())}</span>")
         self._topology_side_jump.setEnabled(bool(node.jump_row))
+        on_table = node.role in _SS_ROLES
+        self._topology_side_ss.setEnabled(on_table)
+        self._topology_side_ss.setToolTip(
+            "Switch to the Sources & Sinks tab with this part's row selected"
+            if on_table else
+            "Series parts aren't listed on Sources & Sinks: they are on the "
+            "Bridges tab")
         self._topology_form_activate()
         self._editor_multi = []
         eds = [d for d in (self._project.editor_directives if self._project else [])
@@ -1074,17 +1092,131 @@ class _TopologyTabMixin:
         self._populate_editor_form()
 
     def _topology_close_sidebar(self) -> None:
+        """Clear the right-hand side: the part sidebar and the add panel
+        (What-If has its own button)."""
+        self._topology_close_part_form()
+        self._topology_close_add()
+
+    def _topology_close_part_form(self) -> None:
         self._topology_form_release()
         self._topology_side_node = None
         sidebar = getattr(self, "_topology_sidebar", None)
         if sidebar is not None:
             sidebar.hide()
 
+    # --- Add panel: a new source, regulator or sink beside the diagram ------
+
+    def _build_topology_add_side(self) -> QWidget:
+        """Right-hand host for the add panel (one AddEntryPanel at a time,
+        built per click: its form depends on the role and the design)."""
+        from PySide6.QtWidgets import QFrame
+
+        _t = _T()
+        host = QFrame()
+        host.setObjectName("topologyAddSide")
+        host.setMinimumWidth(300)
+        host.setMaximumWidth(520)
+        host.setStyleSheet(
+            f"QFrame#topologyAddSide {{ background-color: {_t['bg']};"
+            f"  border-left: 1px solid {_t['border']}; }}")
+        lay = QVBoxLayout(host)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self._topology_add_panel = None
+        return host
+
+    def _topology_add_is_open(self) -> bool:
+        return getattr(self, "_topology_add_panel", None) is not None
+
+    def _topology_open_add(self, net: str, role: str) -> None:
+        """Click-to-add (a "+ SINK (n)" handle, an undriven / no-load tag):
+        a new ``role`` on ``net`` in the add panel, prefilled as the
+        Sources & Sinks tab would. Nothing reaches the project until Add."""
+        host = getattr(self, "_topology_add_side", None)
+        if host is None:
+            return
+        what = {"SOURCE": f"New source on {net}",
+                "REGULATOR": f"New regulator feeding {net}",
+                "SINK": f"New sink on {net}"}.get(role, f"New {role.lower()} on {net}")
+        row = self._ss_new_row(net, role, title=what)
+        if row is None:
+            return
+        view, entries, directive = row
+        # One right-hand panel at a time; the add is to the base design, so
+        # put the base back on screen.
+        self._topology_close_sidebar()
+        if getattr(self, "_whatif_open", {}).get("topology"):
+            self._set_whatif_panel_visible(False, where="topology")
+        ensure = getattr(self, "_whatif_ensure_base", None)
+        if ensure is not None:
+            ensure()
+        from fypa.viewer.sources_sinks_page import AddEntryPanel
+
+        panel = AddEntryPanel(view, entries, directive, what, host)
+        panel.add_requested.connect(self._topology_add_commit)
+        panel.cancelled.connect(self._topology_close_add)
+        panel.open_table.connect(self._topology_add_to_table)
+        host.layout().addWidget(panel)
+        self._topology_add_panel = panel
+        host.show()
+        # Focus set before the panel was shown doesn't take: again once it is.
+        QTimer.singleShot(0, lambda: panel.focus_first()
+                          if panel is getattr(self, "_topology_add_panel", None) else None)
+
+    def _topology_close_add(self) -> None:
+        panel = getattr(self, "_topology_add_panel", None)
+        self._topology_add_panel = None
+        if panel is not None:
+            panel.hide()
+            panel.setParent(None)
+            panel.deleteLater()
+        host = getattr(self, "_topology_add_side", None)
+        if host is not None:
+            host.hide()
+
+    def _topology_add_commit(self) -> None:
+        """Add: the new row into the project (one Sources & Sinks Undo
+        step), then the diagram redraws with it."""
+        panel = getattr(self, "_topology_add_panel", None)
+        if panel is None:
+            return
+        d = panel.directive
+        self._topology_close_add()
+        self._ss_add_row(d)
+        what = {"SOURCE": "source", "REGULATOR": "regulator"}.get(d.role, "sink")
+        self.statusBar().showMessage(
+            f"Added {d.designator} as a {what} on {d.p_net} - Run to "
+            "update the results. Undo is on the Sources & Sinks tab.", 10000)
+
+    def _topology_add_to_table(self) -> None:
+        """"Open in Sources & Sinks": carry the unsaved row to the tab."""
+        panel = getattr(self, "_topology_add_panel", None)
+        if panel is None:
+            return
+        d = panel.directive
+        self._topology_close_add()
+        self._open_sources_sinks(preset=d)
+
     def _topology_side_jump_clicked(self) -> None:
         node = self._topology_side_node
         if node is not None and node.jump_row:
             self._topology_close_sidebar()
             self._jump_to_node(node.jump_row)
+
+    def _topology_side_ss_clicked(self) -> None:
+        """"Show on Sources & Sinks": the tab, on the sidebar part's row -
+        the directive picked above the form when the part has several."""
+        node = self._topology_side_node
+        if node is None or node.role not in _SS_ROLES:
+            return
+        sel = getattr(self, "_editor_selection", None) or {}
+        select_id = sel.get("directive_id")
+        if sel.get("kind") == "free":
+            select_id = sel.get("id")
+        part = (sel.get("designator") or node.designator or "").split("#")[0]
+        self._topology_close_sidebar()
+        self._open_sources_sinks(select_id=select_id, part=part or None,
+                                 role=node.role)
 
     def _on_tabs_changed_for_topology(self, index: int) -> None:
         place = getattr(self, "_whatif_place_panel", None)
@@ -1122,7 +1254,7 @@ class _TopologyTabMixin:
 
     def _topology_loaded_for_setup(self, title: str = "Auto setup"):
         """The loaded design, or ``None`` after telling the user why not
-        (in a message box titled ``title`` - Auto setup, Manual setup or
+        (in a message box titled ``title`` - Auto setup, Sources & Sinks or
         Import setup, whichever asked).
 
         A viewer opened through the solve cache (or from a bare solve
@@ -1161,6 +1293,8 @@ class _TopologyTabMixin:
         loaded = self._topology_loaded_for_setup()
         if loaded is None:
             return
+        # A half-filled add would be checked against the rows from before.
+        self._topology_close_add()
         project = self._ensure_project()
         wiz = AutoSetupWizard(
             self, loaded=loaded,
@@ -1177,7 +1311,15 @@ class _TopologyTabMixin:
         msg = f"Auto setup added {added} directive(s)"
         if skipped:
             msg += f"; {skipped} skipped (already present)"
-        self.statusBar().showMessage(msg + " - press Solve.", 10000)
+        bar = self.statusBar()
+        notify = getattr(bar, "notify", None)
+        if added and notify is not None:
+            # Offer the result as a table to review.
+            link = "Review them on Sources & Sinks"
+            notify(f"{msg}. {link}, or press Run.", 15000, link=link,
+                   on_link=lambda: self._open_sources_sinks())
+        else:
+            bar.showMessage(msg + " - press Run.", 10000)
 
     def _topology_apply_suggestions(self, suggestions) -> tuple[int, int]:
         """Turn accepted suggestions into editor directives (no duplicates)."""
@@ -1212,81 +1354,6 @@ class _TopologyTabMixin:
         self._schedule_topology_refresh()
         self._refresh_solve_button()
 
-    def _topology_run_manual_setup(self, *, net: str | None = None,
-                                   role: str | None = None) -> None:
-        """Open the Manual setup wizard. With ``net`` and ``role`` (SOURCE,
-        REGULATOR or SINK - the click-to-add menu on an undriven / no-load
-        tag) it opens on a new entry for that net, prefilled from the
-        auto-setup classifier's pick when it has one."""
-        from fypa.autosetup import manual as M
-        from fypa.project_file import ensure_marker_names
-        from fypa.viewer.manual_setup_dialog import ManualSetupDialog
-
-        pair = self._topology_design_view()
-        if pair is None:
-            return
-        result, view = pair
-        project = self._ensure_project()
-        preset = None
-        if net and role:
-            from fypa.autosetup import candidates_for_net
-
-            cands = candidates_for_net(view, result, net, role)
-            drawn: set[str] = set()
-            if role == "SINK":
-                # A new load on a rail is a *different* part: never preset
-                # one already drawn on it (the existing sink, its source…).
-                drawn = self._topology_parts_on_net(net)
-                cands = [c for c in cands if c.designator.upper() not in drawn]
-            pick = cands[0] if cands and cands[0].confidence >= 0.5 else None
-            preset = M.preset(view, net, role, pick, taken=drawn)
-        dlg = ManualSetupDialog(self, view=view,
-                                editor_directives=list(project.editor_directives),
-                                metadata=self.metadata, preset=preset)
-        if not dlg.exec():
-            return
-        # The dialog owns supplies and loads bound to parts and the copper
-        # source / sink markers; series elements (Bridges tab) are kept
-        # as-is. Edited rows stay where they were in the project's list (so
-        # an untouched setup compares equal), removed ones drop out and new
-        # ones go at the end.
-        owned = ("SOURCE", "SINK", "REGULATOR")
-        before = [d.to_dict() for d in project.editor_directives]
-        edited = {d.id: d for d in dlg.result_directives()}
-        merged = []
-        for d in project.editor_directives:
-            mine = ((d.kind == "component" and d.role in owned)
-                    or M.is_listed_free_marker(d))
-            if not mine:
-                merged.append(d)
-            elif d.id in edited:
-                merged.append(edited.pop(d.id))
-        project.editor_directives = merged + list(edited.values())
-        ensure_marker_names(project.editor_directives)   # names left blank
-        if [d.to_dict() for d in project.editor_directives] != before:
-            self._topology_close_sidebar()
-            self._topology_directives_changed()
-            self.statusBar().showMessage(
-                "Manual setup applied - press Solve.", 8000)
-        if dlg.locate_id:
-            self._topology_show_marker_on_board(dlg.locate_id)
-
-    def _topology_show_marker_on_board(self, directive_id: str) -> None:
-        """Switch to the Board zoomed to a free marker (Manual setup's
-        "Apply and show on Board"), selecting it when editor mode is on."""
-        project = self._ensure_project()
-        d = project.directive_by_id(directive_id)
-        if d is None or d.anchor_xy is None:
-            return
-        self._topology_close_sidebar()
-        self._jump_to_xy(float(d.anchor_xy[0]), float(d.anchor_xy[1]),
-                         [d.layer_id] if d.layer_id is not None else [])
-        if getattr(self, "_editor_mode", False):
-            self._select_free_marker(d)
-        else:
-            self.statusBar().showMessage(
-                "Turn on editor mode to move this marker or change its net.", 8000)
-
     def _topology_parts_on_net(self, net: str) -> set[str]:
         """Designators (upper) of parts drawn with a port on ``net``."""
         model = getattr(self, "_topology_model", None)
@@ -1298,33 +1365,17 @@ class _TopologyTabMixin:
             if any(p.net == net for p in n.ports)
         }
 
-    def _topology_design_view(self):
-        """Design view for click-to-add - the last auto-setup run's, or a
-        quick one without the power-port scan."""
-        last = getattr(self, "_autosetup_last", None)
-        if last is not None:
-            return last
-        loaded = self._topology_loaded_for_setup("Manual setup")
-        if loaded is None:
-            return None
-        from fypa.autosetup import build_design_view, suggest
-
-        project = self._ensure_project()
-        view = build_design_view(loaded, editor_directives=project.editor_directives,
-                                 scan_schdocs=False)
-        return suggest(view), view
-
     def _topology_tag_menu(self, tag, global_pos) -> None:
         """Click on an undriven / no-load tag: offer to add what's missing."""
         menu = QMenu(self)
         net = tag.net
         if tag.kind == "undriven":
             menu.addAction(f"Add a SOURCE on {net}…",
-                           lambda: self._topology_run_manual_setup(net=net, role="SOURCE"))
+                           lambda: self._topology_open_add(net, "SOURCE"))
             menu.addAction(f"Add a REGULATOR feeding {net}…",
-                           lambda: self._topology_run_manual_setup(net=net, role="REGULATOR"))
+                           lambda: self._topology_open_add(net, "REGULATOR"))
         menu.addAction(f"Add a SINK on {net}…",
-                       lambda: self._topology_run_manual_setup(net=net, role="SINK"))
+                       lambda: self._topology_open_add(net, "SINK"))
         if tag.target is not None:
             menu.addSeparator()
             menu.addAction("Jump to where it continues",
@@ -1494,7 +1545,7 @@ class _TopologyTabMixin:
         cache = getattr(self, "_topology_cands_cache", None)
         if cache is not None and cache[0] is view:
             return cache[1]
-        # Same "likely load" rule as Manual setup's load picker, so the
+        # Same "likely load" rule as the Sources & Sinks load picker, so the
         # handle's n is the number of parts that picker lists.
         out = (M.likely_loads_by_net(view), M.premerge_parts_by_net(view))
         self._topology_cands_cache = (view, out)
@@ -1716,7 +1767,8 @@ class _TopologyTabMixin:
         self._populate_topology(reuse_metadata=reuse_metadata)
 
     def _topology_dump_debug(self) -> None:
-        """Write topology.pkl, wiring.json, and topology.svg for offline debug."""
+        """File > Export > Topology Debug Files…: write topology.pkl,
+        wiring.json, and topology.svg for offline debug."""
         preview_md = self._topology_preview_metadata()
         if preview_md is None:
             QMessageBox.information(
@@ -1746,6 +1798,11 @@ class _TopologyTabMixin:
             dump_topology_debug,
         )
 
+        # The menu runs from any tab, and the Topology tab rebuilds lazily:
+        # bring its model up to date so the dump matches what it would show.
+        if not getattr(self, "_topology_populated", False):
+            self._refresh_topology_live()
+
         try:
             model = getattr(self, "_topology_model", None)
             paths = dump_topology_debug(
@@ -1767,9 +1824,6 @@ class _TopologyTabMixin:
         self.statusBar().showMessage(
             f"Wrote {names} to {out_dir_str}", 8000,
         )
-        self._topology_hint.setText(
-            f"Dumped {names} → {_esc(out_dir_str)}"
-        )
         QMessageBox.information(
             self, "Topology dump",
             "Wrote:\n\n"
@@ -1786,10 +1840,11 @@ class _TopologyTabMixin:
         * a part's ⌖ icon → jump to it on the Board;
         * a tag that continues elsewhere → pan to the other end;
         * an undriven / no-load tag → menu to add a source, regulator or sink;
-        * a "+ SINK (n)" handle → Manual setup on a new load for that rail;
+        * a "+ SINK (n)" handle → the add panel, on a new load for that rail;
         * a row's header → collapse / expand that row;
         * a part → its PDN properties in the sidebar (the editor form);
-        * empty space → close the sidebar."""
+        * empty space → close the part sidebar (an add panel stays: it
+          closes on Add, Cancel or Esc, so a stray click loses nothing)."""
         from fypa.topology import find_component_at
         from fypa.topology.hit_test import find_jump_icon_at, find_tag_at
 
@@ -1806,8 +1861,7 @@ class _TopologyTabMixin:
         tag = find_tag_at(model, x, y)
         if tag is not None:
             if tag.kind == "add" and tag.net:
-                self._topology_close_sidebar()
-                self._topology_run_manual_setup(net=tag.net, role="SINK")
+                self._topology_open_add(tag.net, "SINK")
             elif tag.kind in ("undriven", "end") and tag.net:
                 self._topology_tag_menu(tag, event.globalPosition().toPoint())
             elif tag.target is not None:
@@ -1823,7 +1877,7 @@ class _TopologyTabMixin:
         if band is not None:
             self._topology_toggle_row(band.key)
             return
-        self._topology_close_sidebar()
+        self._topology_close_part_form()
 
     def _topology_toggle_row(self, key: str) -> None:
         """Collapse / expand one row, keeping the current zoom and scroll."""

@@ -91,7 +91,7 @@ def adopt_restored_setup(window, metadata, solution) -> bool:
     stub = bool(getattr(solution, "solver_info", {}).get("stub"))
     if stub and report.applied:
         # Not solved with yet (load-only import, or still no source): the
-        # topology preview and the Solve button must pick them up.
+        # topology preview and the Run button must pick them up.
         window._initial_solve_stale = True
     _refresh_after_setup_change(window)
     save_setup_now(window)
@@ -108,7 +108,7 @@ def adopt_restored_setup(window, metadata, solution) -> bool:
         f"{describe(by_id[i])} - has an ideal return, but {by_id[i].p_net} "
         "is supplied through copper, so it is not solved: give it "
         + (" or ".join(g) if g else "a ground net")
-        + " as its ground (Board, or Manual setup)"
+        + " as its ground (Board, or the Sources & Sinks tab)"
         for i, g in report.stranded.items() if i in by_id]
     if report.review:
         open_setup_review(window, applied_notes=auto + superseded + stranded)

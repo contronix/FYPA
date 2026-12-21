@@ -1,3 +1,5 @@
+# Adapted from FYTA fyta/importers/altium/extract.py at be1b92b for FYPA display and controls.
+# AGPL-3.0-or-later. See NOTICE.
 """Altium project extractor for FYPA.
 
 Loads a `.PrjPcb` via altium_monkey and produces typed, mm-normalised raw record
@@ -29,13 +31,19 @@ import gc
 import logging
 import math
 import re
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from altium_monkey import AltiumDesign
+from fypa.altium._region_holes import PackedHoles, read_pcbdoc
+from fypa.altium._schematic_worker import check_cancelled, schematic_task
 
 if TYPE_CHECKING:
+    # altium_monkey takes seconds to import; it is loaded where an Altium
+    # project is actually read, so KiCad, Gerber and ``--help`` never pay it.
+    from altium_monkey import AltiumDesign
     from altium_monkey.altium_netlist_model import Netlist
 
 
@@ -119,6 +127,18 @@ class RawArc:
     polygon_hatched: bool = False
 
 
+# How a via or through pad joins an internal plane of its own net: Altium's
+# plane connection styles (the PlaneConnect rule's Connect Style, saved on
+# each via and pad as 0 = NoConnect, 1 = Relief, 2 = Direct).
+# PLANE_CONNECT_UNKNOWN means no per-hole style was read (another importer, a
+# What-If via, an unreadable rule); the plane then takes the board-wide
+# ExtractedProject.plane_relief_* values.
+PLANE_CONNECT_UNKNOWN = -1
+PLANE_CONNECT_NONE = 0
+PLANE_CONNECT_RELIEF = 1
+PLANE_CONNECT_DIRECT = 2
+
+
 @dataclass(frozen=True, slots=True)
 class RawVia:
     center: Pt2D
@@ -142,6 +162,21 @@ class RawVia:
     # no pad data; the Altium path leaves it empty. Such a layer gets no pad
     # disc and no barrel coupling - see :func:`via_connected_layers`.
     unconnected_layer_ids: tuple[int, ...] = ()
+    mask_open_top: bool = False
+    mask_open_bottom: bool = False
+    mask_expansion_mm: float = 0.0
+    # How this via joins an internal plane of its own net (PLANE_CONNECT_*),
+    # its thermal relief when that is Relief (the drill grown by the relief
+    # expansion is kept, an air gap beyond it is cut, spokes cross the gap),
+    # and the PlaneClearance its antipad grows the drill by on a plane it does
+    # not join. A value of 0 means unknown: the board-wide
+    # ExtractedProject.plane_* value applies.
+    plane_connect: int = PLANE_CONNECT_UNKNOWN
+    plane_relief_air_gap_mm: float = 0.0
+    plane_relief_conductor_mm: float = 0.0
+    plane_relief_entries: int = 0
+    plane_relief_expansion_mm: float = 0.0
+    plane_clearance_mm: float = 0.0
 
 
 def via_connected_layers(v, span) -> list[int]:
@@ -204,6 +239,23 @@ class RawPad:
     # (KiCad's ``pinfunction``). Altium pin names come from the compiled
     # netlist instead, so this stays empty there.
     pin_name: str = ""
+    # An Altium custom pad's own copper outline on each copper layer that has
+    # one: ``(layer_id, outline, holes)``. Altium stores a custom pad as a
+    # small anchor pad (often 1 mil square) with its copper drawn as a region
+    # tied to it, so ``width_mm`` / ``height_mm`` say nothing about the pad.
+    # Empty for an ordinary pad.
+    custom_outlines: tuple[
+        tuple[int, tuple[Pt2D, ...], tuple[tuple[Pt2D, ...], ...]], ...] = ()
+    mask_open_top: bool = True
+    mask_open_bottom: bool = True
+    mask_expansion_mm: float = 0.0
+    # As RawVia: how a through pad joins an internal plane of its own net.
+    plane_connect: int = PLANE_CONNECT_UNKNOWN
+    plane_relief_air_gap_mm: float = 0.0
+    plane_relief_conductor_mm: float = 0.0
+    plane_relief_entries: int = 0
+    plane_relief_expansion_mm: float = 0.0
+    plane_clearance_mm: float = 0.0
 
 
 def slot_hole_geometry(pad) -> tuple[str, float, float, float] | None:
@@ -554,6 +606,31 @@ del _record_cls
 
 
 @dataclass(frozen=True, slots=True)
+class RawComponentBody:
+    """FYTA: one 3D body of a part, as the design file describes it.
+
+    ``outline`` is the body seen from above (from below for a bottom-side
+    part), in board mm. ``z_bottom_mm`` (the standoff) and ``z_top_mm`` (the
+    overall height) are heights above the part's mounting face. ``model``
+    names a 3D model when there is one: ``"embedded:<id>"`` for a model
+    stored in the design file, else a path (``${VARS}`` left unexpanded);
+    ``model_transform`` is the placement as each format defines it
+    (``source`` says which): Altium ``(x, y, dz, rx, ry, rz, rot2d)`` with x,
+    y the model's board position and dz its lift in mm, rx..rz the model's
+    own rotation and rot2d its turn on the board (degrees); KiCad ``(dx, dy,
+    dz, rx, ry, rz, sx, sy, sz)`` from the footprint's ``(model ...)``.
+    """
+    component_index: int
+    outline: tuple[Pt2D, ...]
+    z_bottom_mm: float
+    z_top_mm: float
+    source: str                       # "altium body", "kicad model", "gerber X3", ...
+    model: str = ""
+    model_transform: tuple[float, ...] = ()
+
+
+
+@dataclass(frozen=True, slots=True)
 class ExtractedProject:
     prjpcb_path: Path
     pcbdoc_path: Path           # which .PcbDoc was actually loaded (multi-PCB projects)
@@ -620,6 +697,9 @@ class ExtractedProject:
     plane_relief_air_gap_mm: float = 0.0
     plane_relief_conductor_width_mm: float = 0.0
     plane_relief_entries: int = 4
+    # PlaneConnect's relief expansion: a relief keeps the drill grown by this
+    # much as copper and cuts its air gap beyond it, as Altium's plane film.
+    plane_relief_expansion_mm: float = 0.508
     # Warnings the reader raised about the design file itself (e.g. a KiCad
     # board format FYPA was not checked against). ``load_project`` adds them
     # to the annotation warnings so they reach the Design issues panel.
@@ -628,6 +708,8 @@ class ExtractedProject:
     # populate). ``load_project`` leaves them out like an assembly variant's
     # Not Fitted parts. Altium's equivalent lives in its variants instead.
     not_fitted_designators: tuple[str, ...] = ()
+    component_bodies: tuple[RawComponentBody, ...] = ()
+    mask_from_layer: tuple[str,...] = ()
     # Net names the schematic puts a power symbol on (KiCad's ``power:``
     # symbols). Altium's come from the compiled netlist and the SchDocs.
     power_port_nets: tuple[str, ...] = ()
@@ -723,8 +805,8 @@ def _polygon_net_of(poly) -> int | None:
     missing ``NET`` field as ``int(record.get('NET', 0))``, so a net-less
     polygon is indistinguishable from one genuinely on net index 0. Inheriting
     that would silently attach pour copper to whichever net happens to sit at
-    index 0 - 27 of Corvette's 134 polygons carry no ``NET`` field at all, and
-    were landing on ``PWR_I2C.SDA``. The raw record is consulted so "absent"
+    index 0 - on real boards many polygons carry no ``NET`` field at all, and
+    were landing on an unrelated signal net. The raw record is consulted so "absent"
     stays absent; a polygon built programmatically has no raw record, and there
     ``poly.net`` is all we have.
     """
@@ -887,9 +969,14 @@ def _extract_texts(pcb, ox_mm: float, oy_mm: float) -> tuple[RawText, ...]:
     return tuple(out)
 
 
-def _extract_vias(pcb, ox_mm: float, oy_mm: float) -> tuple[RawVia, ...]:
+def _extract_vias(pcb, ox_mm: float, oy_mm: float,
+                  planes: _PlaneConnectResolver | None = None,
+                  ) -> tuple[RawVia, ...]:
+    """Every via. ``planes`` (only built for a board with internal planes)
+    supplies each one's plane connection."""
     out: list[RawVia] = []
     for v in pcb.vias:
+        plane = planes.resolve(v, is_via=True) if planes is not None else {}
         out.append(RawVia(
             center=_pt_from_mils(v.x_mils, v.y_mils, ox_mm, oy_mm),
             diameter_mm=mils_to_mm(v.diameter_mils),
@@ -899,6 +986,10 @@ def _extract_vias(pcb, ox_mm: float, oy_mm: float) -> tuple[RawVia, ...]:
             net_index=_net_index(v.net_index),
             ipc4761_via_type=int(getattr(v, "ipc4761_via_type", 0) or 0),
             fill_material=_via_fill_material(v),
+            mask_open_top=not bool(getattr(v, "is_tent_top", False)),
+            mask_open_bottom=not bool(getattr(v, "is_tent_bottom", False)),
+            mask_expansion_mm=_mask_expansion_mm(v, "top"),
+            **plane,
         ))
     return tuple(out)
 
@@ -979,9 +1070,17 @@ def _pad_layer_variations(
     return tuple(out)
 
 
-def _extract_pads(pcb, ox_mm: float, oy_mm: float) -> tuple[RawPad, ...]:
+def _extract_pads(pcb, ox_mm: float, oy_mm: float,
+                  planes: _PlaneConnectResolver | None = None,
+                  ) -> tuple[RawPad, ...]:
+    """Every pad. ``planes`` supplies a through pad's plane connection, as
+    for :func:`_extract_vias`."""
     out: list[RawPad] = []
     for p in pcb.pads:
+        plane = (planes.resolve(p, is_via=False)
+                 if planes is not None
+                 and (p.is_through_hole or int(p.layer) == 74)  # 74: Multi-Layer
+                 else {})
         shape = int(getattr(p, 'effective_top_shape', p.shape))
         width_mm = mils_to_mm(p.width_mils)
         height_mm = _pad_height_mm(p)
@@ -1009,8 +1108,43 @@ def _extract_pads(pcb, ox_mm: float, oy_mm: float) -> tuple[RawPad, ...]:
             slot_rotation_deg=float(getattr(p, 'slot_rotation', 0.0) or 0.0),
             layer_variations=_pad_layer_variations(
                 p, shape, width_mm, height_mm, corner_pct),
+            custom_outlines=_pad_custom_outlines(p, ox_mm, oy_mm),
+            mask_open_top=not bool(getattr(p, "is_tenting_top", False)),
+            mask_open_bottom=not bool(getattr(p, "is_tenting_bottom", False)),
+            mask_expansion_mm=_mask_expansion_mm(p, None),
+            **plane,
         ))
     return tuple(out)
+
+
+def _pad_custom_outlines(p, ox_mm: float, oy_mm: float
+                         ) -> tuple[tuple[int, tuple[Pt2D, ...],
+                                          tuple[tuple[Pt2D, ...], ...]], ...]:
+    """``((layer_id, outline, holes), ...)`` of a custom pad's region on each
+    copper layer (:attr:`RawPad.custom_outlines`), from the region altium_monkey
+    ties to the pad; ``()`` for an ordinary pad. A region that cannot be read
+    is skipped with a warning, and the pad then keeps its anchor's shape on
+    that layer."""
+    shape = getattr(p, "custom_shape", None)
+    if shape is None:
+        return ()
+    out: list[tuple[int, tuple[Pt2D, ...], tuple[tuple[Pt2D, ...], ...]]] = []
+    for item in (getattr(shape, "layer_shapes", None) or {}).values():
+        r = getattr(item, "region", None)
+        if r is None:
+            continue
+        try:
+            lid = getattr(item, "layer", None)
+            lid = int(lid if lid is not None else r.layer)
+            outline = tuple(_vertex_to_pt(v, ox_mm, oy_mm) for v in r.outline_vertices)
+            holes = _split_holes(r.hole_vertices, int(r.hole_count), ox_mm, oy_mm)
+        except Exception as e:  # noqa: BLE001 - one bad region must not stop a load
+            log.warning("Custom pad %r: its outline could not be read (%s); its anchor "
+                        "pad's shape is used.", getattr(p, "designator", "?"), e)
+            continue
+        if lid in _PAD_COPPER_LAYER_IDS and len(outline) >= 3:
+            out.append((lid, outline, holes))
+    return tuple(sorted(out, key=lambda t: t[0]))
 
 
 def _vertex_to_pt(v, ox_mm: float = 0.0, oy_mm: float = 0.0) -> Pt2D:
@@ -1026,6 +1160,8 @@ def _split_holes(hole_vertices, hole_count: int,
     or as a list of vertex lists, depending on version. Handle both."""
     if hole_count == 0 or not hole_vertices:
         return ()
+    if isinstance(hole_vertices, PackedHoles):
+        return hole_vertices.points_mm(ox_mm, oy_mm)
     # Case 1: list of lists (preferred shape if altium_monkey already split them)
     if hole_vertices and isinstance(hole_vertices[0], (list, tuple)):
         return tuple(
@@ -1172,7 +1308,9 @@ def _extract_shape_based_regions(pcb, ox_mm: float, oy_mm: float,
                 and int(verts[0].y) == int(verts[-1].y)):
             verts = verts[:-1]
         outline = tuple(_shape_based_vertex(v, ox_mm, oy_mm) for v in verts)
-        holes = tuple(_shape_based_hole(h, ox_mm, oy_mm) for h in r.holes)
+        holes = (r.holes.points_mm(ox_mm, oy_mm)
+                 if isinstance(r.holes, PackedHoles) else
+                 tuple(_shape_based_hole(h, ox_mm, oy_mm) for h in r.holes))
         raw_net = r.net_index
         poly_idx = int(getattr(r, "polygon_index", NO_POLYGON))
         # ShapeBasedRegion sets net_index = 0xFFFF for "unassigned" rather
@@ -1425,11 +1563,34 @@ def _v9_dielectric_gaps(pcb) -> dict[str, tuple[float | None, float | None]]:
             if df > 0.0:
                 df_wsum += df * h
                 df_h += h
+        else:
+            # No copper below: what follows is solder mask and overlay, not a
+            # gap between conductors (the bottom layer has none).
+            out[str(layer.name).strip().lower()] = (None, None)
+            continue
         out[str(layer.name).strip().lower()] = (
             dk_wsum / dk_h if dk_h > 0.0 else None,
             df_wsum / df_h if df_h > 0.0 else None,
         )
     return out
+
+
+def _zero_gap_below_bottom(rows: list[RawStackupLayer]) -> list[RawStackupLayer]:
+    """Clear the dielectric "below" the last copper layer of the enabled
+    chain. There is no copper under it, so no gap: Altium stores the bottom
+    solder mask there (or a default thickness), which is not a dielectric
+    between conductors."""
+    by_id = {r.layer_id: r for r in rows}
+    cur, last, seen = 1, None, set()
+    while cur and cur in by_id and cur not in seen:
+        seen.add(cur)
+        last = cur
+        cur = by_id[cur].next_layer_id
+    if last is None or cur != 0:
+        return rows        # broken chain: leave the rows as read
+    return [replace(r, dielectric_thickness_mm=0.0, dielectric_dk=None,
+                    dielectric_df=None) if r.layer_id == last else r
+            for r in rows]
 
 
 def _extract_stackup(pcb) -> tuple[RawStackupLayer, ...]:
@@ -1481,7 +1642,7 @@ def _extract_stackup(pcb) -> tuple[RawStackupLayer, ...]:
     # byte unchanged.
     if plane_map:
         out = _splice_plane_layers(pcb, out, plane_map)
-    return tuple(out)
+    return tuple(_zero_gap_below_bottom(out))
 
 
 def _parse_mil_value(s) -> float:
@@ -1501,6 +1662,222 @@ def _parse_mil_value(s) -> float:
             return 0.0
 
 
+def _rule_priority(rule) -> int:
+    try:
+        return int(getattr(rule, "priority", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _board_wide_rule(rules, kind: str):
+    """The enabled ``kind`` rule that sets a board's general values: the
+    highest-priority one (Altium's priority 1 is the highest) scoped to the
+    whole board (``All``), else the highest-priority one of any scope. A
+    narrower rule such as a via-only PlaneConnect rule takes its own holes in
+    :class:`_PlaneConnectResolver`, not the whole board."""
+    found = [r for r in rules
+             if getattr(r, "enabled", True)
+             and str(getattr(r, "rule_kind", "") or "") == kind]
+    if not found:
+        return None
+    whole = [r for r in found
+             if str(getattr(r, "scope1_expression", "") or "").strip().lower() == "all"]
+    return min(whole or found, key=_rule_priority)
+
+
+def _relief_entries(value, default: int) -> int:
+    try:
+        n = int(str(value or "").strip() or default)
+    except (TypeError, ValueError):
+        return default
+    return n if n > 0 else default
+
+
+def _iu_to_mm(value) -> float:
+    """Altium internal units (10 000 per mil) to mm; 0.0 when unreadable."""
+    try:
+        return mils_to_mm(float(value) / 10_000.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+_STYLE_NAMES = {"noconnect": PLANE_CONNECT_NONE, "relief": PLANE_CONNECT_RELIEF,
+                "direct": PLANE_CONNECT_DIRECT}
+
+
+class _PlaneConnectResolver:
+    """How each via and through pad joins an internal plane of its own net
+    (``PLANE_CONNECT_*``) and its thermal relief, as Altium applies its
+    PlaneConnect rules to that hole.
+
+    Altium saves the outcome on the via / pad record with validity bytes, so
+    a value marked current is taken as saved. A stale one falls back to the
+    rule: one board saved its 22 000 vias as NoConnect, marked invalid, under
+    a single Relief rule. The rule for a hole is chosen as Altium chooses it,
+    with altium_monkey's plane-film helpers: the first enabled PlaneConnect
+    rule, in priority order, whose scope takes the hole, then that rule's
+    VIA or PAD settings block over its DEFAULT one. No rule taking the hole
+    means NoConnect, as in Altium.
+
+    If those helpers are missing or fail, the hole stays
+    ``PLANE_CONNECT_UNKNOWN`` and the plane takes the board-wide values (the
+    behaviour before per-hole styles were read); this is logged once.
+    """
+
+    def __init__(self, pcb) -> None:
+        self._pcb = pcb
+        self._choices: dict = {}
+        self._fab = None
+        self._broken = False
+        self._fallbacks = 0
+        self._unevaluated = 0
+        self._failed = 0
+
+    # -- cached values ---------------------------------------------------------
+    # Each reader returns ``{name: value}`` for the values a via / pad saves
+    # marked current: ``style``, ``relief`` (air gap mm, conductor mm,
+    # entries), ``expansion`` and ``clearance`` (mm). The via's validity bytes
+    # follow the pad's order (style 60 / pad 96, relief 61-64 / 97-100,
+    # clearance 67 / 103); a value is taken only when its byte is set and it
+    # is above zero, so an unset one falls back to the rule.
+    @staticmethod
+    def _via_cache(v) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if getattr(v, "cache_valid_60", 0):
+            out["style"] = int(getattr(v, "plane_connect_style", -1))
+        if all(getattr(v, f"cache_valid_{i}", 0) for i in (61, 62, 63, 64)):
+            relief = (_iu_to_mm(getattr(v, "thermal_relief_airgap", 0)),
+                      _iu_to_mm(getattr(v, "thermal_relief_conductorwidth", 0)),
+                      int(getattr(v, "thermal_relief_conductorcount", 0) or 0))
+            if min(relief) > 0:
+                out["relief"] = relief
+        if getattr(v, "cache_valid_64", 0):
+            ex = _iu_to_mm(getattr(v, "power_plane_relief_expansion", 0))
+            if ex > 0.0:
+                out["expansion"] = ex
+        if getattr(v, "cache_valid_67", 0):
+            cl = _iu_to_mm(getattr(v, "power_plane_clearance", 0))
+            if cl > 0.0:
+                out["clearance"] = cl
+        return out
+
+    @staticmethod
+    def _pad_cache(p) -> dict[str, Any]:
+        """As :meth:`_via_cache`, from a pad's own validity bytes."""
+        out: dict[str, Any] = {}
+        if not getattr(p, "_has_pad_cache", False):
+            return out
+        if getattr(p, "cache_plane_connection_valid", 0):
+            out["style"] = int(getattr(p, "plane_connection_style", -1))
+        if (getattr(p, "cache_relief_air_gap_valid", 0)
+                and getattr(p, "cache_relief_conductor_width_valid", 0)
+                and getattr(p, "cache_relief_entries_valid", 0)):
+            relief = (_iu_to_mm(getattr(p, "cache_relief_air_gap", 0)),
+                      _iu_to_mm(getattr(p, "cache_relief_conductor_width", 0)),
+                      int(getattr(p, "cache_relief_entries", 0) or 0))
+            if min(relief) > 0:
+                out["relief"] = relief
+        if getattr(p, "cache_power_plane_relief_expansion_valid", 0):
+            ex = _iu_to_mm(getattr(p, "cache_power_plane_relief_expansion", 0))
+            if ex > 0.0:
+                out["expansion"] = ex
+        if getattr(p, "cache_power_plane_clearance_valid", 0):
+            cl = _iu_to_mm(getattr(p, "cache_power_plane_clearance", 0))
+            if cl > 0.0:
+                out["clearance"] = cl
+        return out
+
+    # -- rule fallback ---------------------------------------------------------
+    def _rule(self, primitive) -> dict[str, Any] | None:
+        """The same values from the PlaneConnect and PlaneClearance rules
+        that take ``primitive``, Altium's defaults where none does (NoConnect,
+        20 mil expansion, 20 mil clearance); ``None`` when they can't be
+        chosen."""
+        if self._broken:
+            return None
+        try:
+            if self._fab is None:
+                from altium_monkey.fab.view import pcb_fab_view
+                self._fab = pcb_fab_view
+            fab = self._fab
+            net, component, _diag = fab._source_relationships(
+                primitive, self._pcb, None)
+            choice = fab._hole_plane_rule_choice(
+                self._pcb, primitive, (net, component), self._choices)
+            if choice.skipped:
+                self._unevaluated += 1
+            clearance = (_parse_mil_value(getattr(choice.clearance, "clearance", ""))
+                         if choice.clearance is not None else 0.0)
+            out: dict[str, Any] = {"clearance": clearance or mils_to_mm(20.0)}
+            if choice.connect is None:
+                out.update(style=PLANE_CONNECT_NONE, expansion=mils_to_mm(20.0))
+                return out
+            st = fab._plane_connect_settings(choice.connect, primitive)
+            out["style"] = _STYLE_NAMES[fab._plane_connect_style(st["connect_style"])]
+            out["relief"] = (_parse_mil_value(st.get("relief_air_gap")),
+                             _parse_mil_value(st.get("relief_conductor_width")),
+                             _relief_entries(st.get("relief_entries"), 0))
+            out["expansion"] = (_parse_mil_value(st.get("relief_expansion"))
+                                or mils_to_mm(20.0))
+            return out
+        except (ImportError, AttributeError, TypeError) as e:
+            # altium_monkey's private helpers moved or changed shape: stop
+            # trying, and let every hole take the board-wide values.
+            self._broken = True
+            log.warning("Plane connection rules could not be evaluated per hole "
+                        "(%s); every plane connection uses the board-wide "
+                        "PlaneConnect values.", e)
+            return None
+        except Exception as e:  # noqa: BLE001 - one hole must not stop a load
+            self._failed += 1
+            log.debug("PlaneConnect rule choice failed for a hole: %s", e)
+            return None
+
+    def resolve(self, primitive, *, is_via: bool) -> dict[str, Any]:
+        """The ``plane_*`` keyword arguments of the hole's RawVia / RawPad:
+        each value as saved when current, else from the rule."""
+        got = self._via_cache(primitive) if is_via else self._pad_cache(primitive)
+        if got.get("style") not in _STYLE_NAMES.values():
+            got.pop("style", None)
+        needed = {"style", "clearance", "expansion"}
+        if got.get("style", PLANE_CONNECT_RELIEF) == PLANE_CONNECT_RELIEF:
+            needed.add("relief")
+        if not needed <= got.keys():
+            ruled = self._rule(primitive)
+            if ruled is not None:
+                self._fallbacks += 1
+                for key, value in ruled.items():
+                    got.setdefault(key, value)
+        out: dict[str, Any] = {}
+        if "style" in got:
+            out["plane_connect"] = got["style"]
+        if "relief" in got:
+            air_gap, conductor, entries = got["relief"]
+            out.update(plane_relief_air_gap_mm=max(air_gap, 0.0),
+                       plane_relief_conductor_mm=max(conductor, 0.0),
+                       plane_relief_entries=max(int(entries), 0))
+        if got.get("expansion", 0.0) > 0.0:
+            out["plane_relief_expansion_mm"] = got["expansion"]
+        if got.get("clearance", 0.0) > 0.0:
+            out["plane_clearance_mm"] = got["clearance"]
+        return out
+
+    def log_summary(self) -> None:
+        if self._fallbacks:
+            log.info("Plane connections: %d via(s)/pad(s) had a value not "
+                     "saved as current and took it from their PlaneConnect / "
+                     "PlaneClearance rule.", self._fallbacks)
+        if self._unevaluated:
+            log.warning("Plane connections: %d via(s)/pad(s) passed over a "
+                        "PlaneConnect rule whose scope could not be evaluated; "
+                        "the next rule that applies decided them.",
+                        self._unevaluated)
+        if self._failed:
+            log.warning("Plane connections: the PlaneConnect rule of %d "
+                        "via(s)/pad(s) could not be chosen; they use the "
+                        "board-wide values.", self._failed)
+
+
 def _extract_plane_rules(pcb) -> dict[str, float]:
     """Read the PlaneClearance (anti-pad) and PlaneConnect (thermal relief)
     design rules into a small dict of mm values.
@@ -1512,33 +1889,34 @@ def _extract_plane_rules(pcb) -> dict[str, float]:
     clearance_mm = mils_to_mm(20.0)
     air_gap_mm = mils_to_mm(10.0)
     conductor_mm = mils_to_mm(10.0)
+    expansion_mm = mils_to_mm(20.0)
     entries = 4
-    for r in getattr(pcb, "rules", ()) or ():
-        if not getattr(r, "enabled", True):
-            continue
-        kind = str(getattr(r, "rule_kind", "") or "")
-        if kind == "PlaneClearance":
-            v = _parse_mil_value(getattr(r, "clearance", ""))
-            if v > 0.0:
-                clearance_mm = v
-        elif kind == "PlaneConnect":
-            settings = getattr(r, "connect_settings", None) or {}
-            cs = settings.get("DEFAULT") or next(iter(settings.values()), None)
-            if cs is not None:
-                ag = _parse_mil_value(getattr(cs, "relief_air_gap", ""))
-                cw = _parse_mil_value(getattr(cs, "relief_conductor_width", ""))
-                if ag > 0.0:
-                    air_gap_mm = ag
-                if cw > 0.0:
-                    conductor_mm = cw
-                try:
-                    entries = int(str(getattr(cs, "relief_entries", "") or 4))
-                except (TypeError, ValueError):
-                    entries = 4
+    rules = getattr(pcb, "rules", ()) or ()
+    r = _board_wide_rule(rules, "PlaneClearance")
+    if r is not None:
+        v = _parse_mil_value(getattr(r, "clearance", ""))
+        if v > 0.0:
+            clearance_mm = v
+    r = _board_wide_rule(rules, "PlaneConnect")
+    if r is not None:
+        settings = getattr(r, "connect_settings", None) or {}
+        cs = settings.get("DEFAULT") or next(iter(settings.values()), None)
+        if cs is not None:
+            ag = _parse_mil_value(getattr(cs, "relief_air_gap", ""))
+            cw = _parse_mil_value(getattr(cs, "relief_conductor_width", ""))
+            if ag > 0.0:
+                air_gap_mm = ag
+            if cw > 0.0:
+                conductor_mm = cw
+            ex = _parse_mil_value(getattr(cs, "relief_expansion", ""))
+            if ex > 0.0:
+                expansion_mm = ex
+            entries = _relief_entries(getattr(cs, "relief_entries", ""), 4)
     return {
         "clearance_mm": clearance_mm,
         "air_gap_mm": air_gap_mm,
         "conductor_mm": conductor_mm,
+        "expansion_mm": expansion_mm,
         "entries": float(entries),
     }
 
@@ -1591,6 +1969,8 @@ def _splice_plane_layers(
             if _is_conductor(nxt):
                 break
             diel += float(nxt.thickness_mils or 0.0)
+        else:
+            diel = 0.0      # nothing but mask/overlay below the bottom layer
         conductors.append(
             (int(rl.legacy_id), float(rl.thickness_mils or 0.0), diel,
              str(rl.display_name or "")))
@@ -1970,6 +2350,33 @@ def _extract_sch_sheet_symbols(design) -> tuple[RawSchSheetSymbol, ...]:
 
 # --- public entry -------------------------------------------------------------
 
+_preload_started = False
+
+
+def preload_altium_reader() -> None:
+    """Import the Altium reader on a background thread, once per process.
+
+    Its package import takes about 0.8 s, which an interactive session can
+    spend while the user is still choosing a design. A load that needs the
+    reader before this finishes waits for the same import, never repeats it.
+    """
+    global _preload_started
+    import sys
+    import threading
+
+    if _preload_started or "altium_monkey" in sys.modules:
+        return
+    _preload_started = True
+
+    def run() -> None:
+        try:
+            import altium_monkey  # noqa: F401
+        except Exception as exc:  # noqa: BLE001 - the load reports it
+            log.debug("Background import of the Altium reader failed: %s", exc)
+
+    threading.Thread(target=run, name="FYPA reader import", daemon=True).start()
+
+
 def list_pcbdoc_paths(prjpcb_path: str | Path) -> list[Path]:
     """Return every ``.PcbDoc`` referenced by ``prjpcb_path``, in project order.
 
@@ -2094,6 +2501,23 @@ def _collect_schdoc_paths(
     return out
 
 
+#: Called with no arguments at the start of every project extract. Modules
+#: that memoize per-project state (``fypa.altium.annotations``) register their
+#: cache-clear here, so this module does not have to import them.
+_PROJECT_LOAD_HOOKS: list[Callable[[], None]] = []
+
+
+def register_project_load_hook(hook: Callable[[], None]) -> None:
+    """Run ``hook()`` whenever a project starts loading (once per hook)."""
+    if hook not in _PROJECT_LOAD_HOOKS:
+        _PROJECT_LOAD_HOOKS.append(hook)
+
+
+def run_project_load_hooks() -> None:
+    for hook in list(_PROJECT_LOAD_HOOKS):
+        hook()
+
+
 def extract_project(prjpcb_path: str | Path,
                     pcbdoc_selector: str | Path | None = None,
                     cache_dir: str | Path | None = None,
@@ -2121,6 +2545,11 @@ def extract_project(prjpcb_path: str | Path,
     ``read_cache=False`` forces both halves to be re-extracted (a clean load)
     but still refreshes the caches. ``None`` disables caching.
 
+    Large cold loads may start one private schematic reader using Windows
+    multiprocessing's spawn convention. A script embedding FYPA should
+    guard its entry point with ``if __name__ == "__main__":``. Set
+    ``FYPA_PARALLEL_IMPORT=0`` for an in-process read.
+
     A KiCad ``.kicad_pcb`` / ``.kicad_pro`` path is read by
     :func:`fypa.kicad.extract.extract_kicad_project` instead (one board per
     project, so ``pcbdoc_selector`` is ignored; the read is fast enough that
@@ -2145,29 +2574,76 @@ def extract_project(prjpcb_path: str | Path,
         log.info("Loading Altium board without its project: %s", prjpcb_path)
     else:
         log.info("Loading Altium project: %s", prjpcb_path)
-    # Drop annotation memoization from any previous project so a reload of the
-    # same path cannot reuse stale child-sheet / resolver state.
-    from fypa.altium.annotations import clear_annotation_caches
-    clear_annotation_caches()
+    # Drop per-project memoization held elsewhere (the annotation resolver
+    # registers itself here) so a reload of the same path cannot reuse stale
+    # child-sheet / resolver state.
+    run_project_load_hooks()
 
     # Parsing builds tens of millions of small objects that are never garbage
     # (a big board's vertices alone are ~45M). The cyclic GC would rescan the
     # whole growing heap again and again for nothing - measured ~40% of the
     # PcbDoc parse - so it is paused for the extract. No data is affected.
     with paused_gc():
-        return _extract_project(prjpcb_path, pcbdoc_selector,
-                                cache_dir, read_cache)
+        hint = None if board_only else _cold_board_hint(prjpcb_path, cache_dir, read_cache)
+        if hint is not None:
+            with schematic_task(prjpcb_path, hint, need_header=cache_dir is not None) as pending:
+                return _extract_project(prjpcb_path, pcbdoc_selector, cache_dir, read_cache,
+                                        early_task=contextlib.nullcontext(pending))
+        return _extract_project(prjpcb_path, pcbdoc_selector, cache_dir, read_cache)
+
+
+def _cold_board_hint(project: Path, cache_dir, read_cache: bool) -> Path | None:
+    """Scheduling hint only. The reader always chooses the actual board.
+
+    For a first import both interpreters can load the parser concurrently.
+    Limit this shortcut to an unambiguous local board and no cache files.
+    """
+    import os
+    import sys
+
+    if ("altium_monkey" in sys.modules or project.suffix.lower() != ".prjpcb"
+            or os.getenv("FYPA_PARALLEL_IMPORT") == "0"):
+        return None
+    try:
+        if read_cache and cache_dir is not None and any(
+            (Path(cache_dir) / name).exists()
+            for name in (PCB_EXTRACT_CACHE_NAME, SCH_EXTRACT_CACHE_NAME)
+        ):
+            return None
+        with project.open("rb") as source:
+            data = source.read(512 * 1024)
+            if source.read(1):
+                return None
+        board = None
+        for line in data.splitlines():
+            key, _, raw = line.partition(b"=")
+            if key.strip().lower() != b"documentpath":
+                continue
+            raw = raw.strip()
+            if not raw.lower().endswith(b".pcbdoc"):
+                continue
+            name = raw.decode("ascii")
+            if board is not None or any(c in name for c in "\\/:\0") or Path(name).is_reserved():
+                return None
+            board = project.with_name(name)
+        return board
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _extract_project(prjpcb_path: Path, pcbdoc_selector, cache_dir,
-                     read_cache: bool) -> ExtractedProject:
+                     read_cache: bool, *, early_task=None) -> ExtractedProject:
     design = None
 
     def get_design():
         # Parses every SchDoc; deferred so a schematic-cache hit skips it.
         nonlocal design
         if design is None:
+            from altium_monkey import AltiumDesign
+            check_cancelled()
             design = AltiumDesign.from_prjpcb(str(prjpcb_path))
+            check_cancelled()
         return design
 
     cache_dir = Path(cache_dir) if cache_dir is not None else None
@@ -2189,22 +2665,42 @@ def _extract_project(prjpcb_path: Path, pcbdoc_selector, cache_dir,
     if read_cache and pcb_fp is not None:
         pcb_fields = _load_two_part_cache(
             cache_dir / PCB_EXTRACT_CACHE_NAME, pcb_fp, "PCB extract")
+    # Check both halves before spawning. A cache hit on either side leaves
+    # no work to overlap. A project with an ambiguous board selector may
+    # have parsed its schematics already to locate that board.
+    sch_path = (cache_dir / SCH_EXTRACT_CACHE_NAME
+                if cache_dir is not None and not board_only else None)
+    sch_fields = (_load_sch_extract_cache(sch_path, prjpcb_path)
+                  if read_cache and sch_path is not None else None)
     if pcb_fields is None:
-        if target is not None:
-            from altium_monkey.altium_pcbdoc import AltiumPcbDoc
-            pcb = AltiumPcbDoc.from_file(target)
+        if target is not None and not board_only and design is None and sch_fields is None:
+            task = early_task or schematic_task(prjpcb_path, target, need_header=sch_path is not None)
         else:
-            pcb = get_design().load_pcbdoc(selector=pcbdoc_selector)
-        if pcb is None:
-            raise RuntimeError(
-                f"Project {prjpcb_path.name} does not reference a PcbDoc; "
-                "FYPA needs a PCB document for power analysis."
-            )
-        pcb_fields = _extract_pcb_fields(pcb, prjpcb_path)
-        del pcb
-        if pcb_fp is not None:
-            _save_two_part_cache(cache_dir / PCB_EXTRACT_CACHE_NAME, pcb_fp,
-                                 pcb_fields, "PCB extract")
+            task = contextlib.nullcontext()
+        with task as read_schematic:
+            check_cancelled()
+            if target is not None:
+                pcb = read_pcbdoc(target)
+            else:
+                pcb = get_design().load_pcbdoc(selector=pcbdoc_selector)
+            if pcb is None:
+                raise RuntimeError(
+                    f"Project {prjpcb_path.name} does not reference a PcbDoc; "
+                    "FYPA needs a PCB document for power analysis."
+                )
+            check_cancelled()
+            pcb_fields = _extract_pcb_fields(pcb, prjpcb_path)
+            del pcb
+            check_cancelled()
+            if pcb_fp is not None:
+                _save_two_part_cache(cache_dir / PCB_EXTRACT_CACHE_NAME, pcb_fp,
+                                     pcb_fields, "PCB extract")
+            if read_schematic is not None:
+                result = read_schematic()
+                if result is not None:
+                    sch_fields, header = result
+                    if sch_path is not None:
+                        _save_two_part_cache(sch_path, header, sch_fields, "Schematic extract")
 
     # --- schematic half ------------------------------------------------------
     if board_only:
@@ -2214,15 +2710,13 @@ def _extract_project(prjpcb_path: Path, pcbdoc_selector, cache_dir,
             **{**BOARD_ONLY_SCH_FIELDS, "schdoc_paths": {}},
             **pcb_fields,
         )
-    sch_fields = None
-    sch_path = cache_dir / SCH_EXTRACT_CACHE_NAME if cache_dir is not None else None
-    if read_cache and sch_path is not None:
-        sch_fields = _load_sch_extract_cache(sch_path, prjpcb_path)
+    check_cancelled()
     if sch_fields is None:
         sch_fields = _extract_sch_fields(get_design(), prjpcb_path)
+        check_cancelled()
         if sch_path is not None:
-            _save_sch_extract_cache(sch_path, prjpcb_path, get_design(),
-                                    sch_fields)
+            _save_two_part_cache(sch_path, _schematic_header(prjpcb_path, get_design()),
+                                 sch_fields, "Schematic extract")
 
     return ExtractedProject(
         prjpcb_path=prjpcb_path,
@@ -2330,19 +2824,30 @@ def _extract_pcb_fields(pcb, prjpcb_path: Path) -> dict[str, Any]:
     ox_mm = mils_to_mm(origin_x_mils)
     oy_mm = mils_to_mm(origin_y_mils)
 
+    # A hole's plane connection only matters where an internal plane exists;
+    # choosing a stale one's rule costs ~50 us a hole, so skip it otherwise.
+    stackup = _extract_stackup(pcb)
+    planes = (_PlaneConnectResolver(pcb)
+              if any(s.is_plane for s in stackup) else None)
+    vias = _extract_vias(pcb, ox_mm, oy_mm, planes)
+    pads = _extract_pads(pcb, ox_mm, oy_mm, planes)
+    if planes is not None:
+        planes.log_summary()
+
     return dict(
         pcbdoc_path=pcbdoc_path,
         tracks=_extract_tracks(pcb, ox_mm, oy_mm),
         arcs=_extract_arcs(pcb, ox_mm, oy_mm),
-        vias=_extract_vias(pcb, ox_mm, oy_mm),
-        pads=_extract_pads(pcb, ox_mm, oy_mm),
+        vias=vias,
+        pads=pads,
         texts=_extract_texts(pcb, ox_mm, oy_mm),
         regions=_extract_regions(pcb, ox_mm, oy_mm),
         shape_based_regions=_extract_shape_based_regions(pcb, ox_mm, oy_mm),
         fills=_extract_fills(pcb, ox_mm, oy_mm),
         pcb_components=_extract_pcb_components(pcb, ox_mm, oy_mm),
+        component_bodies=_extract_component_bodies(pcb, ox_mm, oy_mm),
         nets=_extract_nets(pcb),
-        stackup=_extract_stackup(pcb),
+        stackup=stackup,
         board_origin_mm=Pt2D(ox_mm, oy_mm),
         board_outline=_extract_board_outline(pcb, ox_mm, oy_mm),
         split_planes=_extract_split_planes(pcb, ox_mm, oy_mm),
@@ -2388,6 +2893,7 @@ def _target_pcbdoc_path_from_project(prjpcb_path: Path,
     try:
         paths = list_pcbdoc_paths(prjpcb_path)
         if pcbdoc_selector is not None:
+            from altium_monkey import AltiumDesign
             paths = AltiumDesign._filter_pcbdoc_paths(
                 paths, pcbdoc_selector, project_dir=Path(prjpcb_path).parent)
     except Exception as e:  # noqa: BLE001
@@ -2396,16 +2902,42 @@ def _target_pcbdoc_path_from_project(prjpcb_path: Path,
     return Path(paths[0]).resolve() if paths else None
 
 
-def _code_identity() -> dict:
-    """The code that turns Altium files into these records: this file (which
-    also defines them) and the package versions."""
+@lru_cache(maxsize=1)
+def _frozen_tool_hash(executable: str) -> str:
+    """Fingerprint the embedded Python archive once per application launch.
+
+    PyInstaller keeps the bytecode in the executable. No individual
+    extract.py or solver.py is available to hash in the distribution.
+    """
     import hashlib
-    from importlib.metadata import version
+    import os
 
     try:
-        src_hash = hashlib.sha1(Path(__file__).read_bytes()).hexdigest()
+        with open(executable, "rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
     except OSError:
-        src_hash = None   # frozen build: covered by the package versions
+        # Reuse within this process only. Never match an unknown release.
+        return os.urandom(32).hex()
+
+
+def _code_identity() -> dict:
+    """The code that turns Altium files into these records: this file (which
+    also defines them), its read-only parser helpers and package versions."""
+    import hashlib
+    import sys
+    from importlib.metadata import version
+
+    if getattr(sys, "frozen", False):
+        src_hash = _frozen_tool_hash(sys.executable)
+    else:
+        try:
+            source = Path(__file__)
+            digest = hashlib.sha1(source.read_bytes())
+            digest.update(source.with_name("_region_holes.py").read_bytes())
+            digest.update(source.with_name("_schematic_worker.py").read_bytes())
+            src_hash = digest.hexdigest()
+        except OSError:
+            src_hash = None
     versions = {}
     for dist in ("altium-monkey", "fypa"):
         try:
@@ -2497,12 +3029,10 @@ def _load_sch_extract_cache(path: Path, prjpcb_path: Path) -> dict | None:
         return None
 
 
-def _save_sch_extract_cache(path: Path, prjpcb_path: Path, design,
-                            fields: dict) -> None:
+def _schematic_header(prjpcb_path: Path, design) -> dict:
     files = _schematic_source_files(prjpcb_path, design)
-    header = {"code": _code_identity(),
-              "files": {str(f): _stat(f) for f in sorted(files)}}
-    _save_two_part_cache(path, header, fields, "Schematic extract")
+    return {"code": _code_identity(),
+            "files": {str(f): _stat(f) for f in sorted(files)}}
 
 
 def _load_payload(f, path: Path, label: str):
@@ -2549,14 +3079,14 @@ def _save_two_part_cache(path: Path, fingerprint, payload, label: str) -> None:
     import pickle
     import time
 
-    from fypa.cli import _GilYieldingWriter
+    from fypa.pickle_io import GilYieldingWriter
 
     t0 = time.monotonic()
     tmp = path.with_name(path.name + ".tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(tmp, "wb") as f, paused_gc():
-            w = _GilYieldingWriter(f)
+            w = GilYieldingWriter(f)
             pickle.dump(fingerprint, w, protocol=pickle.HIGHEST_PROTOCOL)
             pickle.dump(payload, w, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(tmp, path)
@@ -2580,14 +3110,24 @@ def _plane_rule_kwargs(pcb) -> dict[str, float | int]:
         "plane_relief_air_gap_mm": rules["air_gap_mm"],
         "plane_relief_conductor_width_mm": rules["conductor_mm"],
         "plane_relief_entries": int(rules["entries"]),
+        "plane_relief_expansion_mm": rules["expansion_mm"],
     }
 
 
 # --- self-check ---------------------------------------------------------------
 
+def enabled_layers_label(proj: ExtractedProject) -> str:
+    """The enabled copper stack as ``"1(Top Layer), 39(L2), ..."``, top to
+    bottom. Each id is labelled from its own stackup row: the stackup is in
+    record order, not indexed by layer id (planes 39+ are spliced in after
+    the signal layers), so ``stackup[i - 1]`` would name the wrong layer."""
+    names = {s.layer_id: s.name for s in proj.stackup}
+    return ", ".join(f"{i}({names[i]})" if i in names else str(i)
+                     for i in proj.enabled_copper_layer_ids())
+
+
 def _summarise(proj: ExtractedProject) -> str:
-    enabled = proj.enabled_copper_layer_ids()
-    enabled_str = ", ".join(f"{i}({proj.stackup[i-1].name})" if 1 <= i <= len(proj.stackup) else str(i) for i in enabled)
+    enabled_str = enabled_layers_label(proj)
     return (
         f"Project: {proj.prjpcb_path.name}\n"
         f"  tracks       : {len(proj.tracks):>6}\n"
@@ -2614,3 +3154,108 @@ if __name__ == "__main__":
         sys.exit(2)
     proj = extract_project(sys.argv[1])
     print(_summarise(proj))
+
+
+DEFAULT_MASK_EXPANSION_MM = 0.1016
+
+
+def _mask_expansion_mm(obj, side: str | None) -> float:
+    """A pad's (*side* None) or a via's solder mask expansion (mm), as
+    altium_monkey's exporters resolve it: the object's own, else Altium's
+    default. The board's mask expansion rule is not read."""
+    try:
+        from altium_monkey.altium_pcb_mask_paste_rules import (
+            get_pad_mask_expansion_iu,
+            get_via_mask_expansion_iu,
+        )
+        iu = (get_pad_mask_expansion_iu(obj) if side is None
+              else get_via_mask_expansion_iu(obj, side))
+        return region_raw_to_mm(float(iu))
+    except Exception:  # noqa: BLE001 - an older altium_monkey: the default
+        return DEFAULT_MASK_EXPANSION_MM
+
+
+def _extract_component_bodies(pcb, ox_mm: float, oy_mm: float
+                              ) -> tuple[RawComponentBody, ...]:
+    """FYTA: every component's 3D bodies (ComponentBodies6 and the
+    shape-based ones). Heights and positions are Altium internal units
+    (10000 per mil). A body the reader cannot place is skipped with a
+    warning: it only costs that part its 3D shape."""
+    seen: set[tuple] = set()
+    out: list[RawComponentBody] = []
+    bodies = list(getattr(pcb, "component_bodies", []) or []) +         list(getattr(pcb, "shapebased_component_bodies", []) or [])
+    for b in bodies:
+        try:
+            ci = b.component_index
+            if ci is None or ci >= 0xFFFF or not b.outline:
+                continue
+            outline = tuple(Pt2D(region_raw_to_mm(v.x) - ox_mm,
+                                 region_raw_to_mm(v.y) - oy_mm) for v in b.outline)
+            model = ""
+            if b.model_id or b.model_name:
+                model = (f"embedded:{b.model_id}" if b.model_is_embedded and b.model_id
+                         else str(b.model_name or ""))
+            kind = {0: "extruded", 1: "model", 2: "cylinder", 3: "sphere"}.get(
+                int(b.model_type), str(b.model_type))
+            key = (int(ci), outline, int(b.standoff_height), int(b.overall_height), model)
+            if key in seen:   # the same body listed in both streams
+                continue
+            seen.add(key)
+            out.append(RawComponentBody(
+                component_index=int(ci), outline=outline,
+                z_bottom_mm=region_raw_to_mm(b.standoff_height),
+                z_top_mm=region_raw_to_mm(b.overall_height),
+                source=f"altium body ({kind})", model=model if kind == "model" else "",
+                model_transform=(region_raw_to_mm(b.model_2d_x) - ox_mm,
+                                 region_raw_to_mm(b.model_2d_y) - oy_mm,
+                                 region_raw_to_mm(b.model_3d_dz),
+                                 float(b.model_3d_rotx), float(b.model_3d_roty),
+                                 float(b.model_3d_rotz), float(b.model_2d_rotation))))
+        except Exception as exc:  # noqa: BLE001 - one bad body must not stop a load
+            log.warning("Skipping a 3D body the reader cannot place: %s", exc)
+    return tuple(out)
+
+
+def embedded_models(pcbdoc_path: str | Path) -> dict[str, bytes]:
+    """FYTA: the 3D models stored in a PcbDoc, ``{model id: STEP bytes}``
+    (the streams are zlib-compressed; a payload that is not is kept as is).
+    Read on demand, not cached with the extract: models can be large."""
+    import zlib
+
+    out: dict[str, bytes] = {}
+    # Only the model streams: their records (Models/Data) and payloads
+    # (Models/<n>), as altium_monkey's own collector pairs them; parsing the
+    # whole document for them took about a second on a large board.
+    try:
+        from altium_monkey.altium_ole import AltiumOleFile
+        from altium_monkey.altium_pcb_embedded_model_compose import (
+            parse_model_records_from_bytes,
+        )
+        with AltiumOleFile(str(Path(pcbdoc_path))) as ole:
+            if ole.exists(["Models", "Data"]):
+                records = parse_model_records_from_bytes(ole.openstream(["Models", "Data"]))
+                for i, model in enumerate(records):
+                    if not ole.exists(["Models", str(i)]):
+                        continue
+                    data = bytes(ole.openstream(["Models", str(i)]) or b"")
+                    try:
+                        data = zlib.decompress(data)
+                    except zlib.error:
+                        pass
+                    if model.id and data:
+                        out[str(model.id)] = data
+                return out
+    except ImportError:
+        pass
+    from altium_monkey.altium_pcbdoc import AltiumPcbDoc
+
+    pcb = AltiumPcbDoc.from_file(Path(pcbdoc_path))
+    for model, payload in pcb.get_embedded_model_entries():
+        data = bytes(payload or b"")
+        try:
+            data = zlib.decompress(data)
+        except zlib.error:
+            pass
+        if model.id and data:
+            out[str(model.id)] = data
+    return out

@@ -953,7 +953,10 @@ class _EditorFormMixin:
         self._ef_role.currentTextChanged.connect(self._on_editor_role_changed)
         form.addRow("PDN role", self._ef_role)
         self._ef_value = QLineEdit()
-        self._ef_value.setValidator(_numeric_validator(self, top=1e12))
+        # No floor: a SOURCE / REGULATOR may sit on a negative rail (-15 V).
+        # A load's current and a resistance are checked on Apply instead.
+        self._ef_value.setValidator(
+            _numeric_validator(self, bottom=None, top=1e12))
         self._ef_value_label = QLabel("Voltage (V)")
         form.addRow(self._ef_value_label, self._ef_value)
         # SINK-only optional minimum acceptable rail voltage (PDN_MIN_V
@@ -964,7 +967,8 @@ class _EditorFormMixin:
         self._ef_min_v.setToolTip(
             "Optional: minimum acceptable rail voltage at this sink's pins. "
             "Leave blank to skip the check. Sinks below this voltage are "
-            "flagged red in the Nodes table."
+            "flagged red in the Nodes table. On a negative rail it is a size: "
+            "14.5 for a -15 V load that needs at least 14.5 V."
         )
         self._ef_min_v_label = QLabel("Min V (V)")
         form.addRow(self._ef_min_v_label, self._ef_min_v)
@@ -973,7 +977,8 @@ class _EditorFormMixin:
         self._ef_max_v.setToolTip(
             "Optional: maximum acceptable voltage at this sink's pins "
             "(PDN_MAX_V). Checked with the rail lightly loaded and its "
-            "source at the top of its range. Leave blank to skip the check."
+            "source at the top of its range. Leave blank to skip the check. "
+            "On a negative rail it is a size, like Min V."
         )
         self._ef_max_v_label = QLabel("Max V (V)")
         form.addRow(self._ef_max_v_label, self._ef_max_v)
@@ -1001,13 +1006,17 @@ class _EditorFormMixin:
         self._ef_tol_label = QLabel("Tolerance")
         form.addRow(self._ef_tol_label, self._ef_tol)
         self._ef_vmin = QLineEdit()
-        self._ef_vmin.setValidator(_numeric_validator(self, top=1e12))
+        # The supply's range is written like its voltage: signed.
+        self._ef_vmin.setValidator(
+            _numeric_validator(self, bottom=None, top=1e12))
         self._ef_vmin.setToolTip(
             "Lowest output voltage (PDN_V_MIN). Blank = the nominal.")
         self._ef_vmin_label = QLabel("Output min (V)")
         form.addRow(self._ef_vmin_label, self._ef_vmin)
         self._ef_vmax = QLineEdit()
-        self._ef_vmax.setValidator(_numeric_validator(self, top=1e12))
+        # The supply's range is written like its voltage: signed.
+        self._ef_vmax.setValidator(
+            _numeric_validator(self, bottom=None, top=1e12))
         self._ef_vmax.setToolTip(
             "Highest output voltage (PDN_V_MAX). Blank = the nominal.")
         self._ef_vmax_label = QLabel("Output max (V)")
@@ -1034,6 +1043,33 @@ class _EditorFormMixin:
         self._ef_topo.setToolTip("Optional SMPS topology (PDN_SMPS_TOPOLOGY).")
         self._ef_topo_label = QLabel("Topology")
         form.addRow(self._ef_topo_label, self._ef_topo)
+        # Multi-phase SMPS: per phase a power stage and an inductor, as two
+        # designator lists in phase order (blank for a single phase).
+        self._ef_phase_in = QLineEdit()
+        self._ef_phase_in.setPlaceholderText("optional - e.g. U10, U11")
+        self._ef_phase_in.setToolTip(
+            "Multi-phase only: each phase's power stage, in phase order. Its "
+            "pins on the IN net draw that phase's input current, its pins on "
+            "GND carry the returns. Blank for a single-phase regulator.")
+        self._ef_phase_in_label = QLabel("Phase stages")
+        form.addRow(self._ef_phase_in_label, self._ef_phase_in)
+        self._ef_phase_out = QLineEdit()
+        self._ef_phase_out.setPlaceholderText("optional - e.g. L10, L11")
+        self._ef_phase_out.setToolTip(
+            "Multi-phase only: each phase's inductor, same order. Its pins on "
+            "the OUT net deliver that phase's share; the phases share the "
+            "output current equally under the one output voltage.")
+        self._ef_phase_out_label = QLabel("Phase inductors")
+        form.addRow(self._ef_phase_out_label, self._ef_phase_out)
+        self._ef_phase_ret = QLineEdit()
+        self._ef_phase_ret.setPlaceholderText("discrete FETs only - e.g. Q11, Q21")
+        self._ef_phase_ret.setToolTip(
+            "Discrete FETs only: each phase's low-side FET, same order. Its "
+            "pins on GND carry that phase's returns, and Phase stages then "
+            "lists the high-side FETs. Blank for DrMOS stages or a controller "
+            "with integrated FETs.")
+        self._ef_phase_ret_label = QLabel("Phase low-side FETs")
+        form.addRow(self._ef_phase_ret_label, self._ef_phase_ret)
         # REGULATOR-only optional input limits (PDN_DROPOUT / PDN_VIN_MIN /
         # PDN_VIN_MAX), checked against the solved input voltage.
         self._ef_dropout = QLineEdit()
@@ -1198,6 +1234,10 @@ class _EditorFormMixin:
             # A new sense part: list its pads (from All) and show the list.
             _field.editingFinished.connect(
                 lambda k=_key: self._on_sense_des_edited(k))
+        # Into the panel before any of its widgets is shown: a widget shown
+        # while it has no parent yet opens as a window of its own, which
+        # flashes on screen until the layout takes it.
+        lay.addLayout(form2)
         # Pins / DES apply to a real component's pads only.
         self._ef_pins_apply = sel["kind"] == "component"
         for _w in (self._ef_pins, self._ef_pins_label,
@@ -1209,7 +1249,6 @@ class _EditorFormMixin:
                    self._ef_nsense, self._ef_nsense_label,
                    self._ef_snpins, self._ef_snpins_label):
             _w.setVisible(self._ef_pins_apply)
-        lay.addLayout(form2)
 
         btns = QHBoxLayout()
         self._ef_apply = QPushButton("Apply")
@@ -1238,6 +1277,9 @@ class _EditorFormMixin:
                     topology=existing.smps_topology,
                     in_net=existing.in_p_net,
                     in_pins=existing.in_p_pins,
+                    phase_in=existing.phase_in_des,
+                    phase_out=existing.phase_out_des,
+                    phase_ret=existing.phase_ret_des,
                 )
             val = {"SINK": existing.current,
                    "SERIES": existing.resistance}.get(role, existing.voltage)
@@ -1394,8 +1436,11 @@ class _EditorFormMixin:
         self._on_editor_model_changed()
 
     def _seed_regulator_fields(self, *, reg_type=None, efficiency=None,
-                               topology=None, in_net=None, in_pins=None) -> None:
-        """Fill the REGULATOR-only widgets (type, η, topology, IN net/pins)."""
+                               topology=None, in_net=None, in_pins=None,
+                               phase_in=None, phase_out=None,
+                               phase_ret=None) -> None:
+        """Fill the REGULATOR-only widgets (type, η, topology, IN net/pins,
+        phases)."""
         if not hasattr(self, "_ef_reg_type"):
             return
         rt = (reg_type or "").upper()
@@ -1407,6 +1452,9 @@ class _EditorFormMixin:
             self._ef_eff.setText(f"{float(efficiency) * 100:g}")
         topo = (topology or "").upper()
         self._ef_topo.setCurrentText(topo if topo else "-")
+        self._ef_phase_in.setText(", ".join(phase_in or []))
+        self._ef_phase_out.setText(", ".join(phase_out or []))
+        self._ef_phase_ret.setText(", ".join(phase_ret or []))
         if in_net:
             self._set_combo(self._ef_innet, in_net)
         self._seed_pin_picker("in", in_net, in_pins or None)
@@ -1620,7 +1668,9 @@ class _EditorFormMixin:
                         ("vin_max", self._ef_vin_max, "IN max")):
                     fields[key] = _read(widget, name)
                     if fields[key] is not None and fields[key] < 0:
-                        raise ValueError(f"{name} can't be negative.")
+                        raise ValueError(
+                            f"{name} is a size (distance from 0 V): leave "
+                            "out the minus sign, also on a negative rail.")
                 if (fields["vin_min"] is not None
                         and fields["vin_max"] is not None
                         and fields["vin_max"] < fields["vin_min"]):
@@ -1650,7 +1700,10 @@ class _EditorFormMixin:
                       self._ef_inpins, self._ef_inpins_label):
                 w.setVisible(is_reg)
             for w in (self._ef_eff, self._ef_eff_label,
-                      self._ef_topo, self._ef_topo_label):
+                      self._ef_topo, self._ef_topo_label,
+                      self._ef_phase_in, self._ef_phase_in_label,
+                      self._ef_phase_out, self._ef_phase_out_label,
+                      self._ef_phase_ret, self._ef_phase_ret_label):
                 w.setVisible(smps)
         if hasattr(self, "_ef_min_v"):
             is_sink = role == "SINK"
@@ -1775,6 +1828,15 @@ class _EditorFormMixin:
                 "must be greater than zero.</span>"
             )
             return
+        if role == "SINK" and value < 0:
+            # The value field takes a minus sign for a negative rail's
+            # voltage; a load's current is always its size, turned round by
+            # the solve when the load sits on a negative rail.
+            self._ef_status.setText(
+                f"<span style='color:{_T()['err']};'>Enter the load current "
+                "as a positive value, also on a negative rail.</span>"
+            )
+            return
         # SERIES and REGULATOR always sit on two real nets - never single-net.
         single = (self._ef_single.isChecked()
                   and role not in ("SERIES", "REGULATOR"))
@@ -1895,6 +1957,9 @@ class _EditorFormMixin:
         d.regulator_type = reg_fields.get("regulator_type")
         d.efficiency = reg_fields.get("efficiency")
         d.smps_topology = reg_fields.get("smps_topology")
+        d.phase_in_des = reg_fields.get("phase_in_des")
+        d.phase_out_des = reg_fields.get("phase_out_des")
+        d.phase_ret_des = reg_fields.get("phase_ret_des")
         if sel["kind"] == "component":
             d.kind = "component"
             d.designator = sel.get("designator")
@@ -1941,7 +2006,7 @@ class _EditorFormMixin:
         self._update_pending_rails()
         self._render()
         self._ef_status.setText(
-            f"<span style='color:{_T()['ok']};'>Applied - press Solve "
+            f"<span style='color:{_T()['ok']};'>Applied - press Run "
             "to update the results.</span>"
         )
 
@@ -1985,8 +2050,10 @@ class _EditorFormMixin:
         """Read and check the REGULATOR-only form fields.
 
         Returns ``(fields, None)`` or ``({}, error message)``."""
-        if vout <= 0:
-            return {}, "Output voltage must be greater than zero."
+        # Negative is a negative rail (an inverting converter's -15 V), with
+        # the output net as OUT and GND as its return, like any other.
+        if vout == 0:
+            return {}, "Output voltage can't be zero."
         in_net = self._ef_innet.currentText() or None
         if not in_net:
             return {}, "Pick the regulator's IN net."
@@ -2009,10 +2076,29 @@ class _EditorFormMixin:
             topo_txt = self._ef_topo.currentText()
             topo = topo_txt if topo_txt in (
                 "BUCK", "BOOST", "BUCKBOOST", "INVERTER") else None
+        phase_in = phase_out = phase_ret = None
+        if reg_type == "SMPS":
+            phase_in = self._parse_pin_field(self._ef_phase_in.text())
+            phase_out = self._parse_pin_field(self._ef_phase_out.text())
+            phase_ret = self._parse_pin_field(self._ef_phase_ret.text())
+            if phase_in or phase_out or phase_ret:
+                n_in, n_out = len(phase_in or []), len(phase_out or [])
+                if n_in != n_out:
+                    return {}, (f"Give one inductor per phase stage ({n_in} "
+                                f"stages, {n_out} inductors).")
+                if n_in < 2:
+                    return {}, "A multi-phase regulator needs two or more phases."
+                if phase_ret is not None and len(phase_ret) != n_in:
+                    return {}, (f"Give one low-side FET per high-side FET "
+                                f"({n_in} high-side, {len(phase_ret)} "
+                                "low-side).")
         in_pins, pin_err = self._picked_pins(self._ef_inpins, "IN pins")
         if pin_err:
             return {}, pin_err
         return {
+            "phase_in_des": phase_in,
+            "phase_out_des": phase_out,
+            "phase_ret_des": phase_ret,
             "in_p_net": in_net,
             "in_n_net": gnd_net,
             "in_p_pins": in_pins,
@@ -2386,7 +2472,11 @@ class _EditorFormMixin:
     def _undo_marker_action(self) -> None:
         """Undo the most recent free-marker edit (move or delete). Outside
         Edit Mode, with the What-If panel open on the Board, it undoes the
-        selected what-if's last punched-via change instead."""
+        selected what-if's last punched-via change instead. On the Sources &
+        Sinks tab it undoes that tab's last change."""
+        if getattr(self, "_sources_sinks_tab_is_current", lambda: False)():
+            self._sources_sinks_undo()
+            return
         if (not self._editor_mode
                 and getattr(self, "_whatif_punch_undo_available",
                             lambda: False)()):
@@ -2434,7 +2524,11 @@ class _EditorFormMixin:
 
     def _redo_marker_action(self) -> None:
         """Redo the most recently undone free-marker edit (or, outside Edit
-        Mode with the What-If panel open, the last undone via change)."""
+        Mode with the What-If panel open, the last undone via change; on the
+        Sources & Sinks tab, that tab's last undone change)."""
+        if getattr(self, "_sources_sinks_tab_is_current", lambda: False)():
+            self._sources_sinks_undo(redo=True)
+            return
         if (not self._editor_mode
                 and getattr(self, "_whatif_punch_undo_available",
                             lambda: False)()):
