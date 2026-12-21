@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtGui import QColor, QIcon
+from fypa.viewer import prefs, viewer_icons
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidgetItem, QToolButton, QWidget
 
 from fypa.viewer.theme import _T
@@ -12,6 +13,13 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from fypa.viewer.widgets import OutlineToggleButton
+
+
+def _left_out_rails(view) -> set[str]:
+    """``view._rails_left_out()``, or none on a viewer without it (test
+    stand-ins built from a few of the mixin's methods)."""
+    fn = getattr(view, "_rails_left_out", None)
+    return fn() if callable(fn) else set()
 
 
 class _LayerPanelMixin:
@@ -64,10 +72,13 @@ class _LayerPanelMixin:
     def _layer_color_for(self, phys: str) -> str:
         # Colour is keyed purely on the layer's position in the stackup
         # ordering - not its name or id. Board layer names vary ("Top Layer"
-        # vs "L1"), so a name check mis-colours designs like Corvette whose
-        # layers are "L1".."L16". Ordering is reliable: the first layer in
+        # vs "L1"), so a name check mis-colours designs whose layers are
+        # named "L1".."Ln". Ordering is reliable: the first layer in
         # the stackup is always red, the last always blue.
         rank = self._phys_stackup_rank.get(phys, 0)
+        override = prefs.view_option(f"layer_{len(self._physicals)}_{rank}", "")
+        if override and QColor.isValidColorName(override):
+            return override
         if rank == 0:
             return self._LAYER_SWATCH_COLOURS["top"]
         if rank == len(self._physicals) - 1:
@@ -114,11 +125,20 @@ class _LayerPanelMixin:
         if second_eye is not None:
             layout.addWidget(second_eye)
         if swatch_color is not None:
-            swatch = QLabel()
-            pix = QPixmap(14, 14)
-            pix.fill(QColor(swatch_color))
-            swatch.setPixmap(pix)
-            swatch.setFixedSize(14, 14)
+            swatch = QToolButton()
+            swatch.setAutoRaise(True)
+            swatch.setIcon(QIcon(viewer_icons.swatch(swatch_color)))
+            swatch.setFixedSize(19, 19)
+            swatch.setToolTip(f"Change {label_text} copper colour")
+            def choose_colour():
+                from PySide6.QtWidgets import QColorDialog
+                colour = QColorDialog.getColor(QColor(self._layer_color_for(label_text)), self)
+                if colour.isValid():
+                    rank = self._phys_stackup_rank.get(label_text, 0)
+                    prefs.save_view_option(f"layer_{len(self._physicals)}_{rank}", colour.name())
+                    swatch.setIcon(QIcon(viewer_icons.swatch(colour.name())))
+                    self._render()
+            swatch.clicked.connect(choose_colour)
             layout.addWidget(swatch)
         else:
             # Keep the name label aligned with rows that have a swatch.
@@ -133,6 +153,11 @@ class _LayerPanelMixin:
         )
         layout.addWidget(name)
         layout.addStretch(1)
+        if swatch_color is not None:
+            peak = QLabel()
+            peak.setObjectName("layerPeak")
+            peak.hide()
+            layout.addWidget(peak)
         if outline_btn is not None:
             layout.addWidget(outline_btn)
         if transparency_btn is not None:
@@ -286,8 +311,12 @@ class _LayerPanelMixin:
     ) -> None:
         """Rebuild solved-rail rows (not including the 'All Rails' header)."""
         self._silence_rail_list_widgets()
-        for rail in list(self._subnet_eye_buttons.keys()):
-            self._detach_subnet_eyes(rail)
+        # Collapsing a row parks its eyes in the hidden holder for reuse.
+        # A full rebuild replaces them all, including the parked eyes.
+        for nets in self._subnet_eye_buttons.values():
+            for eye in nets.values():
+                if _qt_widget_alive(eye):
+                    eye.deleteLater()
         while self.rail_list.count() > 1:
             self.rail_list.takeItem(self.rail_list.count() - 1)
         self._rail_eye_buttons.clear()
@@ -315,10 +344,12 @@ class _LayerPanelMixin:
 
         # No solve yet (a stub): a rail has nothing to show, so its eyes are
         # off and disabled - like a pending rail's - until the first solve.
-        unsolved = self._rails_unsolved()
+        all_unsolved = self._rails_unsolved()
+        left_out = _left_out_rails(self)
         for rail in self._rails:
             members = self._rail_display_members(rail)
             has_subnets = len(members) > 1
+            unsolved = all_unsolved or rail in left_out
 
             eye = EyeButton(visible=False, shift_isolatable=True)
             eye.toggled_visible.connect(
@@ -344,7 +375,9 @@ class _LayerPanelMixin:
             row = self._build_rail_row_widget(
                 eye,
                 expand_btn=expand_btn,
-                label_text=rail,
+                label_text=(f"{rail}  (not solved)"
+                            if rail in left_out and not all_unsolved
+                            else rail),
                 bold=False,
             )
             if unsolved:
@@ -428,30 +461,59 @@ class _LayerPanelMixin:
         else:
             self._update_rail_list_height()
 
-    _UNSOLVED_RAIL_TIP = "Not solved yet - press Solve to show this rail."
+    _UNSOLVED_RAIL_TIP = "Not solved yet - press Run to show this rail."
 
     def _rails_unsolved(self) -> bool:
         """No solve to show yet (an unsolved stub): the rails can't be shown."""
         info = getattr(getattr(self, "solution", None), "solver_info", None)
         return bool((info or {}).get("stub", False))
 
+    _LEFT_OUT_RAIL_TIP = (
+        "Not solved in this run - none of its loads was solved (left out "
+        "in the Run chooser, or the rail has no source or no load). Tick "
+        "its loads and press Run to show it.")
+
+    def _rails_left_out(self) -> set[str]:
+        """Rails the shown result didn't solve: none of their nets is among
+        the solve's ``solved_nets`` (metadata). Empty for a result from
+        before that was recorded, and while there is no solve at all
+        (:meth:`_rails_unsolved` covers that)."""
+        solved = (getattr(self, "metadata", None) or {}).get("solved_nets")
+        if solved is None:
+            return set()
+        solved_u = {str(n).upper() for n in solved}
+        return {rail for rail in (getattr(self, "_rails", None) or [])
+                if not any(n.upper() in solved_u
+                           for n in self._rail_display_members(rail))}
+
     def _sync_rail_eyes_enabled(self) -> None:
         """Disable every rail eye - All Rails, each rail, each subnet - while
         there is no solve, with a tooltip saying why; enable them after."""
         unsolved = self._rails_unsolved()
-        eyes = [eye for _n, eye in self._rail_eye_buttons]
-        eyes += [e for nets in self._subnet_eye_buttons.values()
-                 for e in nets.values()]
+        left_out = set() if unsolved else _left_out_rails(self)
+        eyes: list[tuple[object, str | None]] = []
+        for name, eye in self._rail_eye_buttons:
+            eyes.append((eye, name))
+        for name, nets in self._subnet_eye_buttons.items():
+            eyes += [(e, name) for e in nets.values()]
         all_eye = getattr(self, "_all_rails_eye", None)
         if all_eye is not None:
-            eyes.append(all_eye)
-        for eye in eyes:
+            eyes.append((all_eye, None))
+        for eye, rail in eyes:
             if not _qt_widget_alive(eye):
                 continue
-            eye.setEnabled(not unsolved)
-            if unsolved:
-                eye.setToolTip(self._UNSOLVED_RAIL_TIP)
-            elif eye.toolTip() == self._UNSOLVED_RAIL_TIP:
+            off = unsolved or (rail is not None and rail in left_out)
+            eye.setEnabled(not off)
+            if off:
+                # A rail this run left out is shut as well as greyed: a bulk
+                # change (All Rails, a Shift-click isolate) may have opened
+                # it. Before any solve the eyes keep their state for after.
+                if not unsolved and eye.isVisibleState():
+                    eye.setVisibleState(False, emit=False)
+                eye.setToolTip(self._UNSOLVED_RAIL_TIP if unsolved
+                               else self._LEFT_OUT_RAIL_TIP)
+            elif eye.toolTip() in (self._UNSOLVED_RAIL_TIP,
+                                   self._LEFT_OUT_RAIL_TIP):
                 # Back to the eye's own show / hide tooltip.
                 eye._custom_tip = False
                 eye._apply_icon()
@@ -541,7 +603,7 @@ class _LayerPanelMixin:
                 subnet_row.setStyleSheet(muted_qss)
             if pending:
                 tip = (
-                    f"Unsolved subnet of rail {rail} - press Solve to "
+                    f"Unsolved subnet of rail {rail} - press Run to "
                     f"compute it."
                 )
             elif self._is_merged_section(net):
@@ -883,6 +945,8 @@ class _LayerPanelMixin:
 
     def _after_rail_visibility_change(self) -> None:
         """Re-sync the rail eye hierarchy after a bulk visibility change."""
+        if _left_out_rails(self):
+            self._sync_rail_eyes_enabled()     # keeps unsolved rails shut
         for rail in self._subnet_eye_buttons:
             self._sync_rail_eye_from_subnets(rail)
         self._sync_all_rails_eye()
@@ -1126,8 +1190,12 @@ class _LayerPanelMixin:
         self._refresh_rail_visibility_after_subnet_change(rail)
 
     def _on_all_rails_toggled(self, on: bool) -> None:
-        """The "All Rails" eye was clicked - show or hide every rail."""
+        """The "All Rails" eye was clicked - show or hide every rail (a
+        rail the result didn't solve stays shut)."""
+        left_out = _left_out_rails(self)
         for name, eye in self._rail_eye_buttons:
+            if name in left_out:
+                continue
             if _qt_widget_alive(eye):
                 eye.setVisibleState(on, partial=False, emit=False)
             self._fan_out_rail_eye_to_subnets(name, on)
@@ -1139,8 +1207,9 @@ class _LayerPanelMixin:
         """Reflect "any rail visible" in the All Rails eye state."""
         any_visible = False
         any_hidden = False
-        for _n, eye in self._rail_eye_buttons:
-            if not _qt_widget_alive(eye):
+        left_out = _left_out_rails(self)
+        for name, eye in self._rail_eye_buttons:
+            if not _qt_widget_alive(eye) or name in left_out:
                 continue
             if eye.isVisibleState():
                 any_visible = True
@@ -1171,6 +1240,10 @@ class _LayerPanelMixin:
                     out.append(name)
             elif _qt_widget_alive(eye) and eye.isVisibleState():
                 out.append(name)
+        left_out = _left_out_rails(self)
+        if left_out:
+            # Not solved in this run: nothing to draw, whatever its eye says.
+            out = [r for r in out if r not in left_out]
         focus = getattr(self, "_global_focus_rail_name", None)
         if focus is not None:
             # Global Focus: no other rail draws, whatever its eye says (the

@@ -110,6 +110,42 @@ U4:
 
 Indexed channels appear as `U4#1`, `U4#2` in the viewer.
 
+### Negative outputs
+
+An inverting converter (+5 V in, -15 V out), a negative LDO (-18 V to
+-15 V) or a negative bench supply gives a **negative `PDN_V`**, with OUT_P
+on its rail and OUT_N on GND like any other output:
+
+```text
+U7 (+5 V to +15 V and -15 V):
+  PDN_ROLE                 = REGULATOR
+  PDN_REGULATOR_TYPE       = SMPS
+  PDN_REGULATOR_EFFICIENCY = 0.85
+  PDN_IN_P_NET             = +5V      PDN_IN_N_NET   = GND
+  PDN1_V = 15                PDN1_OUT_P_NET = +15V   PDN1_OUT_N_NET = GND
+  PDN2_V = -15               PDN2_OUT_P_NET = -15V   PDN2_OUT_N_NET = GND
+```
+
+- **Gain** is signed: `Vout / (Vin · η)` is negative for +5 V to -15 V,
+  and the input draw comes out positive.
+- **Loads** on the -15 V rail keep a positive `PDN_I` with `PDN_P_NET` on
+  the rail. The solve turns their current round - on a negative rail it
+  flows out of GND, through the load, into the rail. A load already written
+  with a negative `PDN_I` stays as it is.
+- **Limits are sizes**: a -15 V load that needs at least 14.5 V gets
+  `PDN_MIN_V = 14.5`, and a regulator fed from -18 V gets its
+  `PDN_VIN_MIN` / `PDN_DROPOUT` the same way. The report, the Nodes table
+  and the Topology gauges check a negative rail in sizes ("nearer 0 V
+  than PDN_MIN_V") and show its real voltages.
+- **Topology**: leave `PDN_SMPS_TOPOLOGY` unset for an inverting
+  converter - `INVERTER` is the motor / bridge-driver model (see
+  [4.7](#inverter-motor--bridge-driver)).
+
+The older form - `PDN_OUT_P_NET = GND`, `PDN_OUT_N_NET = VOUT_N` with a
+positive `PDN_V`, and its loads written `P = GND`, `N = VOUT_N` - still
+solves as before, but it makes GND look like a supplied rail, which hides
+open-loop rails from the Run check. Prefer the negative `PDN_V` form.
+
 ## 4.3 Auto-gain from regulator type
 
 When `PDN_GAIN` is omitted, set `PDN_REGULATOR_TYPE`:
@@ -152,8 +188,10 @@ Initial gain: `3.3 / (5 × 0.9) = 0.73`.
 
 ### Adaptive SMPS gain in the viewer
 
-After the first solve, check **Adaptive SMPS gain** (*Settings*) and
-press **Solve**. FYPA iterates the SMPS gain using the **solved** input
+After the first solve, check **Adaptive SMPS gain** (*Properties >
+Analysis > Model*) and press **Run**. The choice belongs to the design
+and its result records it. To have new designs start with it on, tick it
+under *Settings > Solver > Defaults for new designs*. FYPA iterates the SMPS gain using the **solved** input
 voltage at the regulator pads (includes SERIES drop and input-side copper
 IR drop). LDO regulators stay at `PDN_GAIN = 1.0`.
 
@@ -185,6 +223,13 @@ The solver adds this as a **constant input current** on `PDN_IN_P_NET` /
 `PDN_IN_N_NET`, in addition to the load-proportional `PDN_GAIN × I_out`
 term. It increases IR drop on the input rail even when the output load
 is zero.
+
+On a multi-channel part, an unindexed `PDN_QUIESCENT` is a template like
+every other unindexed parameter: **each** channel that doesn't set its own
+draws it. That's right for a per-output standby current, but a datasheet
+usually quotes the part's total. In that case, set it on one channel only
+(`PDN1_QUIESCENT`). FYPA warns when an unindexed `PDN_QUIESCENT` reaches
+more than one channel.
 
 ### Output tolerance (`PDN_V_TOL`, or `PDN_V_MIN` / `PDN_V_MAX`)
 
@@ -313,6 +358,102 @@ regulator, so a 500 mA `+3V3` load shows as 500 mA on the `+5V` rail
 between U2 and U3, and 250 mA on the `+12V` rail between J1 and U2
 (via the buck's gain).
 
+### DAC and driver outputs (`DRIVER`)
+
+A DAC, laser or LED driver, or load switch passes its load's current
+from a supply pin to an output pin. The load usually sits off the board,
+at a connector. Two simpler models get this wrong:
+
+- **A SINK on the DAC's supply pin** ("folding" the load in) loads the
+  supply rail correctly, but no current flows on the output copper out to
+  the connector.
+- **A SINK at the connector with a SOURCE on the DAC output** puts current
+  on the output copper, but the SOURCE is an ideal supply, so the DAC's
+  supply rail never sees the load.
+
+`PDN_ROLE = DRIVER` gets both right, and the load current is entered once,
+as the load's `PDN_I`. Each DRIVER channel becomes:
+
+- a **gain-1 regulator** on the host part. Its output pins (`OUT_*`) are
+  held at `PDN_V`, and its supply pins (`IN_*`) draw exactly what the
+  output delivers, plus `PDN_QUIESCENT`.
+- a **SINK at the load**, drawing `PDN_I` from the pads of the
+  `PDN_LOAD_DES` part(s) on the DAC's output net. The load returns to
+  `PDN_LOAD_N_NET` on the same part (default: the DAC's `OUT_N` net,
+  usually GND). Use `PDN_LOAD_N_PINS` to name the return pins instead.
+
+| Parameter          | Example        | Meaning |
+|--------------------|----------------|---------|
+| `PDN_ROLE`         | `DRIVER`       | |
+| `PDN_I`            | `200mA`        | Load current (required) |
+| `PDN_V`            | `2`            | Output level (optional; defaults to the supply rail's voltage) |
+| `PDN_IN_P_NET` / `PDN_IN_P_PINS` | `SOA_VDD` / `16` | Supply pin(s) |
+| `PDN_IN_N_NET`     | `GND`          | Supply return |
+| `PDN_OUT_P_NET` / `PDN_OUT_P_PINS` | `20` | Output pin(s) - one net per channel |
+| `PDN_OUT_N_NET`    | `GND`          | Output reference |
+| `PDN_LOAD_DES`     | `J3`           | Part(s) the load sits on |
+| `PDN_LOAD_P_PINS`  | `29,30,31,32`  | Optional: narrow the load to these pins on the output net |
+| `PDN_LOAD_N_NET` / `PDN_LOAD_N_PINS` | `QXX_R` / `51,54` | Optional: the load's return |
+| `PDN_QUIESCENT`, `PDN_MIN_V`, `PDN_MAX_V`, `PDN_PIN_R` | | As on a REGULATOR / SINK |
+
+`PDN_V` doesn't change the copper drops, because the load draws a fixed
+current. It sets the absolute output level, the DAC's dissipation
+(`(Vin - V) × I`), and the load's `PDN_MIN_V` / `PDN_MAX_V` checks. Left
+out, the output sits at the supply rail's voltage (no headroom, no
+dissipation), and an info line says so.
+
+The load is found **by net**, not by designator: `PDN_LOAD_DES` picks
+the pads of the named part that sit on this channel's output net. On a
+repeated sheet, each DAC copy therefore loads the connector copy in its
+own channel. Each output pin on its own net needs its own channel; use
+`PDN_SPLIT = NET` (below) instead of typing them out.
+
+DRIVER channels mix with the part's other channels like any role. Here a
+DAC has two outputs and its own analog supply draw:
+
+| Name          | Value       | Name             | Value   |
+|---------------|-------------|------------------|---------|
+| `PDN_ROLE`    | `DRIVER`    | `PDN_LOAD_DES`   | `J3`    |
+| `PDN_V`       | `2`         | `PDN_IN_P_PINS`  | `16`    |
+| `PDN_IN_N_NET`| `GND`       | `PDN_OUT_N_NET`  | `GND`   |
+| `PDN1_I`      | `200mA`     | `PDN1_OUT_P_PINS`| `20`    |
+| `PDN1_QUIESCENT` | `8mA`    |                  |         |
+| `PDN2_I`      | `30mA`      | `PDN2_OUT_P_PINS`| `12`    |
+| `PDN3_ROLE`   | `SINK`      | `PDN3_I`         | `28.5mA`|
+|               |             | `PDN3_P_NET`     | `AVDD`  |
+|               |             | `PDN3_N_NET`     | `GND`   |
+
+The regulator and the load SINK both carry the host's label (`U19#1`).
+A gain-1 REGULATOR channel plus a SINK at the connector is the same model
+written out by hand, and it still works.
+
+### One channel per net (`PDN_SPLIT = NET`)
+
+A part with several outputs, or a connector with a load on each of
+several pins, would otherwise need one channel per net.
+`PDN<n>_SPLIT = NET` lists the pins once and lets FYPA make the
+channels:
+
+| Role                | Pins split           |
+|---------------------|----------------------|
+| SOURCE, SINK        | `PDN<n>_P_PINS`      |
+| REGULATOR, DRIVER   | `PDN<n>_OUT_P_PINS`  |
+
+The pins are grouped by the net each one sits on. Pins on the same net
+stay together, so a load on four paralleled pins remains one load. The
+first group stays on the channel; each further group becomes a new
+indexed channel, numbered after the highest index the part already uses,
+with the same role and parameters. The value is **not** divided:
+`PDN_I = 30mA` over eight nets is eight 30 mA loads. `PDN_QUIESCENT`
+stays on the original channel only. An info line lists the channels made
+and their pins.
+
+```text
+J3:  PDN_ROLE = SINK   PDN_I = 30mA   PDN_SPLIT = NET
+     PDN_P_PINS = 59,56,53,50,58,55,52,49     PDN_N_NET = QXX_R
+→ eight 30 mA sinks, one per MZM net
+```
+
 ## 4.7 External-FET SMPS (`PATH` + topology)
 
 An integrated SMPS can put `PDN_IN_*` / `PDN_OUT_*` on the same IC: those
@@ -390,12 +531,59 @@ Rules of thumb:
 - Adaptive Vin senses at the HS_IN / input island, including FET and shunt
   drop.
 
-### `INVERTER` (motor / multi-phase driver)
+### Multi-phase stages (`PDN_PHASE_NETS`)
+
+A multi-phase buck or boost runs N power stages into one output. List every
+phase's switch node on the controller, first phase first, in place of
+`PDN_SW1_NET`:
+
+```text
+U2 (controller):
+  PDN_ROLE           = REGULATOR
+  PDN_REGULATOR_TYPE = SMPS
+  PDN_SMPS_TOPOLOGY  = BUCK
+  PDN_V              = 1.0
+  PDN_PHASE_NETS     = SW_A, SW_B, SW_C
+  PDN_IN_P_NET  = +12V    PDN_IN_N_NET  = GND
+  PDN_OUT_P_NET = VCORE   PDN_OUT_N_NET = GND
+
+Per phase: Q_HSx, Q_LSx, Lx as PDN_ROLE = PATH with PDN_R
+```
+
+Each phase's parts bind by its switch node, as for one phase, and each
+phase needs its own output-side part (the inductor of a buck, the
+high-side FET of a boost). FYPA keeps **one** regulator element and one
+voltage equation - the controller's - and splits the output current
+**equally** between the phases, which is what a multi-phase controller's
+current balancing does: the element sits on the first phase's inductor
+carrying 1/N, every other inductor carries 1/N from its switch node to the
+output, and each low-side FET 1/N of a single stage's share. A multi-phase
+buck-boost or inverter is not modelled.
+
+Do not set up one REGULATOR per phase: N supplies holding one voltage at
+one sense point have no single solution. FYPA refuses that with "both hold
+their voltage between the same pads".
+
+In the FYPA editor a multi-phase regulator is one REGULATOR row with
+**Phase stages** and **Phase inductors** - see
+[Section 2](02-sources-and-sinks-editor.md#23-attaching-a-source-or-sink-to-a-component).
+There each phase is a power stage (its IN / GND pins) - or, for discrete
+FETs, a high-side FET (IN) and a low-side FET (GND) - and an inductor (its
+OUT pins), with the same equal sharing. The FETs' own resistance and the
+switch-node copper are not modelled there; for that, use `PDN_PHASE_NETS`
+with `PATH` parts in the schematic.
+
+### `INVERTER` (motor / bridge driver)
 
 Same switch-stage idea, different gain: the DC bus is not stepped to a
 second `PDN_V`. Use `PDN_SMPS_TOPOLOGY=INVERTER` with one `OUT_*` channel
 per phase, and a positive `PDN_V` per phase. Do not model the stage as
 `BUCKBOOST`.
+
+An inverting DC-DC converter (+5 V in, -15 V out) is **not** an
+`INVERTER`: the inverter's input current ignores the input voltage, so
+it would draw a third of what the converter really takes from +5 V.
+Leave `PDN_SMPS_TOPOLOGY` unset for it.
 
 Internal FETs need no `PATH` parts. **External HS/LS FETs are not yet
 supported on an `INVERTER` host** - a `PATH` bound to one is an error
@@ -412,6 +600,9 @@ with its only conductive path missing.
 | Output voltage in the solve is not `PDN_V`                          | A SINK on the output rail has its `PDN_P_NET` mis-spelled, so the rail has no closed loop and the solver falls back to a degenerate result. | Check spelling against the PCB netlist (see [1.5](01-sources-and-sinks.md#15-pre-import-checks)). |
 | `PATH stage with SW1/SW2 needs exactly one inductor`                | No unique SW1↔SW2 inductor PATH, or SW2 aliased so L looked like HS_OUT.   | Annotate L as `PATH` with pads on SW1 and SW2; fix stage nets.               |
 | `PATH … matches multiple regulators; set PDN_SMPS_HOST`           | Pad nets hit more than one stage.                                           | Set `PDN_SMPS_HOST` to the controller designator.                            |
+| `… both hold their voltage between the same pads`                  | Two supplies sense or drive the same points - usually one REGULATOR per phase of a multi-phase stage. | Use one REGULATOR with `PDN_PHASE_NETS`, or remove / move one supply.        |
+| `no PATH part joins phase … to OUT_P`                              | A phase in `PDN_PHASE_NETS` has no annotated inductor (buck) or output-side FET (boost). | Annotate that phase's part as `PDN_ROLE=PATH`.                               |
+| `… must be >= 0 - voltage limits are sizes`                        | A negative `PDN_MIN_V` / `PDN_MAX_V` / input limit, written for a negative rail. | Write the size: `14.5`, not `-14.5`.                                         |
 
 ## Next steps
 
@@ -420,7 +611,6 @@ with its only conductive path missing.
 - For a full tour of the viewer panels, tables, and modes, see
   [Section 5 - The viewer tour](05-viewer-tour.md).
 
-> Regulators are currently **schematic-only** - editor mode does not
-> offer a REGULATOR role. To model an on-board regulator that is not
-> in the schematic, place a SOURCE on the output rail and a SINK on
-> the input rail with the expected input current.
+> A regulator that is not in the schematic can be added in the FYPA
+> editor as a REGULATOR row, negative outputs included - see
+> [Section 2](02-sources-and-sinks-editor.md#23-attaching-a-source-or-sink-to-a-component).

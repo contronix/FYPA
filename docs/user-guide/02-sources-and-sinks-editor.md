@@ -102,6 +102,44 @@ optionally, the topology. Its gain is worked out from the voltage of
 whatever drives the IN net when you re-solve, as for a schematic
 `PDN_REGULATOR_TYPE=SMPS` regulator, including adaptive gain.
 
+A converter with several outputs (+5 V in, +15 V and -15 V out) is one
+REGULATOR row per output on the same part: add a row, pick the output
+net, then the part. The rows become the part's channels (`U1#1`,
+`U1#2`). A **negative output** is entered as it is: the -15 V net as the
+OUT net, GND as the GND net and `-15` as the output voltage. Loads on
+that rail take their current as a positive value, as on any rail; the
+solve turns it round, because on a negative rail the current flows out
+of GND, through the load, into the -15 V copper. Leave the topology
+empty for an inverting converter - `INVERTER` is the motor / bridge
+driver model, whose input current ignores the input voltage. Voltage
+limits are **sizes** (distance from 0 V) on every rail: a -15 V load that
+needs at least 14.5 V gets a min of `14.5`, and a regulator fed from
+-18 V gets its input min / max the same way. The report, the Nodes table
+and the Topology gauges check a negative rail in sizes and show its real,
+negative voltages.
+
+A **multi-phase** switcher is one REGULATOR row with its phases listed in
+**Phase stages** and **Phase inductors** (shown for a Switcher, in the
+Sources & Sinks table and the Board form): each phase's power stage - a
+DrMOS, or the controller itself when its FETs are integrated - and its
+inductor, in the same order, e.g. `U10, U11, U12` and `L10, L11, L12`.
+Each stage's pins on the IN net draw that phase's input current and its
+pins on the GND net carry the returns; each inductor's pins on the OUT net
+deliver that phase's output. With **discrete FETs** there is no single
+part on both IN and GND, so list each phase's high-side FET in **Phase
+stages** and its low-side FET in **Phase low-side FETs**: the high-side
+FET's pins on IN draw the phase's input, the low-side FET's pins on GND
+carry its returns. Leave **Phase low-side FETs** empty for DrMOS stages or
+a controller with integrated FETs. The phases share the output current
+equally -
+what the controller's current balancing does - under the one output
+voltage, held at the first inductor (or at the remote-sense point). The
+row's own part is the controller; if it has no pin on the output net, pick
+the first phase's inductor as the row's part instead. Leave both fields
+empty for a single-phase regulator. Do not add one REGULATOR row per phase:
+several supplies holding one voltage at one point have no solution, and
+the solve refuses them.
+
 **Step 3 - Enter the value.**
 
 The value field's label changes with the role:
@@ -213,7 +251,7 @@ Free markers always sense locally.
 **Step 7 - Click Apply.**
 
 The status line at the bottom of the form turns green: *Applied - press
-Solve to update the results.* A marker appears on the viewport showing the new
+Run to update the results.* A marker appears on the viewport showing the new
 directive, the connected copper is highlighted, and the project is
 marked dirty.
 
@@ -287,7 +325,7 @@ on a side whose copper is hidden.
 Clicking **Unlock** swaps the read-only view for the editable form,
 pre-populated from the schematic values. From here it behaves like a
 fresh editor directive - change whatever you need, click **Apply**,
-then **Solve**.
+then **Run**.
 
 A status line in the form turns orange while unlocked: *Unlocked -
 Apply replaces the schematic directive on the next solve.* After
@@ -312,7 +350,7 @@ fields:
   share of the rail's set voltage), and loss. For a chip resistor the
   loss is compared with the typical rating for its size (e.g. 63 mW for
   an 0402). Values go italic and are marked out of date after an edit,
-  until you Solve.
+  until you press Run.
 - **A merged link** has no current or drop of its own, because its two
   nets were joined into one. The block says so.
 
@@ -333,10 +371,16 @@ convention so you can do the whole group in one Apply.
 Press the left button on bare board (not on a marker) and drag. A dashed
 yellow rubber band follows the cursor. Release to select.
 
-A marker joins the selection only when **every one of its pins is inside
-the box**. That matters for parts that glyph at several pads - a big
-connector clipped at one corner is not selected, so you never edit
-something you only half-caught.
+Which markers the box takes depends on the direction you drag it:
+
+- **Drag upward** (start below where you finish): a marker joins the
+  selection only when **every one of its pins is inside the box**. That
+  matters for parts that glyph at several pads - a big connector clipped
+  at one corner is not selected, so you never edit something you only
+  half-caught.
+- **Drag downward** (start above where you finish): every marker the box
+  **touches** joins the selection - one pin glyph inside, or just clipped
+  by the box's edge, is enough.
 
 The box picks up **PDN markers only** - sources, sinks and series
 elements. Copper and components with no PDN role are ignored on purpose:
@@ -351,8 +395,8 @@ make every drag a mixed bag.
 | Gesture              | Effect                                  |
 |----------------------|-----------------------------------------|
 | Drag                 | Replace the selection                   |
-| **Shift**+drag       | Add the enclosed markers                |
-| **Ctrl**+drag        | Remove the enclosed markers             |
+| **Shift**+drag       | Add the markers the box takes           |
+| **Ctrl**+drag        | Remove the markers the box takes        |
 | **Shift**+click      | Add one marker                          |
 | **Ctrl**+click       | Toggle one marker out                   |
 | Plain click          | Back to a single selection              |
@@ -435,18 +479,33 @@ click a single object to edit it.
 ## 2.7 Re-solving and saving
 
 Editor edits do not run the solver themselves - they queue up changes
-that the **Solve** button then applies.
+that the **Run** button then applies.
 
-**Solve.** The green **Solve** button sits at the right-hand end of
+**Run.** The green **Run** button sits at the right-hand end of
 the tab row, in the same place on every tab. It lights up whenever there
 are unsolved edits and is greyed out while the result is up to date (its
-tooltip says why). Click it, press `F5`, or choose **File > Solve** to
-re-run the solver with the current editor directives applied. The solve reuses
+tooltip says why). Click it, press `F5`, or choose **File > Run** to
+re-run the solver with the current editor directives applied. While the
+result is up to date a plain click does nothing and **File > Run** and
+`F5` are off, but **Ctrl+click** on the button solves again anyway, in
+case a change went unnoticed.
+
+Run also goes grey when FYPA's own checks find nothing it could solve:
+no rail with both a supply and a load (a regulator whose input nothing
+supplies, say), or a Sources & Sinks row with an error. Its tooltip lists
+the reasons, a plain click shows them on a notification, and the
+**Design issues** panel lists them as **Nothing to solve**. **Ctrl+click**
+runs the solver anyway; if it can't run, its message gives the reasons
+first, then the setup rows it left out.
+
+A window opened from a saved result loads the design behind it in the
+background, with a progress notification, so these checks work without a
+click. Pressing Run before that load is done waits for it. The solve reuses
 the cached design extraction (geometry, net lookup, mesh) so it is
 significantly faster than a cold load - typically a few seconds rather
 than the tens of seconds of the first launch.
 
-![Solve button visible after an edit](screenshots/02-resolve-button.png)
+![Run button visible after an edit](screenshots/02-resolve-button.png)
 
 **Save.** Editor edits and the new solution are not written to
 disk until you save. Press **`Ctrl+S`** to bring up the save dialog:
@@ -478,7 +537,7 @@ The `.fypa` is a small human-readable JSON document. It contains:
 - Viewer settings (current layer, rail, display mode, overlay
   colours).
 
-Opening a `.fypa` from *File > Open Project File…* (or by passing it
+Opening a `.fypa` from *File > Open Design…* (or by passing it
 on the command line in place of a `.PrjPcb`) restores the viewer
 exactly as you left it, including all editor edits and - if you saved
 "Project + solution" - the most recent solved result, without
@@ -501,13 +560,13 @@ and deleted again if you remove everything. A board imported without its
 `.PrjPcb` saves to `<Board>.board-only.fypa-setup.json` instead, so a
 board-only setup and the project's setup never mix.
 
-The next time that design is imported (*File > Import Altium Design*,
+The next time that design is imported (*File > Open Design*,
 or from the Recent list), FYPA reads the file back and checks every
 entry against the design as it is now. Only an entry's *anchor* - which
 part, pins and nets it sits on - is ever re-matched; its values
 (current, voltage, limits) are never changed.
 
-*Import Altium Design (Clean)* or *Import KiCad Design (beta, Clean)* (and
+*Open Design (Clean)* (and
 **Clean** in the Recent list) starts
 without it: the file is renamed to `<Board>.fypa-setup.json.bak`,
 replacing an older backup, and the design opens as if FYPA had never
@@ -547,11 +606,11 @@ For each row choose **Move to** a suggested part, **Choose another
 part…** (FYPA checks it has the pins and nets the entry needs), **Keep
 held**, or **Remove from the setup**. ⌖ shows the part on the Board.
 Nothing changes until **Apply**; **Decide later** keeps every entry held,
-and *Help > Review saved setup…* opens the dialog again. A held entry
+and *Design > Review saved setup…* opens the dialog again. A held entry
 stays in the file and is tried again on every import, so it comes back
 by itself if the part does.
 
-Pressing **Solve** while entries are still held asks first: review
+Pressing **Run** while entries are still held asks first: review
 them, or solve without them. A solve that ran without them says so in
 the design report - a load left out makes the results look better than
 they are.
@@ -572,7 +631,7 @@ rest opens the review dialog, where the choice is a part or **Don't
 import** - nothing from the other board is kept for later. Entries
 placed on copper rather than on a part, and parts already set up the
 same way here, are left out and listed. Imported entries are ordinary
-setup edits: press **Solve** to include them.
+setup edits: press **Run** to include them.
 
 If the board's folder can't be written (a read-only checkout, a network
 share), the file is kept in FYPA's per-user cache folder for that project
@@ -584,9 +643,12 @@ keep their setup.
 
 | Message or symptom                                                           | Likely cause                                                                 | Fix                                                                          |
 |------------------------------------------------------------------------------|------------------------------------------------------------------------------|------------------------------------------------------------------------------|
-| Solve button never appears                                                    | No editor edits are pending, or none have been Applied yet.                  | Edits must be **Applied** (not just typed into the form) to mark the project dirty. |
+| Run button never appears                                                    | No editor edits are pending, or none have been Applied yet.                  | Edits must be **Applied** (not just typed into the form) to mark the project dirty. |
 | `Editor rail '+5V': single-net SINK(s) with no SOURCE - no current can flow` | A single-net sink was placed on a rail with no single-net source.            | Add a single-net SOURCE on the same rail, or switch the sink to two-net mode. |
 | `A sink marker on rail '+5V' has an ideal return, but the rail is supplied through copper …` | A single-net sink on a rail whose supplies all return through copper (e.g. a saved setup from before this was checked). The sink is left out of the solve. | Switch the sink to two-net mode with the rail's return net (e.g. GND) as its N net, or give the rail a single-net SOURCE. |
+| `Source J3 on rail 'VDDIO' has an ideal return (no ground net), but U1 … return through GND copper …` | A single-net SOURCE feeding a regulator, a sink or a shunt that returns through copper (GND). That current cannot get back to the source's ideal 0 V node, so the rail has no valid solution. The source and everything it feeds are left out. | Switch the source to two-net mode with GND as its N net. For a single-pin jack, put the N side on the matching GND jack (N part). |
+| `R4: VDD_CON and VDD are already one net - they were joined by R8, R9 …` | Another 0 Ω link between the same two nets was auto-bridged. That merges the nets when the design loads, so the SERIES row would join a net to itself. | Give the links it names a resistance on the Bridges tab (this stops the merge), or delete the row. |
+| Design issues shows **Solve unreliable**, or every voltage on a rail is huge (megavolts) and flat | The solve did not converge: usually a current loop that cannot close. | See the solver's worst-residual lines in the Messages tab, and check the setup for an ideal return paired with a GND return. |
 | `P net '+5V' not found on the board; skipped`                                | The chosen net name does not exist in the current PCB extraction.            | Re-check the net name against the dropdown options - only nets present on the PCB are listed. |
 | Form opens read-only with an Unlock button even though I want a fresh directive | The component already has a schematic `PDN_*` directive.                   | Click **Unlock** - see 2.5.                                                  |
 | `SERIES` option missing from the role dropdown                                | A free marker is selected (SERIES is component-bound only).                  | Click the component instead, or pick a different role.                       |
@@ -597,10 +659,9 @@ keep their setup.
 
 ## Next steps
 
-The editor covers SOURCE, SINK and SERIES directives. REGULATOR
-directives, with their four terminals and gain factor, are still
-schematic-only - see the [parameter reference](../parameter-reference.md#source-vs-regulator---when-to-use-which)
-for that flow.
+The editor covers SOURCE, SINK, SERIES and REGULATOR directives. For
+the schematic form of a regulator, and when to use a SOURCE instead,
+see the [parameter reference](../parameter-reference.md#source-vs-regulator---when-to-use-which).
 
 Once you have the PDN set up - schematic, editor, or a mix - the rest
 of the workflow is reading and acting on the results in the viewer.

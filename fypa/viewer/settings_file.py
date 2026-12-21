@@ -32,7 +32,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from fypa.solve_quality import QUALITY_NOTES
 from fypa.viewer import prefs
+from fypa.viewer.realistic import MASK_COLOURS, FINISHES, SILK_COLOURS
 
 FORMAT = "fypa-settings"
 VERSION = 1
@@ -160,9 +162,25 @@ def _flag(group: str, name: str, label: str, load, save, applies: str = "") -> S
     return Setting(group, name, label, load, save, _bool, _on_off, applies)
 
 
+def _surface_setting(key, title, choices, default):
+    return Setting("appearance", key, title, lambda: prefs.view_option(key,default),
+                   lambda x: prefs.save_view_option(key,x),
+                   _choice(*(k for k, _, _ in choices)), str.capitalize)
+
+
 SETTINGS: tuple[Setting, ...] = (
+    _surface_setting("mask", "Solder mask",MASK_COLOURS,"green"),
+    _surface_setting("finish", "Surface finish",FINISHES,"enig"),
+    _surface_setting("silk", "Silkscreen",SILK_COLOURS,"white"),
     Setting("appearance", "theme", "Appearance: colour theme", _read_theme,
             _write_theme, _choice("dark", "light"), lambda v: v.capitalize()),
+    Setting("appearance", "colour_scheme", "Appearance: colour scheme", prefs.load_colour_scheme,
+            prefs.save_colour_scheme, _choice("original", "blue"), str.capitalize),
+    _flag("appearance", "toolbar_captions", "Canvas captions",
+          lambda: prefs.view_option("captions"), lambda x: prefs.save_view_option("captions", x)),
+    _flag("appearance", "view_3d_hint", "3D view controls hint",
+          lambda: prefs.view_option("view_3d_hint", True),
+          lambda x: prefs.save_view_option("view_3d_hint", x)),
     Setting("appearance", "product_mode", "Appearance: product mode",
             _read_product_mode, _write_product_mode, _choice("dc", "ac"),
             _show_product_mode),
@@ -209,14 +227,42 @@ SETTINGS: tuple[Setting, ...] = (
             _choice("bar", "text"), lambda v: v.capitalize()),
     _flag("topology", "port_voltages", "Topology: port voltages",
           prefs.load_topology_port_voltages, prefs.save_topology_port_voltages),
-    _flag("solve", "adaptive_regulator_gain", "Solve: adaptive SMPS gain",
+    # Defaults for new designs: an open design keeps its own values, so they
+    # act from the next design opened. The adaptive SMPS name predates the
+    # other two and is kept so older files still import.
+    Setting("solve", "default_quality", "New designs: solve quality",
+            prefs.load_default_solve_quality, prefs.save_default_solve_quality,
+            _choice(*QUALITY_NOTES), str.capitalize, NEXT_IMPORT),
+    _flag("solve", "default_electrothermal",
+          "New designs: coupled electro-thermal solve",
+          prefs.load_default_electrothermal, prefs.save_default_electrothermal,
+          NEXT_IMPORT),
+    _flag("solve", "adaptive_regulator_gain", "New designs: adaptive SMPS gain",
           prefs.load_adaptive_regulator_gain, prefs.save_adaptive_regulator_gain,
-          NEXT_SOLVE),
+          NEXT_IMPORT),
     _flag("solve", "in_subprocess", "Solve: run in a subprocess (experimental)",
           prefs.load_solve_in_subprocess, prefs.save_solve_in_subprocess, NEXT_SOLVE),
     Setting("performance", "fuse_backend", "Performance: fusion backend",
             prefs.load_fuse_backend, prefs.save_fuse_backend,
             _choice(*prefs._FUSE_BACKENDS_UI), applies=NEXT_SOLVE),
+    _flag("solve", "ask_loads", "Solve: choose loads when Run is pressed",
+          prefs.load_run_ask_loads, prefs.save_run_ask_loads, NEXT_SOLVE),
+    # The batch size and the result folder stay out: they are tuned to one
+    # machine's memory and disks.
+    _flag("sensitivity", "enabled", "Copper sensitivity: compute it",
+          prefs.load_sensitivity_enabled, prefs.save_sensitivity_enabled,
+          NEXT_SOLVE),
+    _flag("sensitivity", "per_rail", "Copper sensitivity: one field per rail",
+          prefs.load_sensitivity_per_rail, prefs.save_sensitivity_per_rail,
+          NEXT_SOLVE),
+    _flag("sensitivity", "share_same_pads",
+          "Copper sensitivity: share fields between loads on the same pads",
+          prefs.load_sensitivity_share, prefs.save_sensitivity_share,
+          NEXT_SOLVE),
+    _flag("sensitivity", "trim_flat_meshes",
+          "Copper sensitivity: keep fields only where they vary",
+          prefs.load_sensitivity_trim, prefs.save_sensitivity_trim,
+          NEXT_SOLVE),
 )
 
 
@@ -233,11 +279,11 @@ def current_settings() -> dict[str, dict[str, Any]]:
 def export_settings(path: str | Path) -> Path:
     """Write the shareable settings to *path* (``.json`` added when it has
     no suffix). Returns the path written."""
-    from fypa.cli import __version__
+    from fypa.cli import display_version
     p = Path(path)
     if not p.suffix:
         p = p.with_suffix(SUFFIX)
-    doc = {"format": FORMAT, "version": VERSION, "app": f"FYPA {__version__}",
+    doc = {"format": FORMAT, "version": VERSION, "app": f"FYPA {display_version()}",
            "exported": datetime.now().isoformat(timespec="seconds"),
            "settings": current_settings()}
     p.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -340,8 +386,8 @@ def apply_changes(changes: list[Change]) -> list[str]:
 
 def later_note(labels: list[str]) -> str:
     """One sentence per moment for the imported settings that don't show at
-    once ("" when every one does), e.g. "From the next solve: Solve:
-    adaptive SMPS gain." """
+    once ("" when every one does), e.g. "From the next import: New
+    designs: adaptive SMPS gain." """
     by_label = {s.label: s for s in SETTINGS}
     when: dict[str, list[str]] = {}
     for label in labels:

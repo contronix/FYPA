@@ -6,12 +6,16 @@ import re
 import time
 from pathlib import Path
 import numpy as np
+from fypa.viewer.title_bar import TitledWindow
 from fypa.gl_mesh_viewer import _install_default_surface_format, GLMeshViewer
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox
 
+from fypa.altium.extract import paused_gc
+from fypa.solve_quality import has_draft_result
 from fypa.viewer.assets import _load_app_icon
 from fypa.viewer.copper_pick import _CopperPickMixin
+from fypa.viewer.current_cuts import _CurrentCutMixin
 from fypa.viewer.design_fetch import _DesignFetchMixin
 from fypa.viewer.diagnostics import (
     _activate_mesh_failure_layer,
@@ -32,6 +36,7 @@ from fypa.viewer.editor.pending import _PendingRailsMixin
 from fypa.viewer.editor.selection import _EditorSelectionMixin
 from fypa.viewer.editor.series_info import _SeriesInfoMixin
 from fypa.viewer.file_menu import _FileMenuMixin
+from fypa.viewer.find_bar import _FindPartMixin
 from fypa.viewer.design_watch import _DesignWatchMixin
 from fypa.viewer.global_focus import _GlobalFocusMixin
 from fypa.viewer.issues_panel import _DesignIssuesMixin
@@ -94,6 +99,7 @@ class PdnViewer(
     _MarqueeMixin,
     _PendingRailsMixin,
     _ProbeMixin,
+    _CurrentCutMixin,
     _FileMenuMixin,
     _ReportExportMixin,
     _DesignFetchMixin,
@@ -115,7 +121,8 @@ class PdnViewer(
     _DesignWatchMixin,
     _DesignIssuesMixin,
     _ProductModeMixin,
-    QMainWindow,
+    _FindPartMixin,
+    TitledWindow,
 ):
     """Main window - composes the side panel and the matplotlib plot area.
 
@@ -126,6 +133,10 @@ class PdnViewer(
     tab shows a note explaining why metadata isn't available.
     """
 
+    # Avoid triggering repeated full walks of the new design while
+    # constructing the widgets. settle_heap still does the one deliberate
+    # collection when the viewer is ready.
+    @paused_gc()
     def __init__(self, solution, metadata: dict | None = None,
                   initial_settings: object | None = None,
                   via_current_warn_a: float | None = None,
@@ -169,7 +180,7 @@ class PdnViewer(
         # _display_dirty: cosmetic edits not yet written to the .fypa that do
         #                 NOT invalidate the solve (overlay colours). Kept
         #                 separate so a display-only colour pick can't light
-        #                 up the Solve button (see _on_overlay_color).
+        #                 up the Run button (see _on_overlay_color).
         # _settings_dirty: Settings-tab fields differ from the values
         #                  the current solve was run against.
         # _initial_solve_stale: viewer loaded with edits not yet
@@ -184,7 +195,7 @@ class PdnViewer(
         self._initial_solve_stale: bool = False
         self._solve_stale: bool = False
         # True while the viewer holds a stub and the user has not run the
-        # FEM yet - drives the Solve button's tooltip and the stale flag.
+        # FEM yet - drives the Run button's tooltip and the stale flag.
         self._awaiting_first_solve: bool = False
         self._has_adaptive_smps: bool = _viewer_has_adaptive_smps(
             getattr(self, "metadata", None),
@@ -315,13 +326,8 @@ class PdnViewer(
         icon = _load_app_icon()
         if icon is not None:
             self.setWindowIcon(icon)
-        # Open maximised so the plot has the most canvas to work with. With
-        # aspect='equal', the plot's height grows proportionally with its
-        # width - so a bigger window = a bigger board view, no stretching.
+        # Open at a normal size, as FYTA does; the user can maximise.
         self.resize(1400, 900)
-        # Defer the maximise until after show() - calling showMaximized()
-        # during __init__ doesn't always stick on Windows.
-        self._pending_maximize: bool = True
 
         # Re-entrancy guard for _run_with_busy_popup so a signal fired by
         # processEvents() during the popup-paint can't stack a second
@@ -501,16 +507,19 @@ class PdnViewer(
         self._merged_all_copper_cache: dict[
             tuple[str, frozenset], np.ndarray] = {}
 
-        # Voltage-difference measurement tool. Set when the user presses
-        # Shift while hovering copper that has a voltage value in either
-        # Voltage or Voltage Drop mode. ``_measure_anchor_xy`` is the
-        # world-mm point at shift-press time and ``_measure_anchor_voltage``
-        # is the probed voltage there; the live readout subtracts the
-        # current cursor's voltage from this anchor.
+        # Shift measure (fypa/viewer/probes.py): the world-mm point Shift
+        # was pressed over, while it is held. The probe bar reads the
+        # cursor's dx / dy from it and, in Voltage / Voltage Drop mode, the
+        # voltage difference (Δ).
         self._measure_anchor_xy: tuple[float, float] | None = None
-        self._measure_anchor_voltage: float | None = None
+        # Its last far end, and whether Ctrl turned it into a current cut.
+        self._measure_end_xy: tuple[float, float] | None = None
+        self._measure_cut = False
+        # Current cuts left on the board (fypa/viewer/current_cuts.py).
+        self._current_cuts: list[dict] = []
 
         self._build_ui()
+        self._init_find_bar()
         self._install_hotkeys()
         # Application-wide event filter for the Shift-drag voltage-
         # difference tool. Installing it on QApplication (rather than
@@ -522,7 +531,7 @@ class PdnViewer(
         if app is not None:
             app.installEventFilter(self)
         # If this viewer was opened bound to a project (e.g. via a resolve
-        # or File > Open Project File), surface any still-pending rails.
+        # or File > Open Design on a .fypa), surface any still-pending rails.
         if self._project is not None:
             self._update_pending_rails()
             # A stackup override saved in the project but not solved into
@@ -533,6 +542,9 @@ class PdnViewer(
         self._whatif_after_base_solve(project=self._project)
         if (self.metadata or {}).get("mesh_failures"):
             _activate_mesh_failure_layer(self)
+        # Opened from a saved result: load the design behind it in the
+        # background (on a progress toast), so the setup checks see it.
+        self._schedule_background_design_load()
         self._render()
         # Pay the one full GC pass over the freshly loaded solution now,
         # while the window is still opening, instead of on the user's first
@@ -563,6 +575,14 @@ class PdnViewer(
         solve reload."""
         solution = self.solution
         metadata = self.metadata
+        # Reflect the displayed solution, including a reopened pickle or a
+        # What-If result, even if the form has pending, unsolved changes.
+        suffix = " [Draft - approximate]"
+        title = self.windowTitle().removesuffix(suffix)
+        comparison = (getattr(self, "_whatif_diff", None) or {}).get("metadata")
+        if has_draft_result(metadata, comparison):
+            title += suffix
+        self.setWindowTitle(title)
         self._index_by_pair = {}
         physicals: set[str] = set()
         for i, layer in enumerate(solution.problem.layers):
@@ -718,7 +738,7 @@ class PdnViewer(
 
         True when the design has no PDN rails at all (a Gerber import, or a
         project with no SOURCE/REGULATOR directives) OR while an unsolved
-        stub is loaded (Import Altium Design with auto-solve off). A stub's
+        stub is loaded (Open Design with auto-solve off). A stub's
         rails carry no solved data yet, so auto-showing them is misleading -
         mirror the no-PDN defaults until the user runs the solver."""
         if not self._rail_names:
@@ -787,15 +807,13 @@ class PdnViewer(
         )
 
         has_rails = bool(self._rails)
-        self._mode_label.setVisible(has_rails)
-        self.mode_combo.setVisible(has_rails)
         # __init__ hides the colour-scale controls + bottom-left gradient
         # strip for a rail-less stub; a stub → solved transition must bring
         # them back so the user can read / adjust the heatmap scale.
         self.scale_controller.setVisible(has_rails)
-        self._scale_overlay.setVisible(has_rails)
-        if has_rails:
-            self._position_scale_overlay()
+        # The strip also waits for a solve (an unsolved stub has rails but
+        # no heatmap).
+        self._sync_scale_overlay_visible()
 
         if (self.metadata or {}).get("mesh_failures"):
             _activate_mesh_failure_layer(self)
@@ -823,7 +841,7 @@ class PdnViewer(
         the layer / rail lists and Properties tab, then re-renders in place -
         preserving the user's pan / zoom.
 
-        ``is_import`` marks the File > Import Altium Design path, which can
+        ``is_import`` marks the File > Open Design path, which can
         load a *different* project into this window: it resets the previous
         project's editor session, refreshes the title, and re-fits the view
         instead of inheriting the old pan / zoom.
@@ -849,6 +867,12 @@ class PdnViewer(
                 })
             self._loaded_project = loaded_project
             self._solve_settings = new_settings
+            if getattr(self, "_solve_quality_combo", None) is not None:
+                self._restore_mesh_controls()
+            # Adaptive SMPS gain is the design's own too, but lives outside
+            # SolveSettings: follow what this result was solved with.
+            self._show_design_adaptive_gain(
+                metadata, new_design=is_import or project is not None)
             self._via_current_warn_a = warn_a
             self._display_percentile_high = pct
             self._has_adaptive_smps = _viewer_has_adaptive_smps(
@@ -857,7 +881,7 @@ class PdnViewer(
 
             # A returned stub (load-only import, or a project still missing
             # SOURCE/REGULATOR directives) hasn't been through the FEM yet -
-            # keep the Solve button lit rather than clearing it. Derive the
+            # keep the Run button lit rather than clearing it. Derive the
             # state from the solution so every caller stays consistent instead
             # of each one having to remember _mark_awaiting_first_solve().
             was_awaiting = self._awaiting_first_solve
@@ -897,7 +921,8 @@ class PdnViewer(
                 if project is not None:
                     self._project = project
                     self._project_path = project_path
-                    self._loaded_project = None
+                    self._canvas.restore()
+                    self._loaded_project = loaded_project
                     self._solved_since_save = False
                     self._display_dirty = False
                     self._init_overlay_state()
@@ -1057,6 +1082,10 @@ class PdnViewer(
                             exc_info=True)
             from fypa.viewer.heap import settle_heap
             settle_heap("solve result applied")
+            # A result opened without its design (a project file, a cached
+            # import): load it in the background, as on opening a window.
+            if self._design_in_memory() is None:
+                self._schedule_background_design_load()
             return True
         except Exception as e:
             log.exception("Failed to apply solve result in place")
@@ -1134,18 +1163,12 @@ class PdnViewer(
         )
 
     def showEvent(self, event) -> None:
-        """Apply the deferred ``showMaximized`` once Qt has actually shown the
-        window. Doing this in ``__init__`` is unreliable on Windows - the
-        platform window doesn't exist yet so the maximise request gets lost.
-        """
+        """Fit the board and start the deferred first-show work."""
         super().showEvent(event)
-        if getattr(self, "_pending_maximize", False):
-            self._pending_maximize = False
-            self.showMaximized()
-        # Authoritative one-time board fit. The GL resize from show /
-        # maximise normally drives this via _on_gl_view_changed, but
-        # schedule it here too (deferred a tick so the maximised geometry
-        # is applied first) so designs that push no FEM mesh - gerber
+        # Authoritative one-time board fit. The GL resize from show
+        # normally drives this via _on_gl_view_changed, but schedule it
+        # here too (deferred a tick so the shown geometry is applied
+        # first) so designs that push no FEM mesh - gerber
         # imports - still frame on first show. _fit_board_to_canvas
         # self-guards on _need_initial_fit, so whichever path runs first
         # wins and the rest are cheap no-ops.

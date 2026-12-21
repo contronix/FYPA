@@ -23,7 +23,7 @@ _THEME_QS_KEY = "ui/theme"
 _SSAA_QS_KEY = "ui/supersampling"
 
 
-# When enabled, File > Import Altium Design (non-clean) runs extract + FEM
+# When enabled, File > Open Design (non-clean) runs extract + FEM
 # solve (with solve-cache fast path). When disabled, only design info loads
 # and the user presses Solve in the viewer.
 _AUTO_SOLVE_IMPORT_QS_KEY = "import/auto_solve_on_altium"
@@ -37,7 +37,14 @@ _VIA_NO_CURRENT_OPACITY_QS_KEY = "ui/via_no_current_opacity"
 _VIA_NO_CURRENT_OPACITY_DEFAULT = 0.4
 
 
+# Defaults for new designs (Settings > Solver). A design opened after this
+# starts from them; from then on it keeps its own values in Properties >
+# Analysis, and its result records what it was solved with. The adaptive
+# SMPS key predates the others and keeps its name so old settings files
+# and stores still read.
 _ADAPTIVE_REGULATOR_GAIN_QS_KEY = "solve/adaptive_regulator_gain"
+_DEFAULT_SOLVE_QUALITY_QS_KEY = "solve/default_quality"
+_DEFAULT_ELECTROTHERMAL_QS_KEY = "solve/default_electrothermal"
 
 
 # When enabled, the heavy mesh+solve+package runs in a child process so a cancel
@@ -88,7 +95,7 @@ _ISSUES_POPUP_QS_KEY = "ui/show_design_issues_popup"
 
 
 # Whether the "Set up sources and sinks" chooser opens by itself when a
-# design loads with no PDN setup. On by default; Help > Set up sources and
+# design loads with no PDN setup. On by default; Design > Set up sources and
 # sinks… opens it either way.
 _SETUP_CHOOSER_QS_KEY = "ui/show_setup_chooser"
 
@@ -183,7 +190,7 @@ def _normalize_recent_gerber_entry(entry: dict) -> dict | None:
         "kind": "gerber", "folder": folder,
         "copper": copper, "drill": drill, "stackup": stackup,
     }
-    for key in ("outline", "silk_top", "silk_bot"):
+    for key in ("outline", "silk_top", "silk_bot", "mask_top", "mask_bot"):
         p = _normalize_recent_path(entry.get(key))
         if p:
             out[key] = p
@@ -485,7 +492,9 @@ def recent_gerber_entry_from_result(result, pseudo_prjpcb: Path) -> dict:
     }
     for key, val in (("outline", result.outline_file),
                      ("silk_top", result.silk_top_file),
-                     ("silk_bot", result.silk_bot_file)):
+                     ("silk_bot", result.silk_bot_file),
+                     ("mask_top", getattr(result,"mask_top_file",None)),
+                     ("mask_bot", getattr(result,"mask_bot_file",None))):
         if _opt(val):
             entry[key] = _opt(val)
     return entry
@@ -571,14 +580,16 @@ def save_supersampling_enabled(enabled: bool) -> None:
 
 
 def load_auto_solve_on_import() -> bool:
-    """Read whether Import Altium Design should run the solver automatically.
+    """Read whether Open Design should run the solver automatically.
 
-    Defaults to ``True`` - classic extract + solve (with solve-cache fast path).
+    Defaults to ``False`` - import loads the design info only and the user
+    presses Run. Only a value the user saved (Settings tab tick, or a settings
+    file they import) turns it on.
     """
     try:
         from PySide6.QtCore import QSettings
         qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
-        val = qs.value(_AUTO_SOLVE_IMPORT_QS_KEY, True)
+        val = qs.value(_AUTO_SOLVE_IMPORT_QS_KEY, False)
         if isinstance(val, bool):
             return val
         if isinstance(val, str):
@@ -589,7 +600,7 @@ def load_auto_solve_on_import() -> bool:
             "Could not read auto-solve-on-import preference (%s); using "
             "default.", e,
         )
-    return True
+    return False
 
 
 
@@ -1203,6 +1214,40 @@ def save_show_board_origin(enabled: bool) -> None:
         )
 
 
+_FIND_ZOOM_QS_KEY = "ui/find_zoom_to"
+
+
+def load_find_zoom() -> bool:
+    """Read whether Find (:mod:`fypa.viewer.find_bar`) zooms to the part
+    it finds. ``True`` (the default)."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_FIND_ZOOM_QS_KEY, True)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read find-zoom preference (%s); using default.", e,
+        )
+    return True
+
+
+def save_find_zoom(enabled: bool) -> None:
+    """Persist the find-zoom preference for next launch."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_FIND_ZOOM_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist find-zoom preference (%s); ignoring.", e,
+        )
+
+
 _SHOW_RELIEF_AXIS_QS_KEY = "ui/show_relief_axis"
 
 
@@ -1240,7 +1285,7 @@ def save_show_relief_axis(enabled: bool) -> None:
 
 
 def load_adaptive_regulator_gain() -> bool:
-    """Read whether manual solves should iterate SMPS regulator gain."""
+    """Read whether a new design starts with adaptive SMPS gain on."""
     try:
         from PySide6.QtCore import QSettings
         qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
@@ -1261,7 +1306,7 @@ def load_adaptive_regulator_gain() -> bool:
 
 
 def save_adaptive_regulator_gain(enabled: bool) -> None:
-    """Persist the adaptive SMPS gain checkbox for next launch."""
+    """Persist the new-design default for adaptive SMPS gain."""
     try:
         from PySide6.QtCore import QSettings
         qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
@@ -1271,6 +1316,75 @@ def save_adaptive_regulator_gain(enabled: bool) -> None:
             "Could not persist adaptive-regulator-gain preference (%s); "
             "ignoring.", e,
         )
+
+
+def load_default_solve_quality() -> str:
+    """Read the solve quality a new design starts with (``standard`` when
+    unset or not a known quality)."""
+    from fypa.solve_quality import QUALITY_NOTES
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_DEFAULT_SOLVE_QUALITY_QS_KEY, "standard")
+        if isinstance(val, str) and val in QUALITY_NOTES:
+            return val
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read default solve quality (%s); using standard.", e)
+    return "standard"
+
+
+def save_default_solve_quality(quality: str) -> None:
+    """Persist the solve quality a new design starts with."""
+    from fypa.solve_quality import QUALITY_NOTES
+    if quality not in QUALITY_NOTES:
+        raise ValueError(f"unknown solve quality {quality!r}")
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_DEFAULT_SOLVE_QUALITY_QS_KEY, quality)
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist default solve quality (%s); ignoring.", e)
+
+
+def load_default_electrothermal() -> bool:
+    """Read whether a new design starts with the coupled electro-thermal
+    solve on (off when unset)."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        val = qs.value(_DEFAULT_ELECTROTHERMAL_QS_KEY, False)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read default electro-thermal preference (%s); "
+            "using default (off).", e)
+    return False
+
+
+def save_default_electrothermal(enabled: bool) -> None:
+    """Persist whether a new design starts with electro-thermal on."""
+    try:
+        from PySide6.QtCore import QSettings
+        qs = QSettings(_THEME_QS_ORG, _THEME_QS_APP)
+        qs.setValue(_DEFAULT_ELECTROTHERMAL_QS_KEY, bool(enabled))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist default electro-thermal preference (%s); "
+            "ignoring.", e)
+
+
+def new_design_solve_defaults() -> dict:
+    """The SolveSettings fields a newly opened design takes from Settings >
+    Solver (adaptive SMPS gain is not a SolveSettings field: see
+    :func:`load_adaptive_regulator_gain`)."""
+    return {"quality": load_default_solve_quality(),
+            "electrothermal": load_default_electrothermal()}
 
 
 
@@ -1438,6 +1552,155 @@ def save_minres_budget_s(seconds: int) -> None:
 
 
 
+def _load_bool_pref(key: str, default: bool) -> bool:
+    try:
+        from PySide6.QtCore import QSettings
+        val = QSettings(_THEME_QS_ORG, _THEME_QS_APP).value(key, default)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(int(val))
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read preference %s (%s); using default.", key, e)
+    return default
+
+
+def _save_pref(key: str, value) -> None:
+    try:
+        from PySide6.QtCore import QSettings
+        QSettings(_THEME_QS_ORG, _THEME_QS_APP).setValue(key, value)
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not persist preference %s (%s); ignoring.", key, e)
+
+
+# CUDA setup belongs to this machine. Never import an instruction to
+# download libraries from a project or a shared settings file.
+def load_cuda_enabled() -> bool:
+    return _load_bool_pref("perf/cuda_enabled", False)
+
+
+def save_cuda_enabled(enabled: bool) -> None:
+    _save_pref("perf/cuda_enabled", bool(enabled))
+
+
+# --- Run chooser + copper sensitivity ----------------------------------------
+
+# Ask which loads to solve (and rank copper for) each time Run is pressed.
+_RUN_ASK_LOADS_QS_KEY = "run/ask_loads"
+# Copper sensitivity (the Fixes tab's Copper ROI): on at all; one field per
+# rail instead of per load; share fields between loads on the same pads; keep
+# fields only where they vary; adjoint right-hand sides per batch.
+_SENS_ENABLED_QS_KEY = "sens/enabled"
+_SENS_PER_RAIL_QS_KEY = "sens/per_rail"
+_SENS_SHARE_QS_KEY = "sens/share_same_pads"
+_SENS_TRIM_QS_KEY = "sens/trim_flat_meshes"
+_SENS_BATCH_QS_KEY = "sens/batch"
+SENS_BATCH_DEFAULT = 16
+SENS_BATCH_MAX = 256
+# Where a subprocess solve leaves its result: "app" (FYPA's own folder),
+# "temp" (the system temp folder) or "custom" (_RESULT_DIR_CUSTOM_QS_KEY).
+_RESULT_DIR_MODE_QS_KEY = "solve/result_dir_mode"
+_RESULT_DIR_CUSTOM_QS_KEY = "solve/result_dir_custom"
+RESULT_DIR_MODES = ("app", "temp", "custom")
+
+
+def load_run_ask_loads() -> bool:
+    """Show the Run chooser (which loads to solve) when Run is pressed. On
+    by default."""
+    return _load_bool_pref(_RUN_ASK_LOADS_QS_KEY, True)
+
+
+def save_run_ask_loads(enabled: bool) -> None:
+    _save_pref(_RUN_ASK_LOADS_QS_KEY, bool(enabled))
+
+
+def load_sensitivity_enabled() -> bool:
+    """Compute copper sensitivity (Copper ROI) at all. On by default, as
+    FYPA always has."""
+    return _load_bool_pref(_SENS_ENABLED_QS_KEY, True)
+
+
+def save_sensitivity_enabled(enabled: bool) -> None:
+    _save_pref(_SENS_ENABLED_QS_KEY, bool(enabled))
+
+
+def load_sensitivity_per_rail() -> bool:
+    """One copper-sensitivity field per rail instead of per load. Off by
+    default (per load, as before)."""
+    return _load_bool_pref(_SENS_PER_RAIL_QS_KEY, False)
+
+
+def save_sensitivity_per_rail(enabled: bool) -> None:
+    _save_pref(_SENS_PER_RAIL_QS_KEY, bool(enabled))
+
+
+def load_sensitivity_share() -> bool:
+    return _load_bool_pref(_SENS_SHARE_QS_KEY, True)
+
+
+def save_sensitivity_share(enabled: bool) -> None:
+    _save_pref(_SENS_SHARE_QS_KEY, bool(enabled))
+
+
+def load_sensitivity_trim() -> bool:
+    return _load_bool_pref(_SENS_TRIM_QS_KEY, True)
+
+
+def save_sensitivity_trim(enabled: bool) -> None:
+    _save_pref(_SENS_TRIM_QS_KEY, bool(enabled))
+
+
+def load_sensitivity_batch() -> int:
+    try:
+        from PySide6.QtCore import QSettings
+        val = int(QSettings(_THEME_QS_ORG, _THEME_QS_APP).value(
+            _SENS_BATCH_QS_KEY, SENS_BATCH_DEFAULT))
+        if 1 <= val <= SENS_BATCH_MAX:
+            return val
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read sensitivity batch preference (%s); using "
+            "default.", e)
+    return SENS_BATCH_DEFAULT
+
+
+def save_sensitivity_batch(n: int) -> None:
+    _save_pref(_SENS_BATCH_QS_KEY, int(n))
+
+
+def load_result_dir_mode() -> str:
+    try:
+        from PySide6.QtCore import QSettings
+        val = str(QSettings(_THEME_QS_ORG, _THEME_QS_APP).value(
+            _RESULT_DIR_MODE_QS_KEY, "app")).strip().lower()
+        if val in RESULT_DIR_MODES:
+            return val
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "Could not read result folder preference (%s); using default.", e)
+    return "app"
+
+
+def save_result_dir_mode(mode: str) -> None:
+    _save_pref(_RESULT_DIR_MODE_QS_KEY, str(mode))
+
+
+def load_result_dir_custom() -> str:
+    try:
+        from PySide6.QtCore import QSettings
+        return str(QSettings(_THEME_QS_ORG, _THEME_QS_APP).value(
+            _RESULT_DIR_CUSTOM_QS_KEY, "") or "")
+    except Exception:
+        return ""
+
+
+def save_result_dir_custom(path: str) -> None:
+    _save_pref(_RESULT_DIR_CUSTOM_QS_KEY, str(path or ""))
+
+
 def _apply_performance_prefs() -> None:
     """Apply the persisted Performance preferences to both execution paths:
 
@@ -1456,10 +1719,42 @@ def _apply_performance_prefs() -> None:
     mb = load_minres_budget_s()
     os.environ["PDNSOLVER_MINRES_BUDGET_S"] = str(mb)
 
+    # Copper-sensitivity solver knobs (Settings > Copper sensitivity).
+    sb, sh, tr = (load_sensitivity_batch(), load_sensitivity_share(),
+                  load_sensitivity_trim())
+    os.environ["PDNSOLVER_ADJOINT_BATCH"] = str(sb)
+    os.environ["PDNSOLVER_ADJOINT_SHARE"] = "1" if sh else "0"
+    os.environ["PDNSOLVER_ADJOINT_TRIM"] = "1" if tr else "0"
+
+    # Where a subprocess solve leaves its result (fypa.solve_subprocess).
+    mode = load_result_dir_mode()
+    custom = load_result_dir_custom().strip()
+    os.environ["FYPA_SOLVE_RESULT_DIR"] = (
+        custom if mode == "custom" and custom
+        else ("temp" if mode == "temp" else "app"))
+
     try:
         from pdnsolver import solver as _solver
         _solver.set_mesh_max_workers(mw)
         _solver.set_minres_time_budget(mb)
+        _solver.set_adjoint_options(batch=sb, share=sh, trim=tr)
     except Exception as e:
         logging.getLogger(__name__).debug(
             "Could not apply performance prefs to pdnsolver (%s); ignoring.", e)
+
+
+def load_colour_scheme() -> str:
+    return "blue" if _recent_settings().value("ui/colour_scheme") == "blue" else "original"
+
+
+def save_colour_scheme(value: str) -> None:
+    if value in ("original", "blue"):
+        _save_pref("ui/colour_scheme", value)
+
+
+def view_option(name: str, default=False):
+    return _recent_settings().value("viewer/" + name, default, type=type(default))
+
+
+def save_view_option(name: str, value) -> None:
+    _save_pref("viewer/" + name, value)

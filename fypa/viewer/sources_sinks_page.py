@@ -14,6 +14,9 @@ There is no Apply: every committed change goes straight into the project
 marked in its Issues column; Solve waits until it is fixed. Warnings (a
 load on a rail nothing supplies yet) don't hold anything up. Series
 elements stay on the Bridges tab.
+
+:class:`AddEntryPanel` is the same form for one new row, beside the Topology
+diagram, with Add / Cancel instead of live edits.
 """
 from __future__ import annotations
 
@@ -21,7 +24,7 @@ import dataclasses
 from collections.abc import Callable
 
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -43,6 +46,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QStackedWidget,
     QTabBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -138,6 +142,9 @@ class _Editor(QWidget):
         # Designators already on a directive's net in any role (load, source,
         # regulator): the load picker hides them unless "Show all parts".
         self.used: Callable[[EditorDirective], set[str]] = lambda _d: set()
+        # Designator (upper) -> its net, for the Part list's parts on a net
+        # shorted to the entry's (see _add_bridged_parts).
+        self._bridged_on: dict[str, str] = {}
         t = _T()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 0, 0, 0)
@@ -291,6 +298,40 @@ class _Editor(QWidget):
         self.topo.activated.connect(self._on_topo)
         self.topo_label = QLabel("Topology")
         form.addRow(self.topo_label, self.topo)
+        # A multi-phase switcher: per phase a power stage and an inductor,
+        # as two comma-separated lists in phase order.
+        self.phase_in = QLineEdit()
+        self.phase_in.setPlaceholderText("optional - e.g. U10, U11, U12")
+        self.phase_in.setToolTip(
+            "Multi-phase only: each phase's power stage (DrMOS, or the "
+            "controller itself for integrated FETs), in phase order. Its pins "
+            "on the input net draw that phase's input current, its pins on "
+            "GND carry the returns. With discrete FETs, each phase's "
+            "high-side FET (and its low-side FET below). Leave empty for a "
+            "single-phase regulator.")
+        self.phase_in.editingFinished.connect(self._on_phases)
+        self.phase_in_label = QLabel("Phase stages")
+        form.addRow(self.phase_in_label, self.phase_in)
+        self.phase_out = QLineEdit()
+        self.phase_out.setPlaceholderText("optional - e.g. L10, L11, L12")
+        self.phase_out.setToolTip(
+            "Multi-phase only: each phase's inductor, in the same order. Its "
+            "pins on the output net deliver that phase's share. The phases "
+            "share the output current equally, as the controller's current "
+            "balancing does, under the one output voltage.")
+        self.phase_out.editingFinished.connect(self._on_phases)
+        self.phase_out_label = QLabel("Phase inductors")
+        form.addRow(self.phase_out_label, self.phase_out)
+        self.phase_ret = QLineEdit()
+        self.phase_ret.setPlaceholderText("discrete FETs only - e.g. Q11, Q21")
+        self.phase_ret.setToolTip(
+            "Discrete FETs only: each phase's low-side FET, same order. Its "
+            "pins on GND carry that phase's returns, and Phase stages then "
+            "lists the high-side FETs. Leave empty for DrMOS stages or a "
+            "controller with integrated FETs.")
+        self.phase_ret.editingFinished.connect(self._on_phases)
+        self.phase_ret_label = QLabel("Phase low-side FETs")
+        form.addRow(self.phase_ret_label, self.phase_ret)
         self.min_v = QLineEdit()
         self.min_v.setPlaceholderText("optional - flags the sink if its pins sag below")
         self.min_v.editingFinished.connect(self._on_min_v)
@@ -395,6 +436,9 @@ class _Editor(QWidget):
         self.eff.setText(f"{d.efficiency * 100:g}" if d.efficiency else "")
         with QSignalBlocker(self.topo):
             self.topo.setCurrentText(d.smps_topology or "-")
+        self.phase_in.setText(", ".join(d.phase_in_des or []))
+        self.phase_out.setText(", ".join(d.phase_out_des or []))
+        self.phase_ret.setText(", ".join(d.phase_ret_des or []))
         self.min_v.setText(format_value(d.min_voltage, "voltage")
                            if d.min_voltage is not None else "")
         self.max_v.setText(format_value(d.max_voltage, "voltage")
@@ -409,8 +453,49 @@ class _Editor(QWidget):
         self._filled.setText(
             f"Filled in from the design: {', '.join(filled)}." if filled else "")
 
+    def _add_bridged_parts(self, d, prefer: str) -> None:
+        """After the parts on ``d``'s net, the ones on a net shorted to it
+        (a SERIES element or an auto-bridge), under a separator and in
+        another colour. Picking one moves the entry onto that part's net
+        (:meth:`_on_part`): the solve finds a part's pads by net, and the
+        short carries the current to the rest of the rail."""
+        rows = M.parts_on_bridged_nets(self.view, d.p_net, prefer=prefer)
+        if self.mode == "load" and not self.show_all.isChecked():
+            # The same "likely load, not set up there yet" cut as the main
+            # list, judged on the part's own net.
+            ok: dict[str, set[str]] = {}
+            for _des, _label, on in rows:
+                if on not in ok:
+                    there = dataclasses.replace(d, p_net=on)
+                    ok[on] = M.load_candidates(self.view, on, self.used(there))
+            cur = (d.designator or "").upper()
+            rows = [r for r in rows if r[0].upper() in ok[r[2]] or r[0].upper() == cur]
+        if self.mode == "load":
+            taken: dict[str, set[str]] = {}
+            for _des, _label, on in rows:
+                if on not in taken:
+                    taken[on] = self.taken(dataclasses.replace(d, p_net=on))
+            rows = [(des, label + (", already a sink there"
+                                   if des.upper() in taken[on] else ""), on)
+                    for des, label, on in rows]
+        if not rows:
+            return
+        color = QColor(_T()["accent"])
+        if self.part.count():
+            self.part.insertSeparator(self.part.count())
+        for des, label, on in rows:
+            self.part.addItem(label, des)
+            i = self.part.count() - 1
+            self.part.setItemData(i, color, Qt.ForegroundRole)
+            self.part.setItemData(
+                i, f"{des} has no pin on {d.p_net}, but is on {on}, which is "
+                   f"shorted to it. Picking it moves this entry to {on}.",
+                Qt.ToolTipRole)
+            self._bridged_on[des.upper()] = on
+
     def _fill_parts(self, d) -> None:
         pick = "- pick the part -"
+        self._bridged_on: dict[str, str] = {}
         with QSignalBlocker(self.part):
             self.part.clear()
             if d.p_net:
@@ -427,6 +512,7 @@ class _Editor(QWidget):
                         pick = "- pick the part (no free ICs / connectors: all parts shown) -"
                 for des, label in rows:
                     self.part.addItem(label, des)
+                self._add_bridged_parts(d, prefer)
             if d.designator and self.part.findData(d.designator) < 0:
                 part = self.view.part(d.designator)
                 via = (M.reach_through_series(self.view, part, d.p_net)
@@ -519,7 +605,9 @@ class _Editor(QWidget):
         smps = reg and (d.regulator_type or "") == "SMPS"
         for w in (self.in_net, self.in_net_label, self.in_pins, self.in_pins_label):
             w.setVisible(reg)
-        for w in (self.eff, self.eff_label, self.topo, self.topo_label):
+        for w in (self.eff, self.eff_label, self.topo, self.topo_label,
+                  self.phase_in, self.phase_in_label, self.phase_out,
+                  self.phase_out_label, self.phase_ret, self.phase_ret_label):
             w.setVisible(smps)
         for w in (*self._limit_edits.values(), *self._limit_labels):
             w.setVisible(reg)
@@ -577,9 +665,16 @@ class _Editor(QWidget):
         if (d := self._d()) is None:
             return
         des = self.part.currentData()
-        if des and des != d.designator:
+        on = self._bridged_on.get(des.upper()) if des else None
+        if des and (des != d.designator or on):
             d.designator = des
             d.p_pins = d.in_p_pins = None
+            if on:
+                # A part on a shorted net: the entry goes onto its net.
+                d.p_net = on
+                if d.in_p_net == on:
+                    d.in_p_net = None
+                M.drop_stale_sense(d, self.view)
             # The input net must be one of the new part's nets.
             part = self.view.part(des)
             if d.in_p_net and (part is None or not part.pins_on(d.in_p_net)):
@@ -645,6 +740,19 @@ class _Editor(QWidget):
             d.smps_topology = None if t == "-" else t
             self._edited()
 
+    def _on_phases(self) -> None:
+        if (d := self._d()) is None:
+            return
+        stages = _designator_list(self.phase_in.text())
+        inductors = _designator_list(self.phase_out.text())
+        lows = _designator_list(self.phase_ret.text())
+        if (stages, inductors, lows) == (d.phase_in_des, d.phase_out_des,
+                                         d.phase_ret_des):
+            return
+        d.phase_in_des, d.phase_out_des = stages, inductors
+        d.phase_ret_des = lows
+        self._edited()
+
     def _on_min_v(self) -> None:
         if (d := self._d()) is not None:
             d.min_voltage = parse_value(self.min_v.text())
@@ -664,6 +772,12 @@ class _Editor(QWidget):
         if (d := self._d()) is not None:
             setattr(d, attr, parse_value(self._limit_edits[attr].text()))
             self._edited()
+
+def _designator_list(text: str) -> list[str] | None:
+    """``"U10, U11 U12"`` -> ``["U10", "U11", "U12"]``; ``None`` when empty."""
+    out = [x for x in text.replace(",", " ").split() if x]
+    return out or None
+
 
 # --- the table of entries --------------------------------------------------------
 
@@ -974,10 +1088,27 @@ class _RolePage(QWidget):
                 head.resizeSection(c, need)
 
     def mark_issues(self, issues: dict[str, tuple[str, str]]) -> None:
-        """``issues``: entry id -> (level, text) of its first problem."""
+        """``issues``: entry id -> (level, text) of its first problem.
+
+        Rewrites every row in one pass: one sort and one column fit for the
+        whole table. Row by row (:meth:`update_entry_row`) each row re-sorted
+        and re-measured the whole table, ~10 s for 600 rows on a big board,
+        and this runs every time the tab is shown."""
         self._issues = issues
-        for e in self.mine():
-            self.update_entry_row(e)
+        rows: dict[str, int] = {}
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, 0)
+            if it is not None:
+                rows.setdefault(it.data(Qt.UserRole), r)
+        with QSignalBlocker(self.table):
+            sorting = self.table.isSortingEnabled()
+            self.table.setSortingEnabled(False)
+            for e in self.mine():
+                r = rows.get(e.directive.id, -1)
+                if r >= 0:
+                    self._fill_row(r, e)
+            self.table.setSortingEnabled(sorting)
+        self._fit_columns()
         self._apply_filter()
 
     def _apply_filter(self) -> None:
@@ -1263,9 +1394,19 @@ class SourcesSinksPage(QWidget):
                 return True
         return False
 
+    def select_part(self, designator: str, role: str | None = None) -> bool:
+        """Show the row of part ``designator`` (``role`` first, when it has
+        rows in several roles), FYPA or schematic alike."""
+        want = designator.upper()
+        hits = [e for e in self.entries
+                if (e.directive.designator or "").upper() == want]
+        hits.sort(key=lambda e: e.directive.role != role)
+        return bool(hits) and self.select(hits[0].directive.id)
+
     def add_preset(self, d: EditorDirective) -> None:
-        """Add the new row ``d`` (the Topology tab's click-to-add) and open it,
-        with focus on whatever is still to fill in: the part, else the value."""
+        """Add the new row ``d`` (one carried over from the Topology tab's add
+        panel) and open it, with focus on whatever is still to fill in: the
+        part, else the value."""
         page = self.loads if d.role == "SINK" else self.supplies
         self.tabs.setCurrentWidget(page)
         page.add_entry(M.Entry(directive=d))
@@ -1303,6 +1444,149 @@ class SourcesSinksPage(QWidget):
     def result_directives(self) -> list[EditorDirective]:
         """The FYPA-owned rows' directives (locked schematic rows aside)."""
         return [e.directive for e in self.entries if not e.locked]
+
+
+class AddEntryPanel(QWidget):
+    """One new source, regulator or sink, filled in beside the Topology
+    diagram (its click-to-add): the tab's form for a single row, with
+    **Add** / **Cancel**.
+
+    Unlike the tab nothing is live: the row reaches the project only on
+    Add, which stays off while the row has an error, so a click that is
+    walked away from leaves nothing behind. ``entries`` are the project's
+    rows (:func:`entries_from_directives`); the new one is checked against
+    them, as on the tab (duplicates, a rail nothing supplies)."""
+
+    add_requested = Signal()
+    cancelled = Signal()
+    open_table = Signal()        # carry on with the row on the tab
+
+    def __init__(self, view, entries: list[M.Entry], directive: EditorDirective,
+                 title: str, parent=None) -> None:
+        super().__init__(parent)
+        t = _T()
+        self.view = view
+        self.entry = M.Entry(directive=directive)
+        self.entries: list[M.Entry] = list(entries) + [self.entry]
+        self.issues: list[M.Issue] = []
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 10)
+        lay.setSpacing(8)
+        head = QHBoxLayout()
+        self.title = QLabel(f"<b>{_esc(title)}</b>")
+        self.title.setTextFormat(Qt.RichText)
+        self.title.setWordWrap(True)
+        head.addWidget(self.title, 1)
+        close = QToolButton()
+        close.setText("✕")
+        close.setToolTip("Cancel (Esc)")
+        close.setAutoRaise(True)
+        close.clicked.connect(self.cancelled.emit)
+        head.addWidget(close, 0, Qt.AlignTop)
+        lay.addLayout(head)
+        mode = "load" if directive.role == "SINK" else "supply"
+        self.editor = _Editor(mode, view)
+        self.editor.layout().setContentsMargins(0, 0, 0, 0)
+        if mode == "load":
+            self.editor.taken = self._loads_on_net
+        self.editor.used = self._used_on_net
+        self.editor.changed.connect(self.revalidate)
+        # The form takes a value when its field is left; follow the typing
+        # too, so Add lights up without having to Tab out first.
+        self.editor.value.textEdited.connect(self._on_value_typed)
+        lay.addWidget(_scrolling(self.editor), 1)
+        self.issue_label = QLabel("")
+        self.issue_label.setWordWrap(True)
+        self.issue_label.setTextFormat(Qt.RichText)
+        lay.addWidget(self.issue_label)
+        btns = QHBoxLayout()
+        self.add_btn = QPushButton("Add")
+        self.add_btn.clicked.connect(self._on_add)
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setToolTip("Close without adding anything (Esc)")
+        self.cancel_btn.clicked.connect(self.cancelled.emit)
+        btns.addWidget(self.add_btn)
+        btns.addWidget(self.cancel_btn)
+        btns.addStretch(1)
+        lay.addLayout(btns)
+        link = QLabel(f"<a href='table' style='color:{t['accent']};'>"
+                      "Open in Sources &amp; Sinks</a>")
+        link.setTextFormat(Qt.RichText)
+        link.setToolTip("Carry on with this row on the Sources & Sinks tab, "
+                        "where Duplicate and Split across nets are")
+        link.linkActivated.connect(lambda _href: self.open_table.emit())
+        lay.addWidget(link)
+        esc = QShortcut(QKeySequence(Qt.Key_Escape), self)
+        esc.setContext(Qt.WidgetWithChildrenShortcut)
+        esc.activated.connect(self.cancelled.emit)
+        self.editor.load(self.entry)
+        self.revalidate()
+        self.focus_first()
+
+    def focus_first(self) -> None:
+        """Focus on whatever is still to fill in: the part, else the value."""
+        ed = self.editor
+        (ed.part if not self.entry.directive.designator else ed.value).setFocus()
+
+    def _others(self) -> list[EditorDirective]:
+        return [e.directive for e in self.entries if e is not self.entry]
+
+    def _loads_on_net(self, d: EditorDirective) -> set[str]:
+        """Parts already a load on ``d``'s net (as on the tab)."""
+        if not d.p_net:
+            return set()
+        return {o.designator.upper() for o in self._others()
+                if o.role == "SINK" and o.p_net == d.p_net and o.designator}
+
+    def _used_on_net(self, d: EditorDirective) -> set[str]:
+        """Parts already on ``d``'s net in any role (as on the tab)."""
+        net = d.p_net
+        if not net:
+            return set()
+        return {o.designator.upper() for o in self._others()
+                if o.designator
+                and (o.p_net == net or (o.role == "REGULATOR" and o.in_p_net == net))}
+
+    @property
+    def directive(self) -> EditorDirective:
+        return self.entry.directive
+
+    def errors(self) -> list[str]:
+        return [i.text for i in self.issues if i.level == "error"]
+
+    def revalidate(self) -> list[M.Issue]:
+        """Check the new row; Add waits until it has no error."""
+        mine = self.entry.directive.id
+        self.issues = [i for i in M.validate(self.entries, self.view)
+                       if i.entry_id == mine]
+        t = _T()
+        lines = [f"<span style='color:{t['err' if i.level == 'error' else 'warn']};'>"
+                 f"{'✖' if i.level == 'error' else '⚠'} {_esc(i.text)}</span>"
+                 for i in self.issues]
+        self.issue_label.setText("<br>".join(lines))
+        self.issue_label.setVisible(bool(lines))
+        ok = not self.errors()
+        self.add_btn.setEnabled(ok)
+        self.add_btn.setToolTip(
+            "Add it to the setup; Solve then updates the results" if ok
+            else "Fix the row first: " + "; ".join(self.errors()))
+        return self.issues
+
+    def _on_value_typed(self, text: str) -> None:
+        d = self.entry.directive
+        v = parse_value(text)
+        if self.editor.mode == "supply":
+            d.voltage = v
+        else:
+            d.current = v
+        self.revalidate()
+
+    def _on_add(self) -> None:
+        # A field still being typed in commits on focus-out, which the
+        # button click has already caused; check again before handing over.
+        self.revalidate()
+        if not self.errors():
+            self.add_requested.emit()
 
 
 def _short_issue(text: str) -> str:

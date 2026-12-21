@@ -11,7 +11,9 @@ blocks (:func:`apply_to_topology`).
 
 Setup problems only: results that miss a limit (a load below its minimum
 voltage, a via over its current limit) stay with the tabs that show them and
-with the design report.
+with the design report. The one result listed is a solve that did not
+converge (:func:`solve_unreliable_message`): that is a setup problem showing
+through, and nothing else on screen says the numbers are meaningless.
 
 The parts and nets are read back out of the message text, by looking for the
 designators and net names the design is known to have. That works on any
@@ -22,6 +24,7 @@ No Qt here: the report and the tests can use it without a display.
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 
@@ -31,13 +34,47 @@ NOTE = "note"
 
 _SEVERITY_ORDER = {ERROR: 0, WARNING: 1, NOTE: 2}
 
-# Annotation warnings that only say what FYPA worked out by itself. Listed
-# under Notes: nothing is wrong and there is nothing to do. A board with many
-# channels carries hundreds of them.
-_NOTE_PATTERNS = re.compile(
-    r"resolved local net|expanding to \d+ multi-channel|auto-bridged as "
-    r"SERIES|auto-inferred|ignoring pin\(s\)|^.*: Vin=.* was inferred",
-    re.IGNORECASE)
+# The annotation warnings, sorted into kinds by what they say: (pattern,
+# kind, label for the panel's Issue column, severity). First match wins, so
+# a Net Tie that could not be bridged is "Bridge not made", not "Net Tie".
+#
+# Notes are what FYPA worked out by itself - a 0 Ω link or Net Tie it
+# bridged, a low-value resistor it modelled, a local net it matched. Nothing
+# is wrong and there is nothing to do; the Bridges tab lists every bridge
+# for review. A board with many channels carries hundreds of them.
+_ANNOTATION_KINDS: tuple[tuple[re.Pattern, str, str, str], ...] = tuple(
+    (re.compile(p, re.IGNORECASE), kind, label, sev)
+    for p, kind, label, sev in (
+        # Copper that may really be joined, left open at DC: worth a look.
+        (r"skipped auto-bridge|cannot auto-bridge|\(auto-bridge skipped\)"
+         r"|\(auto-SERIES skipped\)|auto-SERIES limit but not modelled"
+         r"|would short .* left open at DC",
+         "bridge-not-made", "Bridge not made", WARNING),
+        (r"auto-(?:bridge|SERIES) disabled by the user",
+         "bridge-disabled", "Bridge disabled", NOTE),
+        (r"^NetTie on .*: auto-bridged ", "auto-net-tie", "Net Tie", NOTE),
+        (r"^0R link on .*: auto-bridged ", "auto-0r-link", "0R link", NOTE),
+        (r": auto-modelled as SERIES ", "auto-low-ohm", "Low-Ω series", NOTE),
+        (r"auto-bridged ", "auto-bridge", "Auto-bridge", NOTE),
+        (r"resolved local net", "local-net", "Local net", NOTE),
+        (r"expanding to \d+ multi-channel", "multi-channel", "Multi-channel",
+         NOTE),
+        (r"auto-inferred", "nets-inferred", "Nets inferred", NOTE),
+        (r"ignoring pin\(s\)", "pins-ignored", "Pins ignored", NOTE),
+        (r"^.*: Vin=.* was inferred", "vin-inferred", "Vin inferred", NOTE),
+        # Anything else said about an auto-bridged part: it did not resolve
+        # cleanly, so it stays a warning, under the part's kind.
+        (r"^NetTie on ", "net-tie", "Net Tie", WARNING),
+        (r"^0R link on ", "0r-link", "0R link", WARNING),
+    ))
+
+
+def classify_annotation_warning(text: str) -> tuple[str, str, str]:
+    """``(kind, label, severity)`` of one annotation warning."""
+    for pattern, kind, label, severity in _ANNOTATION_KINDS:
+        if pattern.search(text):
+            return kind, label, severity
+    return "annotation-warning", "Setup warning", WARNING
 
 
 @dataclass(frozen=True)
@@ -190,11 +227,6 @@ def collect_design_issues(metadata: dict | None, *,
             kicad_no_schematic_summary(str(metadata.get("prjpcb_path") or "")))
     fix_where = {KICAD: "in KiCad", GERBER: "in the design and export the "
                  "Gerbers again"}.get(kind_now, "in Altium")
-    if kind_now == KICAD:
-        add(NOTE, "kicad-beta", "KiCad import (beta)",
-            "This design was read from KiCad files, which FYPA supports in "
-            "beta. Check the copper on the Board tab against KiCad - zones "
-            "must be filled before saving - and report anything that differs.")
 
     failures = [mf for mf in metadata.get("mesh_failures") or []
                 if isinstance(mf, dict)]
@@ -223,6 +255,10 @@ def collect_design_issues(metadata: dict | None, *,
         add(ERROR, "copper-break", "Disconnected copper", msg)
     for msg in metadata.get("open_loop_rails") or []:
         add(WARNING, "rail-not-solved", "Rail not solved", msg)
+    unreliable = solve_unreliable_message(metadata.get("solver_stats"))
+    if unreliable:
+        add(unreliable[0], "solve-unreliable", "Solve unreliable",
+            unreliable[1])
 
     held = [str(m) for m in metadata.get("setup_held") or [] if m]
     if held:
@@ -232,7 +268,7 @@ def collect_design_issues(metadata: dict | None, *,
             "applied, because the design changed and "
             f"{'it' if n == 1 else 'they'} could not be matched to a part: "
             + "; ".join(held) + ". A load left out makes the results look "
-            "better than they are. Review with Help > Review saved setup.")
+            "better than they are. Review with Design > Review saved setup.")
 
     bridge_sev = WARNING if bridges_as_warnings else NOTE
     for msg in metadata.get("unannotated_bridges") or []:
@@ -243,13 +279,61 @@ def collect_design_issues(metadata: dict | None, *,
         text = str(msg or "").strip()
         if any(text == i.message for i in out):
             continue
-        if _NOTE_PATTERNS.search(text):
-            add(NOTE, "annotation-note", "Setup note", text)
-        else:
-            add(WARNING, "annotation-warning", "Setup warning", text)
+        kind, label, severity = classify_annotation_warning(text)
+        add(severity, kind, label, text)
 
     out.sort(key=lambda i: _SEVERITY_ORDER.get(i.severity, 9))
     return out
+
+
+# When the linear solve is not trusted - the thresholds the Properties tab
+# colours by and the design report (fypa.report.checks) fails on.
+RESIDUAL_WARN = 1e-3
+RESIDUAL_ERROR = 1.0
+GROUND_CURRENT_WARN_A = 1e-3
+GROUND_CURRENT_ERROR_A = 0.1
+
+
+def solve_unreliable_message(stats) -> tuple[str, str] | None:
+    """``(severity, message)`` when the solve's own diagnostics say its
+    voltages cannot be trusted, else ``None``.
+
+    A high residual means the equations had no consistent answer - usually
+    a current loop that cannot close - and the solver returned its best
+    effort, which can offset a whole rail by megavolts. A large ground-node
+    current means the reference node is soaking up current a loop should
+    have carried. Either way the heat map looks like a result."""
+    if not isinstance(stats, dict):
+        return None
+
+    def num(key):
+        v = stats.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        return float(v) if math.isfinite(v) else None
+
+    res = num("residual_norm")
+    gnd = num("ground_node_current_A")
+    bad_res = res is not None and res > RESIDUAL_WARN
+    bad_gnd = gnd is not None and abs(gnd) > GROUND_CURRENT_WARN_A
+    if not (bad_res or bad_gnd):
+        return None
+    severe = ((res is not None and res > RESIDUAL_ERROR)
+              or (gnd is not None and abs(gnd) > GROUND_CURRENT_ERROR_A))
+    found = []
+    if bad_res:
+        found.append(f"the solver residual is {res:.3g} (should be about 0)")
+    if bad_gnd:
+        found.append(f"{gnd:.3g} A flows into the ground reference (should "
+                     "be about 0)")
+    msg = ("The solve did not converge cleanly: " + " and ".join(found)
+           + ". The voltages shown are not reliable - a whole rail can be "
+           "offset, even by megavolts. Usually a current loop does not "
+           "close: a source or sink with an ideal return (no ground net) "
+           "whose partners return through GND, or copper joined only "
+           "through a lumped part. The Messages tab lists the copper the "
+           "solver could not settle.")
+    return (ERROR if severe else WARNING), msg
 
 
 def count_by_severity(issues) -> dict[str, int]:
@@ -352,6 +436,7 @@ def apply_to_topology(model, issues, directives) -> int:
 
 __all__ = [
     "ERROR", "WARNING", "NOTE", "DesignIssue", "apply_to_topology",
-    "collect_design_issues", "count_by_severity", "issues_by_designator",
+    "classify_annotation_warning", "collect_design_issues",
+    "count_by_severity", "issues_by_designator",
     "known_designators", "known_nets", "summary_text",
 ]

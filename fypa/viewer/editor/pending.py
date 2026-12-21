@@ -125,7 +125,7 @@ class _PendingRailsMixin:
             has_subnets = len(members) > 1
             eye = EyeButton(visible=False)
             eye.setEnabled(False)
-            eye.setToolTip("Unsolved rail - press Solve to compute it.")
+            eye.setToolTip("Unsolved rail - press Run to compute it.")
             expand_btn = None
             expanded = bool(self._pending_rail_expanded.get(name, False))
             if has_subnets:
@@ -220,7 +220,7 @@ class _PendingRailsMixin:
             self._mark_project_dirty()
         return out
 
-    def _on_resolve_clicked(self) -> None:
+    def _on_resolve_clicked(self, force: bool = False) -> None:
         """Re-run the solver with the current editor directives + Settings-tab
         edits applied, reusing the in-memory design info (no cache read, no
         Altium re-extraction). Falls back to the design-info cache only when
@@ -229,18 +229,19 @@ class _PendingRailsMixin:
 
         Solve is also reachable when only the Settings tab is dirty (no
         editor directives) - in that case the editor-directive list is
-        simply empty and the solve runs with the new parameters."""
-        if not self._resolve_button_enabled():
+        simply empty and the solve runs with the new parameters.
+
+        *force*: a Ctrl+click on the Run button while it is grey - solve
+        anyway. The window's own checks (a rail to solve, setup rows without
+        errors) are skipped: if one of them is wrong it must not stop a
+        solve, and if it is right the solver says why it can't run."""
+        forced = bool(force)
+        if not forced and not self._resolve_button_enabled():
             refuse = getattr(self, "_sources_sinks_solve_refusal", None)
             if refuse is not None and refuse():
                 return
             if not self._has_solveable_directives():
-                QMessageBox.information(
-                    self, "Nothing to solve",
-                    "The design has no closed PDN rail to solve: it needs a "
-                    "<b>SOURCE</b> and a <b>SINK</b> on the same rail.\n\n"
-                    "Switch on Edit to place them, then press Solve.",
-                )
+                self._show_nothing_to_solve()
                 return
             QMessageBox.information(
                 self, "Solve is up to date",
@@ -277,7 +278,8 @@ class _PendingRailsMixin:
             return
         new_settings.apply_to_modules()
         try_solve_cache_first = (
-            self._awaiting_first_solve
+            not forced
+            and self._awaiting_first_solve
             and not self._project_dirty
             and not self._settings_dirty
         )
@@ -292,6 +294,10 @@ class _PendingRailsMixin:
         else:
             dialog_title = "Solving with editor changes"
             dialog_text = RESOLVE_DIALOG_TEXT
+            if forced and not self._resolve_button_enabled():
+                dialog_title = "Solving again"
+                dialog_text = ("Solving again with the current setup…\n"
+                               "Reusing the cached design info (no re-extraction).")
             # ~3.20x Qt's auto-sized width: the standard solve dialog's 1.44x,
             # widened for the longer editor-changes message and then another
             # 15% on top of that (1.44 * 1.93 * 1.15 ≈ 3.199).
@@ -303,8 +309,9 @@ class _PendingRailsMixin:
         )
         # Enabled only because the Bridges tab changed which nets exist, with
         # no rail to solve yet: rebuild the design (nets, merges, Bridges
-        # rows) without solving, instead of failing on "not solveable".
-        load_only = not self._has_solveable_directives()
+        # rows) without solving, instead of failing on "not solveable". A
+        # forced run solves: the user asked for the solver's own answer.
+        load_only = not forced and not self._has_solveable_directives()
         if load_only:
             dialog_title = "Rebuilding design"
             dialog_text = ("Rebuilding the design with your Bridges changes…\n"
@@ -327,6 +334,26 @@ class _PendingRailsMixin:
             dialog_text=dialog_text,
             dialog_width_scale=dialog_width_scale,
         )
+
+    def _show_nothing_to_solve(self) -> None:
+        """Refuse a Run with nothing to solve, saying why."""
+        import html
+
+        reasons = list(self._run_blockers() or [])
+        if reasons:
+            items = "".join(f"<li>{html.escape(r)}</li>" for r in reasons)
+            body = (f"<p>Nothing on this design can be solved yet:</p>"
+                    f"<ul>{items}</ul>")
+        else:
+            body = ("<p>The design has no closed PDN rail to solve: it needs "
+                    "a <b>SOURCE</b> and a <b>SINK</b> on the same rail. "
+                    "Switch on Edit to place them, then press Run.</p>")
+        box = QMessageBox(QMessageBox.Information, "Nothing to solve", "",
+                          QMessageBox.Ok, self)
+        box.setTextFormat(Qt.RichText)
+        box.setText(body + "<p>Ctrl+click <b>Run</b> to run the solver "
+                    "anyway.</p>")
+        box.exec()
 
     def _solve_setup_or_none(self) -> tuple[list, list] | None:
         """``(editor directives, copper names)`` to solve with, or ``None``
@@ -366,14 +393,14 @@ class _PendingRailsMixin:
                     "To fix this:\n"
                     "  • Click the copper in editor mode and use the "
                     "<b>Unnamed copper</b> form on the right to give it a "
-                    "name here, then click Apply and Solve again."
+                    "name here, then click Apply and Run again."
                 )
             else:
                 fix_text = (
                     "Fix this one of two ways:\n"
                     "  • Click the copper in editor mode and use the "
                     "<b>Unnamed copper</b> form on the right to give it a "
-                    "name here, then click Apply and Solve again.\n"
+                    "name here, then click Apply and Run again.\n"
                     "  • Or name the net in Altium and re-import the design "
                     "before solving."
                 )
@@ -413,6 +440,11 @@ class _PendingRailsMixin:
             # What-If punch tool armed: the click adds / removes a via.
             self._whatif_punch_click(_world_x, _world_y)
             return
+        canvas = getattr(self,"_canvas",None)
+        if canvas and not canvas.results.isHidden() and not self.view_3d_box.isChecked():
+            marker = self._pick_hovered_marker(_world_x,_world_y)
+            if marker:
+                canvas.results.select_marker(marker)
         hit = self._primitive_at_point(_world_x, _world_y)
         if hit is not None:
             self._select_copper_primitive(hit)

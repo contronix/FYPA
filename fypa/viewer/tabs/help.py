@@ -54,13 +54,45 @@ _HELP_SECTIONS: tuple[tuple[str, str], ...] = (
   <tr><td><kbd>H</kbd></td><td>Cycle <i>colour scheme</i> forward (Viridis &rarr; Blue&nbsp;&rarr;&nbsp;Red &rarr; &hellip;)</td></tr>
   <tr><td><kbd>Shift</kbd>+<kbd>H</kbd></td><td>Cycle <i>colour scheme</i> backward</td></tr>
   <tr><td><kbd>B</kbd></td><td>Collapse / expand the side panel</td></tr>
-  <tr><td><kbd>F5</kbd></td><td><i>Solve</i> - the green button at the right-hand end of the tab row, on every tab</td></tr>
+  <tr><td><kbd>F5</kbd></td><td><i>Run</i> - the green button at the right-hand end of the tab row, on every tab</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>R</kbd></td><td><i>Reload Design</i> - read the Altium or KiCad design from disk again and solve</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>K</kbd></td><td><i>Import KiCad Design (beta)</i> - <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>K</kbd> for a clean import</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>O</kbd></td><td><i>Open Design</i> - an Altium or KiCad design or a <code>.fypa</code> project; <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> for a clean open</td></tr>
   <tr><td><kbd>Shift</kbd>+<kbd>B</kbd></td><td>Collapse / expand the right-hand editor panel (editor mode)</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td><i>Find</i> a part by designator or part number, or a pad (<i>U1-1</i>) - see below</td></tr>
+  <tr><td><kbd>F3</kbd> / <kbd>Shift</kbd>+<kbd>F3</kbd></td><td>Next / previous Find match</td></tr>
 </table>
+<p><b>Find a part or pad</b> (<kbd>Ctrl</kbd>+<kbd>F</kbd>, or View &gt; Find
+part or pad&hellip;; on the Board tab, in editor mode or out of it): type a
+designator or a part number in the bar that opens above the board and press
+<kbd>Enter</kbd>. Nothing happens while you type; the bar says how many match. In editor
+mode the part found is selected exactly as if you had clicked it (its form
+opens and the copper on its nets lights up); a part on a side whose
+Components overlay is hidden is selected too, and a note says how to show it.
+Outside editor mode the yellow ring marks it. <kbd>Enter</kbd> again (or
+<kbd>F3</kbd>, or the down arrow) goes to the next match and
+<kbd>Shift</kbd>+<kbd>Enter</kbd> (<kbd>Shift</kbd>+<kbd>F3</kbd>, the up
+arrow) to the one before; a designator that is exactly what you typed comes
+first, so <i>R1</i> lands on R1 before R10. Letter case does not matter.
+<b>*</b> stands for any run of characters and <b>?</b> for any one, and then
+the whole designator or part number has to match (<i>U1*</i>); commas separate
+several (<i>R1, R5, C3</i>). Part numbers are read by the names set in
+Settings, as for the Capacitors tab.</p>
+<p>A <b>pad</b> is its part, a dash and the pad name: <i>U1-1</i>, as the pad
+form shows it; <i>U1.1</i> works too. Only a real designator counts before the
+dash or dot, so on a design whose parts are named <i>R63.4</i>, typing
+<i>R63.4</i> finds that part, not pad 4 of an R63 that isn't there. A pad name
+you have begun finds every pad it starts (<i>U1-A</i>: A1, A2&hellip;),
+<i>U1-*</i> finds them all, and a plain <i>U1</i> finds only the part. The pad
+found is selected as a click on it would be (its copper form opens) and the
+yellow ring marks it; pads of one part that share a name, such as a split
+thermal pad, are one match, outlined together. If a part and a pad read the
+same (a part <i>J1-A</i> and pad A of <i>J1</i>), both are listed, the part
+first.</p>
+<p><i>Zoom to</i> also frames the part or pad; it is remembered, and greyed
+in 3D, where Find selects without moving the camera. <kbd>Esc</kbd> closes the
+bar and leaves the selection as it is.</p>
 <p class='muted'>Shortcuts are window-scoped - they fire when the viewer
-window has focus but defer to text inputs (e.g. the Min/Max boxes)
+window has focus but defer to text inputs (e.g. the Find bar)
 when one of those has focus. The editor-mode keys
 (<kbd>E</kbd>, <kbd>S</kbd>, <kbd>L</kbd>, <kbd>Delete</kbd>, undo / redo)
 are listed under <i>Editor mode</i> below.</p>
@@ -68,27 +100,36 @@ are listed under <i>Editor mode</i> below.</p>
 <h3>Mouse controls</h3>
 <table>
   <tr><th>Gesture</th><th>Action</th></tr>
-  <tr><td>Right-button drag</td><td>Pan the view</td></tr>
-  <tr><td>Mouse wheel</td><td>Zoom in / out (around cursor in 2D, dolly camera in 3D)</td></tr>
-  <tr><td>Middle-button drag &uarr;/&darr;</td><td>Exponential zoom - drag up = zoom in, down = zoom out</td></tr>
+  <tr><td>Right-button drag</td><td>Pan the view - the point you grab stays under the cursor (in 2D it stops before the board leaves it)</td></tr>
+  <tr><td>Mouse wheel</td><td>Zoom in / out around the cursor</td></tr>
+  <tr><td>Middle-button drag &uarr;/&darr;</td><td>Exponential zoom around the press point - drag up = zoom in, down = zoom out</td></tr>
   <tr><td>Left click</td><td>Clear the yellow jump highlight (from a Vias/Nodes-tab Go)</td></tr>
 </table>
 
-<h3>Voltage / Voltage Drop mode only <span class='muted'>(2D only)</span></h3>
+<h3>Shift measure <span class='muted'>(2D only, outside editor mode)</span></h3>
 <table>
   <tr><th>Gesture</th><th>Action</th></tr>
-  <tr><td>Hold <kbd>Shift</kbd></td><td>Anchor a voltage probe at the cursor and draw a thin white
-    line from there to the live mouse position. The probe bar gains a
-    <code>Difference = X V</code> readout - the live cursor's voltage
-    minus the anchor's. Press only takes effect when the cursor is
-    over copper that has a voltage value; release <kbd>Shift</kbd> to
-    clear the line.</td></tr>
+  <tr><td>Hold <kbd>Shift</kbd></td><td>Anchor a thin white line at the cursor, drawn to the live
+    mouse position. While Shift is held the probe bar adds the cursor's
+    offset from there (<code>dx</code>, <code>dy</code>) and, in Voltage or
+    Voltage Drop mode, the difference (<code>Δ</code>) of the cursor's
+    voltage from the voltage there. Release <kbd>Shift</kbd> to clear
+    it.</td></tr>
+  <tr><td>Hold <kbd>Shift</kbd>+<kbd>Ctrl</kbd></td><td>Draw a <b>current cut</b>: release
+    to leave the line on the board, labelled with the current crossing it on
+    each visible layer, per net. The arrow at its middle is the positive
+    direction. Only layers and rails on screen count. Draw it across the
+    whole branch, both ends in a gap: an end on copper lets current flow
+    round it, so that net is marked <i>partial</i>. Across a branch the
+    figure is the current its loads draw (the solver's own conductances, so
+    two 1 A branches read exactly 2 A).</td></tr>
+  <tr><td><kbd>Shift</kbd>+<kbd>C</kbd></td><td>Clear every current cut</td></tr>
 </table>
 
 <h3>3D mode only</h3>
 <table>
   <tr><th>Gesture</th><th>Action</th></tr>
-  <tr><td><kbd>Shift</kbd> + right-button drag</td><td>Rotate (orbit the camera around the board centre)</td></tr>
+  <tr><td><kbd>Shift</kbd> + right-button drag</td><td>Rotate around the point under the cursor, which stays where it is on screen</td></tr>
 </table>
 
 <h3>Editor mode <span class='muted'>(2D only)</span></h3>
@@ -103,7 +144,7 @@ are listed under <i>Editor mode</i> below.</p>
       press <kbd>L</kbd> again or <kbd>Esc</kbd> to cancel.</td></tr>
   <tr><td>Left click</td><td>Select the component, marker or copper under the cursor</td></tr>
   <tr><td>Left drag on a marker</td><td>Move that free marker (constrained to copper)</td></tr>
-  <tr><td>Left drag on empty board</td><td>Rubber-band select every PDN marker <i>fully</i> inside the box. Copper and roleless parts are never selected.</td></tr>
+  <tr><td>Left drag on empty board</td><td>Rubber-band select. Drag <b>upward</b> (start below where you finish) to take every PDN marker <i>fully</i> inside the box; drag <b>downward</b> (start above where you finish) to take every marker the box touches. Copper and roleless parts are never selected.</td></tr>
   <tr><td><kbd>Shift</kbd> + drag / click</td><td>Add to the selection</td></tr>
   <tr><td><kbd>Ctrl</kbd> + drag / click</td><td>Remove from the selection</td></tr>
   <tr><td><kbd>Delete</kbd> / <kbd>Backspace</kbd></td><td>Remove the selected marker(s)</td></tr>
@@ -140,8 +181,8 @@ no one set of properties applies across roles.</p>
     + <code>3V3_SW</code> if a series resistor / inductor links them).
     Use the <i>All Rails</i> row to toggle every rail at once.
     Right-click a rail for <i>Global Focus on</i> it.</li>
-  <li><b>Global Focus</b> - the gold eye on the menu bar, above the Nodes
-    tab. Pick a rail and every tab shows only that rail: the Board draws
+  <li><b>Global Focus</b> - the gold eye on the menu bar, just left of
+    the DC / AC + DC button. Pick a rail and every tab shows only that rail: the Board draws
     only its copper, vias and markers, and Nodes, Vias, Bridges, Fixes,
     Capacitors, Impedance, Topology, Properties and the What-If comparison
     list only its rows. The per-tab rail pickers are hidden and the tab
@@ -169,7 +210,7 @@ no one set of properties applies across roles.</p>
     from the design as read; click the chip, or <b>File &gt; Reload
     Design</b> (<kbd>Ctrl+R</kbd>), to read the project again and solve
     with the same setup. Altium and KiCad designs only.</li>
-  <li><b>Board only</b> - <i>File &gt; Import Altium Design</i> also takes a
+  <li><b>Board only</b> - <i>File &gt; Open Design</i> also takes a
     lone <code>.PcbDoc</code> for when you don't have the project. It has no
     schematic, so schematic <code>PDN_*</code> parameters, assembly variants
     and schematic part values are not read; FYPA offers the board's
@@ -282,9 +323,11 @@ no one set of properties applies across roles.</p>
   <li><b>Arrow spacing (px)</b> - pixels between adjacent
     arrows on screen. Smaller = denser arrows.</li>
   <li><b>Colour scale</b> - the gradient strip is overlaid on the
-    viewer's bottom-left corner (with value ticks); drag its Min / Max
-    handles, type exact values in the side-panel boxes, or click the
-    <b>&#8634;</b> reset button to restore the data range.</li>
+    viewer's bottom-left corner (with value ticks); drag its end handles
+    to narrow the range, or double-click a handle to type its value: the
+    Min stays at or above the bottom of the scale and below the Max, the
+    Max above the Min and at or below the top. Drag a handle back to its
+    end to restore the full data range.</li>
 </ul>
 """),
     ("Sources & Sinks", """
@@ -297,11 +340,12 @@ the design. Click a column header to sort, or its funnel to filter;
 click a row's Voltage / Current cell to type the value straight in.</p>
 <p><b>Changes apply as you make them</b> - there is no Apply. A row with an
 error (no net, no part, no value&hellip;) stays, marked <b>&#10006;</b> in its
-Issues column and listed in the Design issues panel, and Solve waits until
+Issues column and listed in the Design issues panel, and Run waits until
 they are fixed. <b>Undo</b> / <b>Redo</b>
 (<kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd>) step through
-this tab's changes; an edit made elsewhere (Board, Topology, Auto setup)
-starts a fresh history.</p>
+this tab's changes and the rows added from the Topology tab's add panel;
+any other edit made elsewhere (Board, the Topology part sidebar, Auto
+setup) starts a fresh history.</p>
 <p>Schematic directives show locked (&#128274;); <b>Override</b> copies one
 into an editable FYPA row that replaces it on the next solve, and
 <b>Remove</b> on that row brings the schematic one back. Free markers
@@ -315,16 +359,28 @@ sources and sinks on the Board instead.</p>
 """),
     ("Properties", """
 <p>Everything that defines this design's solve. <b>Left - Base
-properties:</b> what the real board is - physics (temperature, copper
-resistivity, via plating, electro-thermal), conductive via fill and
-per-layer copper thickness and resistivity, with mesh accuracy and the
-capacitor loop-inductance knobs under a collapsed <b>Advanced</b> section.
-Edited fields are outlined; <b>Re-run Solver</b> (or Solve) replaces the
-base result with one solved from the new values. To try alternatives
-without changing the base, use What-Ifs. <b>Right:</b> a read-only
+properties</b>, in two sections. <b>Board:</b> what the real board is -
+assembly variant, copper and via plating, thermal (board temperature, heat
+transfer coefficient), conductive via fill and per-layer copper thickness
+and resistivity. <b>Analysis:</b> how FYPA solves this design - solve
+quality, model options (coupling, adaptive SMPS gain), the electro-thermal
+solve and a collapsed <b>Mesh settings</b> section. A design you open
+starts its Analysis values from Settings &gt; Solver &gt; Defaults for new
+designs, then keeps its own. Edited fields are outlined; <b>Re-run
+Solver</b> (or Run) replaces the base result with one solved from the new
+values. To try alternatives without changing the base, use What-Ifs. The
+capacitor loop-inductance settings are on the Capacitors tab.
+<b>Right:</b> a read-only
 report of what the solver was given: extracted records, stackup, physics
 constants, parsed PDN_* directives (collapsible), active nets, solver
 diagnostics, warnings / errors.</p>
+<p><b>Solve quality</b> defaults to <b>Standard</b> (0.6 mm, with manual
+mesh settings under Mesh settings). <b>Accurate</b> uses a finer 0.3 mm mesh.
+<b>Draft</b> is approximate. It coarsens planes and traces, which can
+change drops, losses and via currents. Its hotspots are indicative only.
+Check critical results in Accurate. Peak current density depends on the
+mesh in every mode. The title bar marks a displayed Draft result until
+you solve again or open another solution.</p>
 <p><b>Assembly variant</b> (under the PcbDoc path) picks which build to
 analyse (Altium variants, or KiCad 10 design variants). <i>Altium
 default</i> uses the variant last selected in Altium; a KiCad design has no
@@ -347,14 +403,17 @@ Each part has its own ground symbol.</p>
 or regulator uses.</p>
 <p>Click a component box to open its PDN properties in the sidebar (the
 same form as the Board's editor panel); its &#8982; icon jumps to it on
-the Board. Click an amber or grey tag to add a source, regulator or sink
-on that rail. <b>Auto setup&hellip;</b> proposes a whole setup from the
+the Board, and <b>Show on Sources &amp; Sinks</b> in the sidebar opens its
+row in that tab's table. Click an amber or grey tag, or a <b>+ SINK</b> handle, to add a
+source, regulator or sink on that rail: a panel on the right takes the
+part and value, and <b>Add</b> puts it in the setup (<b>Esc</b> cancels;
+Undo on the Sources &amp; Sinks tab takes it back). <b>Auto setup&hellip;</b> proposes a whole setup from the
 design and, optionally, a folder of datasheets, for you to review and apply.
 To add and edit them by hand as a table, use the <b>Sources &amp;
 Sinks</b> tab.
 <b>What-If</b> (or <b>W</b>) shows the What-If panel on the right, in place of
 the part sidebar - open / closed is kept separately from the Board's.
-<b>Solve</b>, at the right-hand end of the tab row (or <kbd>F5</kbd>),
+<b>Run</b>, at the right-hand end of the tab row (or <kbd>F5</kbd>),
 runs the solver again with your changes.</p>
 
 <h3>Keyboard shortcuts</h3>
@@ -369,12 +428,10 @@ runs the solver again with your changes.</p>
 <h3>Mouse controls</h3>
 <table>
   <tr><th>Gesture</th><th>Action</th></tr>
-  <tr><td>Mouse wheel</td><td>Scroll vertically</td></tr>
-  <tr><td><kbd>Shift</kbd> + mouse wheel</td><td>Scroll horizontally</td></tr>
-  <tr><td><kbd>Ctrl</kbd> + mouse wheel</td><td>Zoom in / out around the cursor</td></tr>
+  <tr><td>Right-button drag</td><td>Pan the view (stops before the diagram leaves it)</td></tr>
+  <tr><td>Mouse wheel</td><td>Zoom in / out around the cursor</td></tr>
+  <tr><td>Middle-button drag &uarr;/&darr;</td><td>Exponential zoom - drag up = zoom in, down = zoom out</td></tr>
   <tr><td><b>+</b> / <b>&minus;</b> / <b>Fit</b> toolbar buttons</td><td>Zoom in, zoom out, fit</td></tr>
-  <tr><td>Middle-button drag</td><td>Pan</td></tr>
-  <tr><td><kbd>Space</kbd> + left-button drag</td><td>Pan</td></tr>
   <tr><td>Hover</td><td>Tooltip with port / component values</td></tr>
   <tr><td>Left click on a box</td><td>Open its PDN properties in the sidebar</td></tr>
   <tr><td>Left click on a box's &#8982; icon</td><td>Jump to that component on the Board</td></tr>
@@ -538,10 +595,13 @@ filterable by level. <b>Clear</b> empties the list without touching
 <code>fypa.log</code>.</p>
 """),
     ("Settings", """
-<p>Application preferences - how FYPA looks and behaves: appearance,
-display options, general behaviour, performance and experimental options.
-They persist across launches and never change a solve result. The design's
-base properties are on the Properties tab.</p>
+<p>Application preferences, saved on this computer: appearance, display
+options, general behaviour and the <b>Solver</b> page - defaults for new
+designs (solve quality, electro-thermal, adaptive SMPS gain), Run and
+copper sensitivity, performance and GPU, and experimental options. The
+defaults apply to designs you open later; they never change a result
+already on screen. An open design's own inputs are on the Properties
+tab.</p>
 """),
     ("What-Ifs", """
 <p>Try a change and see whether it helps or hurts, without losing the
@@ -592,6 +652,23 @@ the result is missing or out of date). A what-if that adds vias can't be
 made the base: they aren't on the board.</li>
 <li>What-ifs and their results are saved with the project (.fypa).</li>
 </ul>
+"""),
+    ("Heat for FYTA", """
+<p><b>File &gt; Export &gt; Heat for FYTA…</b> saves the solved run's heat
+as a <code>.fyheat</code> file for FYTA, the thermal analyser, which reads
+it with <b>File &gt; Import FYPA Results…</b>. Tick either or both:</p>
+<ul>
+<li><b>Part power</b>: each part's supply rails as solved. A load gives
+the voltage across its pins and its current; a regulator its input and its
+output, so FYTA books the difference, its loss; a series part or diode its
+loss. FYTA shows them for review before applying them.</li>
+<li><b>Copper heating</b>: the I&sup2;R heat in every copper triangle and
+via, which FYTA adds to the board on top of the parts' power. It needs a
+solved run.</li>
+</ul>
+<p>The file is for the base design, not a what-if. The external switch FETs
+and freewheel diodes of a regulator have no figure of their own: their loss
+is in the regulator's.</p>
 """),
 )
 

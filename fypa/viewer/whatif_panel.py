@@ -906,7 +906,8 @@ class _WhatIfMixin:
         if banner is None or gl is None or not banner.isVisible():
             return
         banner.adjustSize()
-        banner.move(max(8, (gl.width() - banner.width()) // 2), 8)
+        banner.move(max(54, (gl.width() - banner.width()) // 2),
+                    54 if getattr(self, "_canvas", None) else 8)
         banner.raise_()
 
     # --- helpers -------------------------------------------------------------
@@ -1366,7 +1367,7 @@ class _WhatIfMixin:
             QMessageBox.information(
                 self, "Unsolved changes",
                 "The design has editor changes that aren't solved yet. "
-                "Press Solve first, so the what-if and the base are "
+                "Press Run first, so the what-if and the base are "
                 "solved from the same design.")
             return
         self._whatif_ensure_base()
@@ -1671,7 +1672,7 @@ class _WhatIfMixin:
             self._position_whatif_view_chip()
 
     def _position_whatif_view_chip(self, anchor=None) -> None:
-        """Just right of the Global Focus chip (or after the menus)."""
+        """Just left of the Global Focus chip (or of the mode button)."""
         chip = getattr(self, "_whatif_view_chip", None)
         if chip is None or chip.isHidden():
             return
@@ -1682,14 +1683,13 @@ class _WhatIfMixin:
             w = chip.sizeHint().width()
             chip.resize(w, h)
             if anchor is not None and not anchor.isHidden():
-                x = anchor.x() + anchor.width() + 10
+                x = anchor.x() - w - 10
             else:
-                x = 16
-                for act in mb.actions():
-                    if act.isVisible():
-                        x = max(x, mb.actionGeometry(act).right() + 17)
+                from fypa.viewer.global_focus import menu_bar_chip_right_edge
+                x = menu_bar_chip_right_edge(mb) - w
             x = max(0, min(x, mb.width() - w - 4))
-            chip.move(x, max(0, (mb.height() - h) // 2))
+            from fypa.viewer.global_focus import menu_bar_chip_y
+            chip.move(x, menu_bar_chip_y(mb, h))
             chip.raise_()
         except RuntimeError:  # a widget went away mid-rebuild
             pass

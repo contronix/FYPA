@@ -1,7 +1,7 @@
 # FYPA - FEM Y-parameter Power Analyser
 
 **Free, open-source power-delivery-network (PDN) analysis for PCBs.** FYPA
-reads an Altium or KiCad (beta) design directly and shows you where the board
+reads an Altium or KiCad design directly and shows you where the board
 loses voltage (DC) and whether its decoupling meets its target impedance (AC).
 A Gerber package works too, for DC.
 
@@ -58,13 +58,13 @@ On Linux or macOS, or to work on the code, see
 
 ## Quick start
 
-1. **Open your design.** *File > Import Altium Design* (`.PrjPcb`),
-   *File > Import KiCad Design (beta)* (`.kicad_pro`), or
-   *File > Import Gerber Files*.
+1. **Open your design.** *File > Open Design* (an Altium `.PrjPcb` or a
+   KiCad `.kicad_pro`), or *File > Import Gerber Files*. The start
+   window's **Try an example board** opens one that ships with FYPA.
 2. **Say where power comes in and goes out.** Switch to editor mode on the
    Board tab, click a part, and make it a source (a voltage) or a sink (a
    current). Nothing in your schematic changes.
-3. **Press Solve** (`F5`). Read the heatmap, then the Nodes tab for each
+3. **Press Run** (`F5`). Read the heatmap, then the Nodes tab for each
    load's voltage and margin.
 
 For AC, switch to **AC + DC** mode, press **Run capacitor check** on the
@@ -81,6 +81,7 @@ repository; it is already set up.
 | [User guide](docs/user-guide/README.md) | Step-by-step walkthroughs, DC and AC |
 | [PDN parameter reference](docs/parameter-reference.md) | Every `PDN_*` schematic parameter |
 | [Validation](docs/validation.md) | FYPA against closed-form answers, and how to check it on the bench |
+| [DC solve performance](docs/solve-performance.md) | Choosing a quality mode, timing results and accuracy checks |
 | [How vias are modelled](docs/via_resistance_model.md) | Barrel resistance, plating, fill |
 | [How capacitor loop inductance is modelled](docs/cap_loop_inductance.md) | The three tiers |
 | [How PDN impedance is modelled](docs/pdn_impedance.md) | Lumped, quasi-static and plane solve; what is left out |
@@ -117,7 +118,7 @@ the board:
 - A component that already carries schematic `PDN_*` directives can be
   *unlocked* and overridden, for quick "what-if" values without editing
   Altium.
-- Hit **Solve** (top right, or `F5`) to re-run the solver with your edits applied - it reuses
+- Hit **Run** (top right, or `F5`) to re-run the solver with your edits applied - it reuses
   the cached design extraction, so it's far quicker than a cold load.
 
 Editor edits are stored in a small `.fypa` project file beside the board, so
@@ -132,12 +133,12 @@ compares the result with the base: a difference heatmap, the headline
 changes per rail, and a per-pin table marked better or worse. See the
 [What-If guide](docs/user-guide/09-what-if-scenarios.md).
 
-## KiCad designs (beta)
+## KiCad designs
 
 
 Every command that takes a `.PrjPcb` also takes a KiCad `.kicad_pro` or
-`.kicad_pcb` (KiCad 7 or newer), and the viewer has **File > Import KiCad
-Design (beta)...** (`Ctrl+K`):
+`.kicad_pcb` (KiCad 7 or newer), and the viewer's **File > Open Design...**
+(`Ctrl+O`) takes them too:
 
 ```sh
 python FYPA.py gui   path\to\YourBoard.kicad_pro     # solve + viewer
@@ -149,7 +150,7 @@ Add the `PDN_*` parameters as **symbol fields** in the KiCad schematic and run
 *Edit > Fill All Zones* before saving so the pours are in the file. No KiCad
 installation is needed - FYPA reads the S-expression files itself. See the
 [KiCad chapter of the user guide](docs/user-guide/10-kicad-import.md) for what
-is read, the Y-axis difference and the beta's known limits, and
+is read, the Y-axis difference and the known limits, and
 [`ExampleDesigns/KiCad_Sandbox/`](ExampleDesigns/KiCad_Sandbox) for a minimal
 example.
 
@@ -209,6 +210,19 @@ Solve and open the viewer in one step:
 python FYPA.py gui path\to\YourBoard.PrjPcb
 ```
 
+Choose the **Solve quality** new designs start with under **Settings →
+Solver** (in the launcher or a board viewer), or change one board's in
+**Properties** after opening it. `gui`, `solve` and `check` accept
+`--quality accurate`, `--quality standard` (default) or `--quality draft`.
+Draft is approximate. Use it to explore changes, then recheck critical
+drops, losses and hotspots in Accurate. Report exports record the mode.
+
+On 64-bit Windows, open **Settings → Solver** in the launcher or
+board viewer and tick **Use NVIDIA CUDA (experimental)** to accelerate
+large DC solves. FYPA checks the GPU, downloads the NVIDIA libraries if
+needed (812 MiB) and runs a test solve. Allow 2 GiB of free space.
+The CPU remains the default. See [NVIDIA setup and limits](docs/solve-cuda.md).
+
 Or use the individual subcommands:
 
 ```sh
@@ -217,12 +231,20 @@ python FYPA.py annotations YourBoard.PrjPcb           # parsed PDN_* directives
 python FYPA.py geometry    YourBoard.PrjPcb           # per-layer copper summary
 python FYPA.py load        YourBoard.PrjPcb           # full pipeline, readiness report
 python FYPA.py solve       YourBoard.PrjPcb out.pkl   # solve + pickle
+python FYPA.py check       YourBoard.PrjPcb --fail-on fail  # solve and print numerical JSON
 python FYPA.py show        out.pkl                    # open viewer on a saved pickle
 python FYPA.py paraview    out.pkl out_dir\           # export to ParaView VTK (writes into a folder)
 python FYPA.py report      out.pkl report.pdf         # design report (.html or .pdf); --fail-on fail for CI
+python FYPA.py report      out.pkl --json             # only the numbers, as JSON on stdout
 python FYPA.py export-z    YourBoard.PrjPcb --rail +3V3  # rail impedance between its probes: Touchstone Z + port map
 python FYPA.py gerber-gui  path\to\gerber_folder      # import a board from Gerber + Excellon files
 ```
+
+Use `check` for a [one-step numerical report](docs/user-guide/08-design-report.md#85-from-the-command-line).
+It skips viewer data, Copper ROI and the solution file. Add `--saved-setup`
+to `check` or `solve` when the test needs the sources, loads or copper
+names saved by the FYPA editor. By default these commands use the imported
+design and its annotations.
 
 `export-z` runs the Impedance tab's analysis without the window and writes
 what its Export > Touchstone writes: the impedance matrix between the rail's
@@ -242,24 +264,15 @@ finds one beside the board). Use the `.PrjPcb` whenever you have it.
 
 ## Solve cache
 
+The GUI saves the solved board in `.cache/<project>_<hash>/solve.pkl`.
+It checks the project files, setup, variant, solve settings (including
+quality) and solver source fingerprints before reusing the result.
+Loading large saved boards can still take a few seconds.
 
-On the first run it solves the
-FEM and saves the result to `FYPA/.cache/<project>_<hash>.pkl`
-along with a fingerprint of every input that affects the solve:
-
-* The `.PrjPcb` plus every `.PcbDoc` / `.SchDoc` it references
-  (parsed from the `DocumentPath=` lines)
-* The tool's own solver-affecting source files (`fypa/altium/extract.py`,
-  `fypa/altium/annotations.py`, `fypa/altium/loader.py`,
-  `fypa/gerber/extract.py`, `fypa/gerber/loader.py`,
-  `fypa/altium_geometry.py`, `fypa/cli.py`, `fypa/lean_solution.py`, and the
-  modified `pdnsolver/` modules - `problem.py`, `mesh.py`, `solver.py`)
-
-On subsequent runs the fingerprint is recomputed and compared. If
-nothing has changed the cached solution is reused - typical startup
-drops from ~10-60 s (full solve) to under a second. Editing any
-referenced PCB / Sch file or any of the tool's source files
-automatically invalidates the cache.
+An in-process re-solve also reuses matching geometry and numerical work.
+For example, changing a load current can leave the matrix unchanged.
+FYPA builds a fresh right-hand side and solves it with the existing
+factorisation when available.
 
 To force a fresh solve, pass `--no-cache`:
 

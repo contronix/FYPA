@@ -193,7 +193,7 @@ def test_panel_solve_state_and_no_action(qapp):
     got = []
     p = EmptyStatePanel(got.append)
     p.set_state("Not solved yet", "Run a solve.", "solve")
-    assert p.button.text() == "Solve" and p._links.isHidden()
+    assert p.button.text() == "Run" and p._links.isHidden()
     p.button.click()
     assert got == ["solve"]
     p.set_state("", "Needs component data.", None)
@@ -232,8 +232,9 @@ def test_topology_panel_covers_the_view_greys_solve_keeps_whatif(qapp):
             self._topology_view.set_empty_panel(EmptyStatePanel())
             self._topology_whatif_btn = QPushButton("What-If")
             self._topology_whatif_btn.setToolTip("what-if tip")
-            # The window's one Solve button (on the tab row).
-            self._solve_btn = QPushButton("Solve")
+            # The window's one Run button (on the tab row).
+            from fypa.viewer.solve_button import SolveButton
+            self._solve_btn = SolveButton()
             self.solveable = False
 
         def _resolve_button_enabled(self):
@@ -253,8 +254,9 @@ def test_topology_panel_covers_the_view_greys_solve_keeps_whatif(qapp):
     assert panel.geometry() == v._topology_view.viewport().geometry()
     # What-If stays selectable, like the Board's: its panel says why.
     assert v._topology_whatif_btn.isEnabled()
-    # Solve is greyed out and says what is missing.
-    assert not v._solve_btn.isEnabled()
+    # Run is greyed out and says what is missing (a Ctrl+click still
+    # reaches it, to solve anyway).
+    assert v._solve_btn.blocked
     assert "nothing to solve yet" in v._solve_btn.toolTip().lower()
 
     v.solveable = True

@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QLabel,
-    QMainWindow,
     QMessageBox,
     QProgressDialog,
     QTabWidget,
@@ -19,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from fypa.viewer.title_bar import TitledWindow
 from fypa.viewer.app_menus import _build_help_menu, product_title_html
 from fypa.viewer.assets import (
     _force_native_window_icon,
@@ -39,19 +39,15 @@ from fypa.viewer.prefs import (
     record_recent_gerber,
 )
 from fypa.viewer.project_open import (
-    KICAD_IMPORT_CLEAN_LABEL,
-    KICAD_IMPORT_CLEAN_SHORTCUT,
-    KICAD_IMPORT_LABEL,
-    KICAD_IMPORT_SHORTCUT,
-    _altium_import_auto_solve_status_tip,
-    _altium_import_clean_status_tip,
-    _kicad_import_status_tip,
-    pick_altium_design,
-    pick_kicad_design,
+    OPEN_DESIGN_CLEAN_LABEL,
+    OPEN_DESIGN_CLEAN_SHORTCUT,
+    OPEN_DESIGN_LABEL,
     _headless_platform,
     _open_altium_project_at,
-    _open_project_file_at,
     _open_solution_at,
+    open_design_at,
+    open_design_status_tip,
+    pick_design,
 )
 from fypa.viewer.session import (
     _any_gerber_import_running,
@@ -71,11 +67,10 @@ if TYPE_CHECKING:
     from fypa.viewer.solve_worker import _SolveWorker
 
 
-class LauncherWindow(_SettingsTabMixin, QMainWindow):
+class LauncherWindow(_SettingsTabMixin, TitledWindow):
     """Minimal launcher window shown when FYPA is invoked with no project.
 
-    Has just a File menu (Import Altium Design / Open Project File /
-    Load Solution / Exit), a centred welcome label, and a collapsible
+    Has just a File menu (Open Design / Load Solution / Exit), a centred welcome label, and a collapsible
     Recent panel down the left edge (:mod:`fypa.viewer.recent_panel`). Picking a project runs the same solve worker the main
     viewer uses; on success, a real :class:`PdnViewer` opens and this
     launcher closes itself.
@@ -87,17 +82,20 @@ class LauncherWindow(_SettingsTabMixin, QMainWindow):
         icon = _load_app_icon()
         if icon is not None:
             self.setWindowIcon(icon)
-        # Wide enough for the welcome text beside the expanded Recent panel.
-        self.resize(1000, 560)
+        # Wide enough for the welcome text beside the expanded Recent panel;
+        # tall enough for the mode cards and their buttons under the logo.
+        self.resize(1000, 650)
 
         # --- State the shared Settings-tab builder (_SettingsTabMixin) reads.
         # The launcher has no loaded design, so these are placeholders /
         # defaults; ``_settings_launcher_mode`` makes the builder skip the
         # design-only sections (Project/PcbDoc labels, stackup, Re-run /
-        # Reload actions) and treat the physics fields as session defaults.
+        # Reload actions). The next import starts from Settings > Solver's
+        # defaults for new designs, kept in step as they change there.
         from fypa.altium.loader import SolveSettings as _SolveSettings
+        from fypa.viewer.prefs import new_design_solve_defaults
         self._settings_launcher_mode = True
-        self._solve_settings = _SolveSettings()
+        self._solve_settings = _SolveSettings(**new_design_solve_defaults())
         self.metadata = None
         self._loaded_project = None
         self._gl_viewer = None
@@ -171,9 +169,21 @@ class LauncherWindow(_SettingsTabMixin, QMainWindow):
             text_label.setAlignment(Qt.AlignCenter)
             layout.addWidget(text_label)
         layout.addWidget(title)
-        # DC or AC + DC: the product mode the next design opens in.
+        # DC or AC + DC: the product mode the next design opens in. Each
+        # card's buttons (FYTA's launcher cards) open a design in its mode.
         from fypa.viewer.product_mode import build_mode_cards
-        layout.addWidget(build_mode_cards(centre))
+        layout.addWidget(build_mode_cards(
+            centre,
+            buttons=[
+                ("Open Design…", "Ctrl+O: an Altium .PrjPcb / .PcbDoc, a "
+                 "KiCad .kicad_pro / .kicad_pcb or a .fypa project",
+                 lambda _b: self._on_menu_open_design(clean=False)),
+                ("Open (Clean)…", "Ctrl+Shift+L: read the design again, "
+                 "without the caches or the saved setup (kept as a .bak)",
+                 lambda _b: self._on_menu_open_design(clean=True)),
+            ],
+            more=("Try an example board…", "Open one of the boards that "
+                  "ship with FYPA", self._example_menu)))
         layout.addWidget(label)
         # "Solve automatically on Altium import" now lives on the Settings tab
         # (General options); the import path reads the persisted pref directly.
@@ -253,45 +263,22 @@ class LauncherWindow(_SettingsTabMixin, QMainWindow):
         mb = self.menuBar()
         file_menu = mb.addMenu("&File")
 
-        open_proj = QAction("&Import Altium Design…", self)
-        open_proj.setShortcut(QKeySequence.Open)  # Ctrl+O
-        open_proj.setStatusTip(
-            _altium_import_auto_solve_status_tip(
-                load_auto_solve_on_import(),
-            )
-        )
-        open_proj.triggered.connect(self._on_menu_open_project)
-        file_menu.addAction(open_proj)
-        self._act_import_altium = open_proj
+        open_design = QAction(OPEN_DESIGN_LABEL, self)
+        open_design.setShortcut(QKeySequence.Open)         # Ctrl+O
+        open_design.setStatusTip(
+            open_design_status_tip(load_auto_solve_on_import()))
+        open_design.triggered.connect(
+            lambda: self._on_menu_open_design(clean=False))
+        file_menu.addAction(open_design)
+        self._act_open_design = open_design
 
-        open_proj_clean = QAction("Import Altium Design (&Clean)…", self)
-        open_proj_clean.setShortcut("Ctrl+Shift+L")
-        open_proj_clean.setStatusTip(
-            _altium_import_clean_status_tip(load_auto_solve_on_import()),
-        )
-        open_proj_clean.triggered.connect(
-            lambda: self._on_menu_open_project(clean=True)
-        )
-        file_menu.addAction(open_proj_clean)
-
-        # "Solve automatically on import" is no longer a File-menu item - it's
-        # the Settings > General options entry; the import path reads the
-        # persisted pref (load_auto_solve_on_import) directly.
-
-        open_kicad = QAction(KICAD_IMPORT_LABEL, self)
-        open_kicad.setShortcut(KICAD_IMPORT_SHORTCUT)
-        open_kicad.setStatusTip(
-            _kicad_import_status_tip(load_auto_solve_on_import()))
-        open_kicad.triggered.connect(lambda: self._on_menu_open_kicad(clean=False))
-        file_menu.addAction(open_kicad)
-
-        open_kicad_clean = QAction(KICAD_IMPORT_CLEAN_LABEL, self)
-        open_kicad_clean.setShortcut(KICAD_IMPORT_CLEAN_SHORTCUT)
-        open_kicad_clean.setStatusTip(
-            _kicad_import_status_tip(load_auto_solve_on_import(), clean=True))
-        open_kicad_clean.triggered.connect(
-            lambda: self._on_menu_open_kicad(clean=True))
-        file_menu.addAction(open_kicad_clean)
+        open_design_clean = QAction(OPEN_DESIGN_CLEAN_LABEL, self)
+        open_design_clean.setShortcut(OPEN_DESIGN_CLEAN_SHORTCUT)
+        open_design_clean.setStatusTip(
+            open_design_status_tip(load_auto_solve_on_import(), clean=True))
+        open_design_clean.triggered.connect(
+            lambda: self._on_menu_open_design(clean=True))
+        file_menu.addAction(open_design_clean)
 
         open_gerber = QAction("Import &Gerber Files…", self)
         open_gerber.setShortcut("Ctrl+G")
@@ -305,15 +292,6 @@ class LauncherWindow(_SettingsTabMixin, QMainWindow):
 
         from fypa.viewer.tomachie_menu import add_load_custom_menu
         add_load_custom_menu(self, file_menu)
-
-        open_projfile = QAction("Open &Project File…", self)
-        open_projfile.setShortcut("Ctrl+Shift+P")
-        open_projfile.setStatusTip(
-            "Open a .fypa project file - its linked solution plus any "
-            "editor-mode changes."
-        )
-        open_projfile.triggered.connect(self._on_menu_open_project_file)
-        file_menu.addAction(open_projfile)
 
         file_menu.addSeparator()
 
@@ -375,22 +353,43 @@ class LauncherWindow(_SettingsTabMixin, QMainWindow):
         stub_solution, metadata, loaded, pf = res
         new_win = self._open_viewer_and_close(
             stub_solution, metadata,
+            initial_settings=self._gerber_initial_settings(metadata),
             loaded_project=loaded, project=pf,
         )
         if new_win is not None:
             record_recent_gerber(result, pseudo)
 
-    def _on_menu_open_project(self, *, clean: bool = False) -> None:
-        path = pick_altium_design(self, "", clean=clean)
+    def _on_menu_open_design(self, *, clean: bool = False) -> None:
+        """File > Open Design[ (Clean)] and the mode cards' buttons: pick an
+        Altium or KiCad design (or, not clean, a .fypa project); the file
+        type picks the importer."""
+        path = pick_design(self, "", clean=clean)
         if path is not None:
-            _open_altium_project_at(self, path, None, clean=clean)
+            open_design_at(self, path, clean=clean)
 
-    def _on_menu_open_kicad(self, *, clean: bool = False) -> None:
-        """File > Import KiCad Design (beta)[, Clean]: the Altium import path
-        with a KiCad board (see :mod:`fypa.viewer.project_open`)."""
-        path = pick_kicad_design(self, "", clean=clean)
-        if path is not None:
-            _open_altium_project_at(self, path, None, clean=clean)
+    def _example_menu(self, button=None) -> None:
+        """The mode cards' "Try an example board…": a menu of the examples
+        present (:mod:`fypa.examples`) below *button*."""
+        from PySide6.QtWidgets import QMenu
+
+        from fypa.examples import example_designs
+        examples = example_designs()
+        if not examples:
+            QMessageBox.information(
+                self, "Examples", "The example designs (the ExampleDesigns "
+                "folder) are not in this copy of FYPA.")
+            return
+        menu = QMenu(self)
+        for label, path, desc in examples:
+            a = menu.addAction(label)
+            a.setToolTip(desc)
+            a.setData(str(path))
+        menu.setToolTipsVisible(True)
+        pos = (button.mapToGlobal(button.rect().bottomLeft())
+               if button is not None else self.mapToGlobal(self.rect().center()))
+        chosen = menu.exec(pos)
+        if chosen is not None:
+            _open_altium_project_at(self, Path(str(chosen.data())), None)
 
     def _on_solve_cancelled(self) -> None:
         """User clicked Cancel on the solve progress dialog. Forcibly kill
@@ -477,18 +476,6 @@ class LauncherWindow(_SettingsTabMixin, QMainWindow):
         if not path_str:
             return
         _open_solution_at(self, Path(path_str))
-
-    def _on_menu_open_project_file(self) -> None:
-        """File > Open Project File… → load a ``.fypa`` and open a viewer
-        bound to it (its linked solution + editor directives)."""
-        path_str, _ = QFileDialog.getOpenFileName(
-            self, "Open project file", "",
-            "FYPA project (*.fypa);;All files (*)",
-            options=_file_dialog_options(),
-        )
-        if not path_str:
-            return
-        _open_project_file_at(self, Path(path_str))
 
     def _open_viewer_and_close(self, solution, metadata: dict | None,
                                *, initial_settings=None,

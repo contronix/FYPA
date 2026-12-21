@@ -144,6 +144,19 @@ class EditorDirective:
     regulator_type: str | None = None     # "LDO" | "SMPS"
     efficiency: float | None = None       # SMPS only, 0 < η ≤ 1
     smps_topology: str | None = None      # BUCK | BOOST | BUCKBOOST | INVERTER
+    # A multi-phase SMPS (2+ phases), as parallel designator lists: phase k's
+    # power stage (its pads on the IN net draw that phase's input current,
+    # its pads on the GND net carry the returns) and its inductor (its pads
+    # on the OUT net deliver that phase's output current). The phases share
+    # the output current equally under the one output voltage; the row's
+    # own part is the controller. ``None`` for a single-phase regulator.
+    phase_in_des: list[str] | None = None
+    phase_out_des: list[str] | None = None
+    # Discrete FETs: phase k's low-side FET, whose pads on the GND net carry
+    # that phase's returns; ``phase_in_des`` is then its high-side FET (its
+    # pads on the IN net draw the input). ``None`` when each stage carries
+    # its own returns (a DrMOS, or a controller with integrated FETs).
+    phase_ret_des: list[str] | None = None
     # Where the directive came from when a tool proposed it (e.g.
     # ``"autosetup"``), so the UI can say so. ``None`` = placed by hand.
     origin: str | None = None
@@ -152,6 +165,19 @@ class EditorDirective:
     # ``SNK2`` ...; see :func:`ensure_marker_names`) or typed by the user.
     # Display only: the solve still keys the marker as ``EDIT_<id>``.
     name: str | None = None
+
+    @property
+    def phases(self) -> list[tuple[str, str, str]]:
+        """``[(input part, return part, inductor), ...]`` per phase of a
+        multi-phase REGULATOR. The input part is the power stage (or the
+        high-side FET), the return part its low-side FET - the stage itself
+        when there is none. Empty when it has fewer than two phases or the
+        lists differ in length (the Sources & Sinks checks say so)."""
+        a, b = self.phase_in_des or [], self.phase_out_des or []
+        r = self.phase_ret_des or a
+        if len(a) < 2 or len(a) != len(b) or len(r) != len(a):
+            return []
+        return list(zip(a, r, b))
 
     @property
     def display_name(self) -> str:
@@ -174,6 +200,9 @@ class EditorDirective:
                           if self.in_p_pins is not None else None)
         d["in_n_pins"] = (list(self.in_n_pins)
                           if self.in_n_pins is not None else None)
+        for name in ("phase_in_des", "phase_out_des", "phase_ret_des"):
+            lst = getattr(self, name)
+            d[name] = list(lst) if lst is not None else None
         return d
 
     @staticmethod
@@ -232,6 +261,9 @@ class EditorDirective:
                         else float(d["efficiency"])),
             smps_topology=(str(d["smps_topology"]).upper()
                            if d.get("smps_topology") else None),
+            phase_in_des=cls._coerce_pins(d.get("phase_in_des")),
+            phase_out_des=cls._coerce_pins(d.get("phase_out_des")),
+            phase_ret_des=cls._coerce_pins(d.get("phase_ret_des")),
             origin=d.get("origin"),
             name=clean_marker_name(d.get("name")),
         )
@@ -513,6 +545,25 @@ class ProjectFile:
     # plain dicts so that loading a v2 .fypa doesn't force a hard import
     # of fypa.gerber.extract (PySide6 may not be needed for a CLI load).
     gerber_stackup: list[dict[str, Any]] = field(default_factory=list)
+
+    def recovered_solve_warning(self, path: str | Path, metadata: dict | None) -> str:
+        """Warn when a board-wide cache replaces the project's missing solve."""
+        if self.solve_pickle and Path(self.solve_pickle) == Path(path):
+            return ""
+        mesh = (metadata or {}).get("mesher_config") or {}
+        quality = mesh.get("quality")
+        label = {
+            "draft": "Draft (approximate)",
+            "standard": "Standard",
+            "accurate": "Accurate",
+        }.get(quality, "quality unknown")
+        if mesh.get("adaptive_mesh"):
+            label += " (adaptive, approximate)"
+        return (
+            "The project's saved solution is unavailable. FYPA opened the "
+            f"board cache with {label}. Settings and results may differ from "
+            "the saved run. Solve again before relying on these results."
+        )
 
     # ------------------------------------------------------------------
     # Serialisation
