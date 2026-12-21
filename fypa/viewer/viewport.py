@@ -676,7 +676,7 @@ class _ViewportMixin:
     def _relief_mode(self) -> int:
         """Selected relief mode while in 3D (``_RELIEF_*``); Off in 2D."""
         combo = getattr(self, "relief_combo", None)
-        if combo is None or not self.view_3d_box.isChecked():
+        if combo is None or not self.view_3d_box.isChecked() or getattr(self, "_plain_copper", False):
             return self._RELIEF_OFF
         return combo.currentIndex()
 
@@ -692,7 +692,7 @@ class _ViewportMixin:
         if getattr(self, "relief_combo", None) is None:
             return
         in_3d = self.view_3d_box.isChecked()
-        self.relief_row.setVisible(in_3d)
+        self.relief_row.hide()
         mode = self._relief_mode()
         show_height = mode != self._RELIEF_OFF
         self.relief_height_label.setVisible(show_height)
@@ -803,6 +803,24 @@ class _ViewportMixin:
             return 0.0
         return span * self._relief_fraction(value)
 
+    def _relief_lifts_for_values(self, values) -> np.ndarray:
+        """Array form of :meth:`_relief_lift_for_value`, same mapping and
+        clamp; a NaN or infinite value lifts by 0 (the hover's ray march
+        lifts a whole ray of samples at once with it)."""
+        v = np.asarray(values, dtype=np.float64)
+        span = self._gl_viewer.relief_z_span()
+        combo = getattr(self, "mode_combo", None)
+        if span <= 0.0 or (combo is not None
+                           and combo.currentText() == _VIA_CURRENT_MODE):
+            return np.zeros(v.shape)
+        lo = float(self._gl_scale(self._vmin))
+        hi = float(self._gl_scale(self._vmax))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            t = (self._gl_scale(v) - lo) / max(hi - lo, 1e-30)
+        t = np.where(np.isfinite(v) & np.isfinite(t),
+                     np.clip(t, 0.0, 1.0), 0.0)
+        return span * t
+
     def _relief_surface_z(self, phys: str | None, x: float, y: float,
                           net: str | None = None) -> float:
         """z of the drawn copper surface on physical layer ``phys`` at
@@ -895,6 +913,7 @@ class _ViewportMixin:
             ("Ctrl+Alt+3", self._hotkey_3d_mode_preserving),
             ("0", self._hotkey_reset_3d_view),
             ("Z", self._hotkey_toggle_relief),
+            ("R", lambda: self._canvas.toggle_realistic()),
             ("O", self._hotkey_toggle_outlines),
             ("T", self._hotkey_toggle_cursor_tooltip),
             ("A", self._hotkey_toggle_arrows),
@@ -926,6 +945,12 @@ class _ViewportMixin:
             # Delete the selected free marker (Ctrl+Z to restore).
             ("Delete", self._delete_selected_free_marker),
             ("Backspace", self._delete_selected_free_marker),
+            # Find a part (fypa.viewer.find_bar) - Board tab only.
+            ("Ctrl+F", self._open_find_bar),
+            ("F3", lambda: self._find_step(1)),
+            ("Shift+F3", lambda: self._find_step(-1)),
+            # Remove every current cut (Shift+Ctrl drag on the 2D board).
+            ("Shift+C", self._clear_current_cuts),
         )
         # Hold references so the shortcuts don't get garbage-collected.
         self._hotkey_shortcuts = []
@@ -956,7 +981,7 @@ class _ViewportMixin:
         )
         self._apply_sidebar_content_width(start + int(delta_px))
         # Cosmetic and solve-independent, so _display_dirty rather than
-        # _mark_project_dirty: a panel drag must not light up Solve, but it
+        # _mark_project_dirty: a panel drag must not light up Run, but it
         # does need to count as an unsaved change or the width the user just
         # set is silently lost on close.
         self._display_dirty = True
@@ -1074,8 +1099,11 @@ class _ViewportMixin:
         count = self.mode_combo.count()
         if count == 0:
             return
-        idx = (self.mode_combo.currentIndex() + step) % count
-        self.mode_combo.setCurrentIndex(idx)
+        for offset in range(1, count + 1):
+            idx = (self.mode_combo.currentIndex() + step * offset) % count
+            if self.mode_combo.model().item(idx).isEnabled():
+                self.mode_combo.setCurrentIndex(idx)
+                break
 
     def _hotkey_cycle_colormap(self) -> None:
         self._cycle_colormap(+1)
