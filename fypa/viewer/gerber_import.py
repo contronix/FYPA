@@ -37,7 +37,7 @@ class _GerberImportWorker(QThread):
 
     stage_changed = Signal(str)
     substage_changed = Signal(str)
-    total_stages = Signal(int)     # see _SolveWorker.total_stages
+    total_stages = Signal(int)     # see _SolveProgressUpdater
     finished_ok = Signal(object)   # the (stub_sol, metadata, loaded, pf) tuple
     failed = Signal(str)
 

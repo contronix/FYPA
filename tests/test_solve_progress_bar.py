@@ -76,3 +76,26 @@ def test_forecast_counts_a_restored_setup(qapp):
     base = w._expected_stage_count()
     w._saved_setup = object()
     assert w._expected_stage_count() == base + 1
+
+
+def test_real_worker_uses_stages_only_for_loads(qapp):
+    from PySide6.QtWidgets import QProgressDialog
+
+    from fypa.viewer.solve_worker import _SolveProgressUpdater
+
+    for loading in (True, False):
+        worker = _worker(load_only=loading)
+        dlg = QProgressDialog("", "Cancel", 0, 0)
+        updater = _SolveProgressUpdater(dlg, worker)
+        try:
+            worker.total_stages.emit(6)
+            assert dlg.maximum() == (6 if loading else updater._SCALE)
+            worker.stage_changed.emit("Loading design")
+            worker.stage_changed.emit("Preparing copper")
+            if loading:
+                assert dlg.value() == 1
+            else:
+                worker.solve_rounds.emit(1, 2, "")
+                assert updater._PRE_END < dlg.value() < updater._SOLVE_END
+        finally:
+            updater.stop()

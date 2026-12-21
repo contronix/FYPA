@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 
 from fypa.viewer.overlays import _EDITOR_SCHDOC
-from fypa.viewer.session import _viewer_has_adaptive_smps
+from fypa.viewer.session import _any_solve_running, _viewer_has_adaptive_smps
 from fypa.viewer.theme import _T
 from fypa.viewer.widgets import _esc
 from fypa.worst_case import range_text
@@ -539,6 +539,8 @@ class _AttachedPdnMixin:
             return False, False, False, (
                 "This result isn't linked to a design, so there is nothing "
                 "to solve it from.")
+        if _any_solve_running(self):
+            return False, False, False, "A solve is running."
         errs = getattr(self, "_sources_sinks_errors", list)()
         if errs:
             more = f" (and {len(errs) - 1} more)" if len(errs) > 1 else ""
@@ -704,6 +706,8 @@ class _AttachedPdnMixin:
         """Record that an editor edit happened: the project file is now
         out of date and a re-solve is needed."""
         self._project_dirty = True
+        # Lets a solve that was running tell it is out of date on arrival.
+        self._edit_gen = getattr(self, "_edit_gen", 0) + 1
         self._refresh_solve_stale_overlay()
         self._invalidate_topology()
         ss = getattr(self, "_invalidate_sources_sinks", None)
