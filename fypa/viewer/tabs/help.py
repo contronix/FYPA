@@ -204,7 +204,8 @@ no one set of properties applies across roles.</p>
     stretched by the vertical exaggeration. The transparency control
     makes them see-through so the heatmap underneath stays readable;
     they are left out of the relief view. Parts the assembly variant
-    does not fit are not drawn.</li>
+    does not fit are not drawn. <i>View &gt; 3D bodies</i> switches both
+    sides at once, and switches to the 3D view if needed.</li>
   <li><b>Transparency control</b> - the white-disc icon sits on
     every Physical layers row and every Board Features row; the
     <i>All Layers</i> row carries a master copy that fans its setting

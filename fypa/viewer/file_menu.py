@@ -352,6 +352,16 @@ class _FileMenuMixin:
             lambda: self.view_3d_box.toggle())
         view_menu.addAction(self._act_view_3d)
 
+        # The Board Features "3D bodies" row, as one switch for both sides.
+        self._act_bodies3d = QAction(self)
+        self._act_bodies3d.setStatusTip(
+            "Show or hide the components' 3D models (the Board Features "
+            "\"3D bodies\" row, both sides). They are drawn in the 3D view, "
+            "so showing them from 2D switches to 3D."
+        )
+        self._act_bodies3d.triggered.connect(self._toggle_bodies3d)
+        view_menu.addAction(self._act_bodies3d)
+
         self._act_relief = QAction(self)
         self._act_relief.setStatusTip(
             "3D mode: raise the copper by its heatmap value so voltage drop "
@@ -444,6 +454,14 @@ class _FileMenuMixin:
         self._act_view_3d.setText(
             "2D View (2)" if self.view_3d_box.isChecked()
             else "3D View (3)")
+        act = getattr(self, "_act_bodies3d", None)
+        if act is not None:
+            # Greyed out for a design that carries no 3D bodies.
+            has = bool((getattr(self, "metadata", None) or {}).get("bodies3d"))
+            act.setEnabled(has)
+            act.setText("3D bodies [shown]"
+                        if has and self._bodies3d_shown()
+                        else "3D bodies [hidden]")
         relief_mode = (self.relief_combo.currentIndex()
                        if self.view_3d_box.isChecked() else 0)
         self._act_relief.setText(

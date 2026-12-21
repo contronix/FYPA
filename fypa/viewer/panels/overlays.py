@@ -638,6 +638,7 @@ class _OverlayPanelMixin:
         one of them refreshes those and leaves the overlay batch alone."""
         if key == "bodies3d":
             self._refresh_bodies3d()
+            self._refresh_view_menu_labels()     # View > 3D bodies
             return
         rails = self._visible_rails()
         if key in _VIA_OVERLAY_KEYS:
@@ -675,6 +676,24 @@ class _OverlayPanelMixin:
         gv.set_bodies3d_alpha(*(
             alphas[side] if sides[side][0] is not None else 0.0
             for side in ("top", "bottom")))
+
+    def _bodies3d_shown(self) -> bool:
+        """Whether the "3D bodies" row shows either board side."""
+        return any(vis is not None for vis, _solid
+                   in self._overlay_side_states("bodies3d").values())
+
+    def _toggle_bodies3d(self) -> None:
+        """View > 3D bodies: show or hide both sides of the "3D bodies" row.
+        The bodies are drawn in 3D only, so showing them from 2D switches
+        to 3D as well."""
+        show = not self._bodies3d_shown()
+        st = self._overlay_state["bodies3d"]
+        for variant in ("both", "top", "bottom"):
+            st[variant]["vis"] = "all" if show else None
+        self._build_overlay_list()               # the row's eyes follow
+        self._on_overlay_changed("bodies3d")
+        if show and not self.view_3d_box.isChecked():
+            self.view_3d_box.setChecked(True)
 
     def _refresh_via_overlays(self, rails) -> None:
         """Rebuild the via / PTH markers (2D) and cylinders (3D) after a

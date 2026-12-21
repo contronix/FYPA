@@ -913,6 +913,8 @@ class PdnViewer(
                 # viewer permanently hides those rows (and vice-versa leaves dead
                 # rows). Safe to call synchronously; metadata is already set.
                 self._build_overlay_list()
+                # View > 3D bodies is greyed out without 3D bodies.
+                self._refresh_view_menu_labels()
 
             # Stackup thickness overrides: a solve result is authoritative
             # for the bound project's overrides; an opened project file is

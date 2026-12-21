@@ -19,6 +19,14 @@ from fypa.altium_viewer import PdnViewer
 MM = 10000.0 / 0.0254      # Altium internal units per mm
 
 
+@pytest.fixture(scope="module")
+def qapp():
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    yield QApplication.instance() or QApplication([])
+
+
 def _glb(doc: dict, blob: bytes) -> bytes:
     text = json.dumps(doc).encode()
     text += b" " * (-len(text) % 4)
@@ -213,6 +221,17 @@ class _FakeGL:
         self.alpha = (top, bottom)
 
 
+class _Box:
+    def __init__(self) -> None:
+        self.on = False
+
+    def isChecked(self) -> bool:
+        return self.on
+
+    def setChecked(self, on: bool) -> None:
+        self.on = on
+
+
 class _RowStub:
     _init_overlay_state = PdnViewer._init_overlay_state
     _load_overlay_colors_from_project = PdnViewer._load_overlay_colors_from_project
@@ -222,6 +241,10 @@ class _RowStub:
     _overlay_side_alpha = PdnViewer._overlay_side_alpha
     _refresh_bodies3d = PdnViewer._refresh_bodies3d
     _on_overlay_changed = PdnViewer._on_overlay_changed
+    _refresh_view_menu_labels = PdnViewer._refresh_view_menu_labels
+    _bodies3d_shown = PdnViewer._bodies3d_shown
+    _toggle_bodies3d = PdnViewer._toggle_bodies3d
+    _build_overlay_list = lambda self: None     # noqa: E731 - no widgets here
 
     def __init__(self, bodies) -> None:
         self._project = None
@@ -229,6 +252,7 @@ class _RowStub:
         self._gl_viewer = _FakeGL()
         self._physicals = ["Top", "Bottom"]
         self._layer_z_for = {"Top": 0.0, "Bottom": -1.6}.__getitem__
+        self.view_3d_box = _Box()
         PdnViewer._init_overlay_state(self)
 
 
@@ -258,3 +282,39 @@ def test_row_clears_bodies_of_a_design_without_them(monkeypatch) -> None:
     v.metadata = {}
     v._refresh_bodies3d()
     assert v._gl_viewer.pushed[-1] is None and v._gl_viewer.alpha == (0.0, 0.0)
+
+
+def test_view_menu_switch_shows_both_sides_and_enters_3d(monkeypatch) -> None:
+    v = _RowStub(_build_bodies3d(_proj(monkeypatch), None))
+    v._overlay_state["bodies3d"]["split"] = True
+    v._toggle_bodies3d()
+    assert v._bodies3d_shown() and v._gl_viewer.alpha == (1.0, 1.0)
+    assert v.view_3d_box.isChecked()
+    v._toggle_bodies3d()
+    assert not v._bodies3d_shown() and v._gl_viewer.alpha == (0.0, 0.0)
+    assert v.view_3d_box.isChecked()             # hiding leaves the view alone
+
+
+def test_view_menu_item_follows_the_row(qapp, monkeypatch) -> None:
+    from PySide6.QtWidgets import QCheckBox, QComboBox, QMainWindow
+
+    v = PdnViewer.__new__(PdnViewer)
+    QMainWindow.__init__(v)
+    for name in ("view_3d_box", "heatmap_vias_box", "colour_stubs_box",
+                 "show_mesh_box"):
+        setattr(v, name, QCheckBox())
+    v.relief_combo = QComboBox()
+    v.relief_combo.addItems(["off", "per layer", "ignoring layers"])
+    v._project = None
+    v.metadata = {}
+    v._init_overlay_state()
+    PdnViewer._build_view_menu(v)
+    v._refresh_view_menu_labels()
+    assert not v._act_bodies3d.isEnabled()       # a design without bodies
+    assert v._act_bodies3d.text() == "3D bodies [hidden]"
+
+    v.metadata = {"bodies3d": _build_bodies3d(_proj(monkeypatch), None)}
+    v._overlay_state["bodies3d"]["both"]["vis"] = "all"
+    v._refresh_view_menu_labels()
+    assert v._act_bodies3d.isEnabled()
+    assert v._act_bodies3d.text() == "3D bodies [shown]"
