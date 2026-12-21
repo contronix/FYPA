@@ -17,6 +17,7 @@ from fypa.paraview_export import export_lean_solution
 from pdnsolver.vtu_fields import (
     global_voltage_max,
     per_vertex_fields,
+    sanitize_filename,
 )
 
 
@@ -118,6 +119,33 @@ class TestExportLeanSolution:
         for field in ("voltage", "voltage_drop", "current_density",
                       "sheet_current_density", "power_density"):
             assert f'Name="{field}"' in text
+
+    def test_layers_sit_at_real_stackup_z(self, tmp_path):
+        # Per-net FEM layers ("<stackup name>|<net>") share their stackup z.
+        sol = _solution(("Top|VCC", [1.0, 0.9, 0.8]),
+                        ("Top|GND", [1.0, 0.9, 0.8]),
+                        ("Bottom", [1.0, 0.9, 0.8]))
+        metadata = {"stackup": [
+            {"name": "Top", "copper_thickness_mm": 0.035,
+             "dielectric_thickness_mm": 1.5},
+            {"name": "Bottom", "copper_thickness_mm": 0.07,
+             "dielectric_thickness_mm": 0.0},
+        ]}
+        export_lean_solution(sol, tmp_path, metadata=metadata)
+
+        used: set[str] = set()
+
+        def zs(name):
+            stem = sanitize_filename(name, used)
+            text = (tmp_path / f"{stem}.vtu").read_text()
+            # Points DataArray has no Name; tag it so _read_field can find it.
+            text = text.replace('NumberOfComponents="3"',
+                                'Name="pts" NumberOfComponents="3"')
+            return _read_field(text, "pts")[2::3]
+
+        assert np.allclose(zs("Top|VCC"), -0.0175)
+        assert np.allclose(zs("Top|GND"), -0.0175)
+        assert np.allclose(zs("Bottom"), -(0.035 + 1.5 + 0.035))
 
     def test_explicit_reference_matches_heatmap(self, tmp_path):
         sol = _solution(("L3", [3.3, 3.2, 3.1]))

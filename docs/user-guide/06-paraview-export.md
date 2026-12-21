@@ -111,10 +111,12 @@ success.
 4. In the **Properties** panel, set **Coloring** to **voltage** to
    shade by the solved field. The default greyscale becomes a colour
    gradient.
-5. For a 3-D stackup view, select each layer's source in turn and use
-   the **Transform** filter (Filters > Alphabetical > Transform) to
-   translate it by the correct z-offset for the stackup. ParaView's
-   layout view then shows all layers stacked.
+5. Layers come out already stacked at their real stackup z (mm, from
+   the copper and dielectric thicknesses; top copper at z = 0, lower
+   layers negative). The board is thin against its width, so to
+   exaggerate the stack use **Transform** (Filters > Alphabetical >
+   Transform) with a z **Scale**, or the render view's **Data Axes
+   Scale**.
 
 The standard ParaView tutorials (Filters, Slice, Contour, Calculator)
 all apply unchanged - FYPA's output is plain VTK from that point on.
@@ -126,7 +128,6 @@ all apply unchanged - FYPA's output is plain VTK from that point on.
 | `` `paraview` needs the `lxml` package `` (CLI) or **ParaView export unavailable** dialog (viewer) | The `lxml` Python package is not installed.                                   | `pip install lxml` into the FYPA venv. (The prebuilt `.exe` bundles it already.) |
 | `` `paraview` can't export from a lean-format pickle ``                            | The pickle was produced by the GUI cache rather than the `solve` subcommand. Only affects the CLI path; the **File > Export > ParaView…** menu reads the in-memory solution and is not subject to this. | Re-run `python FYPA.py solve YourBoard.PrjPcb solution.pkl` to produce a full pickle, or use the viewer's menu instead. |
 | ParaView opens a file but the **Coloring** dropdown has no `voltage` option        | The `.vtu` loaded as geometry only (e.g. the **Apply** button was not clicked). | Click **Apply** in the Properties panel after opening the file.              |
-| All layers are drawn in the same plane in 3-D view                                  | VTU files have no inherent z-offset - each is a 2-D mesh.                     | Use the **Transform** filter on each source to translate it to its physical z-position. |
 
 ## Next steps
 
