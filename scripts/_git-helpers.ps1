@@ -91,7 +91,7 @@ function Invoke-GitCore {
     }
 
     $ErrorActionPreference = 'Continue'
-    $Output = @(& git.exe @GitArgs 2>&1)
+    $Output = @(& git @GitArgs 2>&1)
     $ExitCode = $LASTEXITCODE
 
     if (-not $Quiet) {
