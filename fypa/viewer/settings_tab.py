@@ -1,8 +1,9 @@
 """The Settings tab, shared by the launcher and the viewer."""
 from __future__ import annotations
 
+import logging
 import os
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -21,7 +22,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from fypa.viewer import prefs
+from fypa.viewer.page_list import PagedTab
+from fypa.viewer.theme import current_colour_scheme
 from fypa.viewer.display import _DISPLAY_PERCENTILE_HIGH, _VIA_CURRENT_WARN_A
+from fypa.solve_quality import QUALITY_NOTES
 from fypa.viewer.numeric import _numeric_validator, _parse_numeric_text
 from fypa.viewer.prefs import (
     _apply_performance_prefs,
@@ -65,6 +70,21 @@ from fypa.viewer.theme import (
 from fypa.viewer.widgets import _esc
 
 
+class _SettingsStatus(QLabel):
+    """Only reserve space below the settings pages while a message is present."""
+
+    def __init__(self):
+        super().__init__()
+        self.hide()
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.setVisible(bool(text))
+
+    def clear(self) -> None:
+        self.setText("")
+
+
 class _SettingsTabMixin:
     """Shared construction of the Settings tab.
 
@@ -106,7 +126,8 @@ class _SettingsTabMixin:
         ("heat_transfer_w_per_m2k",
          "Board heat transfer coefficient",
          "W/(m²·K)",
-         "Only used when 'Coupled electro-thermal solve' is ticked. How "
+         "Only used when 'Coupled electro-thermal solve' (Analysis > "
+         "Electro-thermal) is ticked. How "
          "readily the board sheds heat to ambient, counting both faces. "
          "~20 is a bare board in still air; 50-100 with forced air or a "
          "chassis heatsink; lower for a conformally coated board in a "
@@ -245,6 +266,17 @@ class _SettingsTabMixin:
          "sheet when the extraction didn't already perforate the plane."),
     )
 
+    # How the Properties tab groups _SETTINGS_FIELDS. Board: what the real
+    # board is. Analysis: how FYPA solves it (model knobs and mesh). The
+    # conductive-fill resistivity is built with its mode picker instead.
+    _BOARD_COPPER_FIELD_KEYS: frozenset[str] = frozenset({
+        "copper_resistivity_20c_microohm_cm", "copper_temp_coefficient_per_c",
+        "plating_thickness_mm", "plating_blind_mm", "plating_buried_mm",
+        "plating_microvia_mm"})
+    _THERMAL_FIELD_KEYS: frozenset[str] = frozenset(
+        {"temperature_c", "heat_transfer_w_per_m2k"})
+    _MODEL_FIELD_KEYS: frozenset[str] = frozenset(
+        {"coupling_resistance_ohm", "fallback_via_resistance_ohm"})
     # Mesh fields: accuracy knobs, not physics - shown in their own group.
     _MESH_FIELD_KEYS: frozenset[str] = frozenset(
         {"mesh_min_angle_deg", "mesh_max_size_mm"})
@@ -303,36 +335,79 @@ class _SettingsTabMixin:
         )
 
     def _build_settings_tab(self) -> QWidget:
-        """Build the Settings tab - application preferences only: how FYPA
-        looks and behaves. Nothing here changes a solve result.
+        """Build the Settings tab: preferences saved on this computer. Its
+        Solver page holds the defaults a newly opened design starts with,
+        the Run and copper sensitivity choices, performance and GPU, and
+        the experimental options; the launcher opens on it.
 
-        The design's base properties (physics, via fill, stackup, mesh,
-        capacitor loop knobs) live on the Properties tab - see
-        :meth:`_build_design_inputs_widget`. In launcher mode
+        A design's own inputs (Board: physics, via fill, stackup; Analysis:
+        solve quality, model, electro-thermal, mesh) live on the Properties
+        tab - see :meth:`_build_design_inputs_widget`. In launcher mode
         (``self._settings_launcher_mode`` truthy, no design loaded) the
         Re-run Via Check button is left out."""
         launcher = bool(getattr(self, "_settings_launcher_mode", False))
         t = _T()
         inner = QWidget()
         outer = QVBoxLayout(inner)
-        outer.setContentsMargins(16, 16, 16, 16)
-        outer.setSpacing(12)
+        # PagedTab already supplies the platform's layout margin on every side.
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        tab = self._settings_pages = PagedTab()
+        outer.addWidget(tab, 1)
+        pages = {}
+        names = [("appearance", "Appearance"), ("display", "Display"),
+                 ("general", "General"), ("solver", "Solver"),
+                 ("part", "Capacitor part number"), ("share", "Share settings")]
+        if launcher:
+            # Before a design is open, the defaults it will start from are
+            # the first thing to choose.
+            names.insert(0, names.pop(3))
+        for key, title in names:
+            pages[key] = tab.add_page(key, title)
+
+        def add(key, box):
+            # The page heading and scrolling body provide the title and inset.
+            box.setTitle("")
+            box.setStyleSheet("QGroupBox { border: none; margin: 0; padding: 0; }")
+            box.layout().setContentsMargins(0, 0, 0, 0)
+            pages[key].addWidget(box)
+
+        def section(key, box):
+            # A page holding several groups: each keeps its title as a
+            # heading over the borderless group.
+            heading = QLabel(box.title())
+            heading.setStyleSheet(
+                f"QLabel {{ color: {t['fg_strong']}; font-weight: 600; }}")
+            if pages[key].count():
+                pages[key].addSpacing(12)
+            pages[key].addWidget(heading)
+            add(key, box)
 
         intro = QLabel(
-            "Application preferences: how FYPA looks and behaves. They "
-            "persist across launches and never change a solve result."
-            + ("" if launcher else
-               " The design's base properties (physics, via fill, stackup, "
-               "mesh) are on the <b>Properties</b> tab; to try a change without "
-               "replacing the result, use the <b>What-If</b> button on the "
-               "heatmap.")
-        )
+            "Saved on this computer. A design you open starts from the "
+            "defaults below, then keeps its own values in <b>Properties</b> "
+            "under <i>Analysis</i>. Run, copper sensitivity and performance "
+            "settings apply from the next solve."
+            if launcher else
+            "Saved on this computer. A design you open starts from the "
+            "defaults below, then keeps its own values: change this "
+            'design\'s <a href="quality">solve quality and model</a> in '
+            "<b>Properties</b> under <i>Analysis</i>. Run, copper sensitivity "
+            "and performance settings apply from the next solve. To try "
+            "changes without replacing the result, use <b>What-If</b> on "
+            "the board.")
         intro.setWordWrap(True)
+        if not launcher:
+            intro.linkActivated.connect(self._show_solve_quality)
         intro.setStyleSheet(f"QLabel {{ color: {t['fg_label']}; }}")
-        outer.addWidget(intro)
+        pages["solver"].addWidget(intro)
+        section("solver", self._build_new_design_defaults_box())
+
+        # ----- Share settings (export / import a settings file) -----
+        add("share", self._build_settings_file_box())
 
         # ----- Appearance group -----
-        outer.addWidget(self._build_appearance_settings_box())
+        add("appearance", self._build_appearance_settings_box())
 
         # ----- Display parameters group -----
         # Build a tiny ad-hoc object exposing the same attribute names as
@@ -364,7 +439,7 @@ class _SettingsTabMixin:
         self._settings_markers_on_top_check.toggled.connect(
             self._on_markers_on_top_toggled)
         display_box.layout().addRow(self._settings_markers_on_top_check)
-        outer.addWidget(display_box)
+        add("display", display_box)
 
         # ----- General options group -----
         # App-behaviour preferences, persisted immediately (not part of the
@@ -375,9 +450,10 @@ class _SettingsTabMixin:
             "Solve automatically on Altium / KiCad import")
         self._settings_auto_solve_check.setChecked(load_auto_solve_on_import())
         self._settings_auto_solve_check.setToolTip(
-            "When checked, Import Altium / KiCad Design runs the FEM solver immediately "
+            "When checked, Open Design runs the FEM solver immediately on an Altium or "
+            "KiCad design "
             "(reusing the solve cache when possible). When unchecked, only "
-            "design info is loaded - press Solve in the viewer. Persists "
+            "design info is loaded - press Run in the viewer. Persists "
             "across launches."
         )
         self._settings_auto_solve_check.toggled.connect(
@@ -417,7 +493,7 @@ class _SettingsTabMixin:
         self._settings_setup_chooser_check.setChecked(load_show_setup_chooser())
         self._settings_setup_chooser_check.setToolTip(
             "When checked, loading a design with no PDN setup opens the "
-            "chooser of ways to add sources and sinks. Help > Set up sources "
+            "chooser of ways to add sources and sinks. Design > Set up sources "
             "and sinks… opens it either way. Persists across launches."
         )
         self._settings_setup_chooser_check.toggled.connect(
@@ -472,16 +548,19 @@ class _SettingsTabMixin:
         via_op_row.addStretch(1)
         gen_layout.addLayout(via_op_row)
 
-        outer.addWidget(gen_box)
+        add("general", gen_box)
 
         # ----- Capacitor part number group -----
-        outer.addWidget(self._build_part_number_keys_box())
+        add("part", self._build_part_number_keys_box())
+
+        # ----- Run and copper sensitivity group -----
+        section("solver", self._build_run_sensitivity_box())
 
         # ----- Performance group -----
         # Tunables previously reachable only via env vars. Persisted and applied
         # (to os.environ + pdnsolver) immediately; they affect the NEXT solve /
         # load, not the current result - no re-solve needed to persist them.
-        perf_box = QGroupBox("Performance")
+        perf_box = QGroupBox("Performance and GPU")
         perf_form = QFormLayout(perf_box)
 
         # Display label per backend; the stored value stays the bare backend
@@ -544,7 +623,7 @@ class _SettingsTabMixin:
         perf_form.addRow("Fusion backend", self._settings_fuse_combo)
         perf_form.addRow("Mesh worker processes", self._settings_mesh_workers_spin)
         perf_form.addRow("Iterative-solver timeout", self._settings_minres_spin)
-        outer.addWidget(perf_box)
+        section("solver", perf_box)
 
         # ----- Experimental group -----
         # Settings here are persisted immediately (not part of the re-solve
@@ -564,14 +643,20 @@ class _SettingsTabMixin:
         self._settings_subprocess_check.toggled.connect(
             lambda checked: save_solve_in_subprocess(bool(checked)))
         exp_layout.addWidget(self._settings_subprocess_check)
-        outer.addWidget(exp_box)
+        from fypa.viewer.cuda_settings import CudaSettings
+        self._settings_cuda = CudaSettings(self._settings_subprocess_check)
+        perf_form.addRow(self._settings_cuda)
+        exp_layout.addLayout(self._build_result_dir_row())
+        section("solver", exp_box)
 
         # ----- Status line + reset -----
-        self._prefs_status_label = QLabel("")
+        self._prefs_status_label = _SettingsStatus()
         self._prefs_status_label.setWordWrap(True)
         self._prefs_status_label.setStyleSheet(
             f"QLabel {{ color: {t['accent']}; padding: 4px 0; }}"
         )
+        margins = tab.layout().contentsMargins()
+        self._prefs_status_label.setContentsMargins(margins.left(), 0, margins.right(), 0)
         outer.addWidget(self._prefs_status_label)
         if launcher:
             # No Properties tab in the launcher: status messages land here.
@@ -585,9 +670,503 @@ class _SettingsTabMixin:
         reset_btn.clicked.connect(self._on_display_settings_reset)
         button_row.addWidget(reset_btn)
         button_row.addStretch(1)
-        outer.addLayout(button_row)
-        outer.addStretch(1)
-        return self._settings_page(inner)
+        pages["display"].addLayout(button_row)
+        for layout in pages.values():
+            layout.addStretch(1)
+        def summary(*_):
+            tab.set_status({
+                "appearance": current_theme_mode().title() + " · " + current_colour_scheme().title(),
+                "general": "Auto solve" if self._settings_auto_solve_check.isChecked() else "Manual",
+                "part": str(len(load_part_number_keys() or [])) + " keys" if load_part_number_keys() else "Default keys",
+                "display": "Markers on top" if self._settings_markers_on_top_check.isChecked() else "Depth tested",
+                "solver": str(self._default_quality_combo.currentData()).title(),
+                "share":"Import or export",
+            })
+        for check in (self._settings_auto_solve_check, self._settings_markers_on_top_check):
+            check.toggled.connect(summary)
+        self._default_quality_combo.currentIndexChanged.connect(summary)
+        summary()
+        tab.show_page(getattr(self, "_settings_page_key", names[0][0]))
+        tab.pages.currentRowChanged.connect(
+            lambda i: setattr(self, "_settings_page_key", names[i][0]) if i >= 0 else None)
+        return inner
+
+    # --- Defaults for new designs -------------------------------------------------
+
+    @staticmethod
+    def _quality_label(key: str) -> str:
+        return "Draft (approximate)" if key == "draft" else key.title()
+
+    def _build_new_design_defaults_box(self) -> QGroupBox:
+        """Settings > Solver > Defaults for new designs: the solve quality,
+        electro-thermal and adaptive SMPS choices a design starts with when
+        it is opened. Saved at once. An open design keeps its own values
+        (Properties > Analysis), which its result records, so changing a
+        default never changes a result already on screen."""
+        t = _T()
+        box = QGroupBox("Defaults for new designs")
+        form = QFormLayout(box)
+        combo = self._default_quality_combo = QComboBox()
+        combo.setAccessibleName("Default solve quality")
+        for key in QUALITY_NOTES:
+            combo.addItem(self._quality_label(key), key)
+        combo.setCurrentIndex(combo.findData(prefs.load_default_solve_quality()))
+        combo.setToolTip(
+            "The solve quality a design starts with when you open it. Change "
+            "an open design's quality in Properties under Analysis.")
+        self._fit_combo_width(combo)
+        form.addRow("Solve quality", combo)
+        note = self._default_quality_note = QLabel(
+            QUALITY_NOTES[combo.currentData()])
+        note.setWordWrap(True)
+        note.setStyleSheet(f"QLabel {{ color: {t['fg_label']}; }}")
+        form.addRow(note)
+        combo.currentIndexChanged.connect(self._on_default_quality_changed)
+
+        et = self._settings_default_electrothermal_check = QCheckBox(
+            "Coupled electro-thermal solve (self-heating)")
+        et.setChecked(prefs.load_default_electrothermal())
+        et.setToolTip(
+            "Whether a design starts with the coupled electro-thermal solve "
+            "on when you open it. Its heat transfer coefficient is a board "
+            "property, set in Properties under Board > Thermal. Off by "
+            "default.")
+        et.toggled.connect(self._on_default_electrothermal_toggled)
+        form.addRow(et)
+
+        ag = self._settings_default_adaptive_gain_check = QCheckBox(
+            "Adaptive SMPS gain")
+        ag.setChecked(load_adaptive_regulator_gain())
+        ag.setToolTip(
+            "Whether a design starts with adaptive SMPS gain on when you open "
+            "it. It applies only to a REGULATOR with PDN_REGULATOR_TYPE=SMPS "
+            "and no PDN_GAIN. Off by default.")
+        ag.toggled.connect(
+            lambda checked: prefs.save_adaptive_regulator_gain(bool(checked)))
+        form.addRow(ag)
+        return box
+
+    def _on_default_quality_changed(self, _idx: int = 0) -> None:
+        quality = self._default_quality_combo.currentData()
+        prefs.save_default_solve_quality(quality)
+        self._default_quality_note.setText(QUALITY_NOTES[quality])
+        if getattr(self, "_settings_launcher_mode", False):
+            # No design yet: the launcher's settings are the next import's.
+            self._solve_settings.quality = quality
+
+    def _on_default_electrothermal_toggled(self, checked: bool) -> None:
+        prefs.save_default_electrothermal(bool(checked))
+        if getattr(self, "_settings_launcher_mode", False):
+            self._solve_settings.electrothermal = bool(checked)
+
+    # --- Run and copper sensitivity -----------------------------------------------
+
+    def _build_run_sensitivity_box(self) -> QGroupBox:
+        """Settings > Solver > Run and copper sensitivity: the Run chooser, and how
+        much copper-sensitivity work (the Fixes tab's Copper ROI) a solve
+        does. Persisted at once; they act from the next solve."""
+        from fypa.viewer import prefs
+
+        box = QGroupBox("Run and copper sensitivity")
+        form = QFormLayout(box)
+
+        def _check(attr: str, text: str, on: bool, tip: str, save) -> QCheckBox:
+            chk = QCheckBox(text)
+            chk.setChecked(on)
+            chk.setToolTip(tip)
+
+            def _toggled(checked: bool) -> None:
+                save(bool(checked))
+                _apply_performance_prefs()
+                self._sync_sensitivity_controls()
+            chk.toggled.connect(_toggled)
+            setattr(self, attr, chk)
+            form.addRow(chk)
+            return chk
+
+        _check(
+            "_settings_run_ask_check",
+            "Choose which loads to solve when Run is pressed",
+            prefs.load_run_ask_loads(),
+            "When checked, Run (and F5) first lists the design's loads by "
+            "rail. Untick a load to leave it out of that run: it draws no "
+            "current, and a rail left with no load is left out too, so the "
+            "mesh and the solve shrink. Untick a regulator's Output copper "
+            "to solve it as a fixed load on its input instead, leaving its "
+            "output rail unmeshed; Supply rails only does that for every "
+            "regulator. The Copper ROI column picks which loads get a "
+            "copper-sensitivity field. Select all / Select none are there; "
+            "with nothing ticked nothing runs. Unchecked, Run "
+            "solves every load at once, as before. Persists across launches.",
+            prefs.save_run_ask_loads)
+        _check(
+            "_settings_sens_enabled_check",
+            "Compute copper sensitivity (Fixes tab, Copper ROI)",
+            prefs.load_sensitivity_enabled(),
+            "One extra solve per load (or per rail, below) ranks where more "
+            "copper would raise that load's voltage the most: the Fixes tab "
+            "and the Copper ROI map. On a large board with hundreds of loads "
+            "it is most of the solve time and most of the result's size. "
+            "Unchecked, the solve skips it and the Fixes tab has nothing to "
+            "rank. Applies to the next solve; persists across launches.",
+            prefs.save_sensitivity_enabled)
+        _check(
+            "_settings_sens_per_rail_check",
+            "One field per rail instead of per load",
+            prefs.load_sensitivity_per_rail(),
+            "Unchecked (as before): each load gets its own field - where "
+            "copper helps that load. Checked: the loads on one rail (the "
+            "net a load's + pin is on) share one field - where copper helps "
+            "the rail's loads together, weighted by their current. Far "
+            "fewer solves on a board with many loads per rail; the Fixes "
+            "tab then shows the rail's field for each of its loads.",
+            prefs.save_sensitivity_per_rail)
+        _check(
+            "_settings_sens_share_check",
+            "Share fields between loads on the same pads",
+            prefs.load_sensitivity_share(),
+            "Loads whose terminals land on the same pads (channels of one "
+            "part, say) have exactly the same field: solve it once and give "
+            "it to each of them. Exact - unchecking it only repeats the "
+            "same solves. On by default.",
+            prefs.save_sensitivity_share)
+        _check(
+            "_settings_sens_trim_check",
+            "Keep fields only where they vary",
+            prefs.load_sensitivity_trim(),
+            "A load's field is flat on copper its current never reaches "
+            "(other rails), and the Copper ROI there is zero. Checked, only "
+            "that copper's constant is kept, which can shrink the result "
+            "several times on a board with many rails. Unchecked keeps every "
+            "vertex of every field, as before. On by default.",
+            prefs.save_sensitivity_trim)
+
+        self._settings_sens_batch_spin = QSpinBox()
+        self._settings_sens_batch_spin.setRange(1, prefs.SENS_BATCH_MAX)
+        self._settings_sens_batch_spin.setValue(prefs.load_sensitivity_batch())
+        self._settings_sens_batch_spin.setToolTip(
+            "Copper-sensitivity systems solved together in one pass over the "
+            "factorised matrix. Larger is faster, but each one takes "
+            "2 × 8 bytes per unknown: 64 on a 12-million-unknown board is "
+            "about 12 GB. Default 16. Applies to the next solve; persists "
+            "across launches (not shared in a settings file: it depends on "
+            "this computer's memory).")
+        self._fit_field_width(self._settings_sens_batch_spin)
+
+        def _on_batch(val: int) -> None:
+            prefs.save_sensitivity_batch(int(val))
+            _apply_performance_prefs()
+        self._settings_sens_batch_spin.valueChanged.connect(_on_batch)
+        form.addRow("Systems solved together", self._settings_sens_batch_spin)
+        self._sync_sensitivity_controls()
+        return box
+
+    def _sync_sensitivity_controls(self) -> None:
+        """Grey the copper-sensitivity details while it is off."""
+        on_box = getattr(self, "_settings_sens_enabled_check", None)
+        on = on_box is None or on_box.isChecked()
+        for name in ("_settings_sens_per_rail_check",
+                     "_settings_sens_share_check",
+                     "_settings_sens_trim_check",
+                     "_settings_sens_batch_spin"):
+            w = getattr(self, name, None)
+            if w is not None:
+                w.setEnabled(on)
+        # The Run button's click and tooltip follow the chooser setting.
+        refresh = getattr(self, "_refresh_solve_button", None)
+        if callable(refresh):
+            refresh()
+
+    def _build_result_dir_row(self) -> QHBoxLayout:
+        """Settings > Experimental: where a subprocess solve leaves its
+        result for the window to read (fypa.solve_subprocess)."""
+        from fypa.solve_subprocess import default_result_root
+        from fypa.viewer import prefs
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Solve result folder"))
+        row.addSpacing(8)
+        combo = QComboBox()
+        combo.addItem("FYPA's own folder (recommended)", "app")
+        combo.addItem("System temp folder", "temp")
+        combo.addItem("Another folder…", "custom")
+        idx = combo.findData(prefs.load_result_dir_mode())
+        combo.setCurrentIndex(max(0, idx))
+        path_label = QLabel()
+        path_label.setStyleSheet(f"QLabel {{ color: {_T()['fg_label']}; }}")
+        combo.setToolTip(
+            "Where a solve run in a subprocess writes its result for this "
+            "window to read back. FYPA's own folder (" + default_result_root()
+            + ") is the default: temp-file cleaners can empty the system "
+            "temp folder during a long solve, which loses the result. If "
+            "the folder can't be written the result goes to the other one. "
+            "Applies to the next solve; persists across launches.")
+        self._fit_combo_width(combo)
+        self._settings_result_dir_combo = combo
+
+        def _show() -> None:
+            mode = combo.currentData()
+            if mode == "custom":
+                path_label.setText(prefs.load_result_dir_custom() or "(none)")
+            elif mode == "temp":
+                import tempfile
+                path_label.setText(tempfile.gettempdir())
+            else:
+                path_label.setText(default_result_root())
+
+        def _on_mode(_i: int) -> None:
+            mode = combo.currentData()
+            if mode == "custom":
+                from PySide6.QtWidgets import QFileDialog
+                start = prefs.load_result_dir_custom() or default_result_root()
+                chosen = QFileDialog.getExistingDirectory(
+                    self, "Solve result folder", start)
+                if not chosen:
+                    with QSignalBlocker(combo):
+                        combo.setCurrentIndex(
+                            max(0, combo.findData(prefs.load_result_dir_mode())))
+                    _show()
+                    return
+                prefs.save_result_dir_custom(chosen)
+            prefs.save_result_dir_mode(mode)
+            _apply_performance_prefs()
+            _show()
+
+        combo.currentIndexChanged.connect(_on_mode)
+        _show()
+        row.addWidget(combo)
+        row.addSpacing(8)
+        row.addWidget(path_label, 1)
+        return row
+
+    # --- Share settings: Export Settings / Import Settings ---------------------
+
+    def _build_settings_file_box(self) -> QGroupBox:
+        """Export Settings / Import Settings, to use the same preferences on
+        another computer or across a team (also on the File menu). What is
+        shared is :data:`fypa.viewer.settings_file.SETTINGS`."""
+        t = _T()
+        box = QGroupBox("Share settings")
+        lay = QVBoxLayout(box)
+        note = QLabel(
+            "Save these preferences to a file, or read them from one, to use "
+            "the same settings on another computer or across a team: theme "
+            "and mode, view options, notices, capacitor part number names, "
+            "table export, Topology view options and the solve choices. Not "
+            "recent projects or the settings tuned to this computer (mesh "
+            "workers, solver timeout, high-quality zoom). You see what an "
+            "import changes before it does.")
+        note.setWordWrap(True)
+        note.setStyleSheet(f"QLabel {{ color: {t['fg_label']}; }}")
+        lay.addWidget(note)
+        row = QHBoxLayout()
+        export_btn = QPushButton("Export Settings…")
+        export_btn.setToolTip(
+            "Save FYPA's settings to a file, to use them on another computer "
+            "or share them with a team.")
+        export_btn.setStyleSheet(self._secondary_button_qss())
+        export_btn.clicked.connect(self._on_export_settings)
+        row.addWidget(export_btn)
+        import_btn = QPushButton("Import Settings…")
+        import_btn.setToolTip(
+            "Read FYPA's settings from a file made by Export Settings; you "
+            "see what changes first.")
+        import_btn.setStyleSheet(self._secondary_button_qss())
+        import_btn.clicked.connect(self._on_import_settings)
+        row.addWidget(import_btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+        return box
+
+    def _add_settings_file_actions(self, menu) -> None:
+        """File > Export Settings… / Import Settings… (the launcher's File
+        menu and the viewer's)."""
+        from PySide6.QtGui import QAction
+        act = QAction("Exp&ort Settings…", self)
+        act.setStatusTip(
+            "Save FYPA's settings to a file, to use them on another computer "
+            "or share them with a team.")
+        act.triggered.connect(self._on_export_settings)
+        menu.addAction(act)
+        act = QAction("I&mport Settings…", self)
+        act.setStatusTip(
+            "Read FYPA's settings from a file made by Export Settings; you "
+            "see what changes first.")
+        act.triggered.connect(self._on_import_settings)
+        menu.addAction(act)
+
+    def _settings_start_dir(self) -> str:
+        start = getattr(self, "_menu_start_dir", None)
+        return start() if callable(start) else ""
+
+    def _on_export_settings(self) -> None:
+        from fypa.viewer.settings_file_dialog import export_settings_interactive
+        path = export_settings_interactive(self, self._settings_start_dir())
+        if path is not None:
+            self._show_prefs_message(f"Settings exported to {path}.")
+            logging.getLogger(__name__).info("Settings exported to %s", path)
+
+    def _on_import_settings(self) -> None:
+        from fypa.viewer.settings_file_dialog import import_settings_interactive
+        done = import_settings_interactive(self, self._settings_start_dir())
+        if done is None:
+            return
+        self._after_settings_import(done)
+
+    def _after_settings_import(self, done: list[str]) -> None:
+        """Show the imported settings in this window and say what was done
+        (and which ones wait for the next solve or import)."""
+        from fypa.viewer.settings_file import later_note
+        theme_changed = self.apply_saved_prefs()
+        msg = f"Imported {len(done)} setting(s)."
+        later = later_note(done)
+        if later:
+            msg += " " + later
+        logging.getLogger(__name__).info(
+            "Imported %d setting(s): %s", len(done), ", ".join(done))
+        if theme_changed:
+            # The theme change rebuilds the tabs on the next tick (see
+            # _on_theme_combo_changed): write the message to the new ones.
+            QTimer.singleShot(0, lambda: self._show_prefs_message(msg))
+        else:
+            self._show_prefs_message(msg)
+
+    def _show_prefs_message(self, text: str) -> None:
+        """Put ``text`` on the Settings tab's status line, and on the
+        viewer's status toast. The launcher has no status bar, so its
+        Settings tab is brought forward instead."""
+        label = getattr(self, "_prefs_status_label", None)
+        if label is not None:
+            try:
+                label.setText(
+                    f"<span style='color:{_T()['accent']};'>{_esc(text)}</span>")
+            except RuntimeError:  # the tab was rebuilt under us
+                pass
+        if getattr(self, "_settings_launcher_mode", False):
+            tabs = getattr(self, "tabs", None)
+            if tabs is not None:
+                for i in range(tabs.count()):
+                    if tabs.tabText(i) == "Settings":
+                        tabs.setCurrentIndex(i)
+                        break
+        else:
+            self.statusBar().showMessage(text, 8000)
+
+    def apply_saved_prefs(self) -> bool:
+        """Show the saved preferences again after they changed underneath
+        (Import Settings). Each control is set through its own handler, so
+        the board view, Topology diagram and Design issues panel follow as
+        they do when the user clicks it; a control already showing the
+        saved value is left alone. Returns whether the theme changed (its
+        refresh rebuilds the tabs on the next tick)."""
+        from fypa.viewer import prefs
+        from fypa.viewer.product_mode import stored_mode
+        from fypa.viewer.theme import load_saved_theme_mode
+
+        def _check(name: str, on: bool) -> None:
+            box = getattr(self, name, None)
+            if box is not None and box.isChecked() != on:
+                box.setChecked(on)        # toggled -> its handler saves + applies
+
+        # View options.
+        self._set_markers_always_on_top(prefs.load_markers_always_on_top())
+        set_origin = getattr(self, "_set_show_board_origin", None)
+        if callable(set_origin) and getattr(self, "_gl_viewer", None) is not None:
+            set_origin(prefs.load_show_board_origin())
+        _check("relief_axis_box", prefs.load_show_relief_axis())
+        spin = getattr(self, "_settings_via_opacity_spin", None)
+        if spin is not None:
+            pct = int(round(prefs.load_via_no_current_opacity() * 100))
+            if spin.value() != pct:
+                spin.setValue(pct)        # valueChanged -> saves + applies to the 3D vias
+
+        # General options and notices.
+        _check("_settings_auto_solve_check", prefs.load_auto_solve_on_import())
+        _check("_settings_bridge_notice_check", prefs.load_show_bridge_notice())
+        _check("_settings_issues_popup_check", prefs.load_show_issues_popup())
+        _check("_settings_setup_chooser_check", prefs.load_show_setup_chooser())
+        _check("_settings_board_only_check", prefs.load_show_board_only_warning())
+
+        # Capacitor part-number names: drop the cached capacitor rows too.
+        editor = getattr(self, "_settings_pn_keys_editor", None)
+        keys = prefs.load_part_number_keys()
+        if editor is not None and editor.items() != keys:
+            editor.set_items(keys)        # quiet: no ``changed``, so no re-save
+            invalidate = getattr(self, "_invalidate_caps_cache", None)
+            if callable(invalidate):
+                invalidate(repopulate=False, heavy=True)
+                sync = getattr(self, "_sync_capmodels_page", None)
+                if callable(sync):
+                    sync()
+
+        # Topology diagram's View options (built with the Topology tab).
+        for name, on in (
+                ("_topology_cascade_act", prefs.load_topology_cascade()),
+                ("_topology_bridges_act", prefs.load_topology_show_bridges()),
+                ("_topology_add_act", prefs.load_topology_show_add_handles()),
+                ("_topology_gauges_act", prefs.load_topology_show_gauges()),
+                ("_topology_gauge_text_act", prefs.load_topology_gauge_style() == "text"),
+                ("_topology_port_v_act", prefs.load_topology_port_voltages())):
+            _check(name, on)
+
+        # Defaults for new designs (an open design keeps its own values).
+        combo = getattr(self, "_default_quality_combo", None)
+        if combo is not None:
+            idx = combo.findData(prefs.load_default_solve_quality())
+            if idx >= 0 and idx != combo.currentIndex():
+                combo.setCurrentIndex(idx)
+        _check("_settings_default_electrothermal_check",
+               prefs.load_default_electrothermal())
+        _check("_settings_default_adaptive_gain_check",
+               prefs.load_adaptive_regulator_gain())
+
+        # Solve and performance choices (they act from the next solve).
+        _check("_settings_subprocess_check", prefs.load_solve_in_subprocess())
+        if hasattr(self, "_settings_cuda"):
+            self._settings_cuda.refresh()
+        _check("_settings_run_ask_check", prefs.load_run_ask_loads())
+        _check("_settings_sens_enabled_check", prefs.load_sensitivity_enabled())
+        _check("_settings_sens_per_rail_check",
+               prefs.load_sensitivity_per_rail())
+        _check("_settings_sens_share_check", prefs.load_sensitivity_share())
+        _check("_settings_sens_trim_check", prefs.load_sensitivity_trim())
+        combo = getattr(self, "_settings_fuse_combo", None)
+        if combo is not None:
+            idx = combo.findData(prefs.load_fuse_backend())
+            if idx >= 0 and idx != combo.currentIndex():
+                combo.setCurrentIndex(idx)
+
+        # Product mode: the viewer's menu-bar chip and tabs follow; the
+        # launcher's mode cards are redrawn with its Home tab.
+        mode = stored_mode()
+        if callable(getattr(self, "_set_product_mode", None)):
+            if mode != self._product_mode():
+                self._set_product_mode(mode)
+        else:
+            refresh_home = getattr(self, "_refresh_home_tab", None)
+            if callable(refresh_home):
+                refresh_home()
+
+        # Theme last: its refresh rebuilds the tabs, from the values above.
+        theme = load_saved_theme_mode()
+        combo = getattr(self, "_theme_combo", None)
+        scheme = prefs.load_colour_scheme()
+        if hasattr(self, "_scheme_combo"):
+            with QSignalBlocker(self._scheme_combo):
+                self._scheme_combo.setCurrentIndex(self._scheme_combo.findData(scheme))
+            self._toolbar_labels.setChecked(prefs.view_option("captions"))
+            self._view_3d_hint.setChecked(prefs.view_option("view_3d_hint", True))
+            for key, box in self._appearance_choices.items():
+                box.setCurrentIndex(max(0, box.findData(prefs.view_option(key, ""))))
+        if combo is None or (theme == current_theme_mode() and scheme == current_colour_scheme()):
+            return False
+        idx = combo.findData(theme)
+        if idx < 0:
+            return False
+        with QSignalBlocker(combo):
+            combo.setCurrentIndex(idx)
+        self._on_theme_combo_changed(idx)
+        return True
 
     # --- Capacitor part-number parameter names --------------------------------
 
@@ -710,12 +1289,21 @@ class _SettingsTabMixin:
 
     def _build_design_inputs_widget(self) -> QWidget:
         """The Properties tab's editable half: every input that changes the
-        solve result for THIS design - physics, mesh, via fill, stackup and
-        the capacitor loop-inductance knobs - plus Re-run Solver / Reload
-        Design / Reset.
+        solve result for THIS design, in two sections, plus Re-run Solver /
+        Reload Design / Reset:
+
+        * *Board* - what the real board is: assembly variant, copper and via
+          plating, the thermal environment, conductive via fill, stackup.
+        * *Analysis* - how FYPA solves it: solve quality, model options,
+          electro-thermal coupling and adaptive SMPS gain, mesh. A newly
+          opened design starts from Settings > Solver > Defaults for new
+          designs; from then on these are the design's own, and its result
+          records them.
+
+        The capacitor loop-inductance knobs are on the Capacitors tab.
 
         Editing a field does NOT immediately re-solve; the field is outlined
-        as out of date and the Solve button appears. Widget attribute
+        as out of date and the Run button appears. Widget attribute
         names are unchanged from when these lived on the Settings tab, so
         the shared reset / dirty / gather code finds them as before."""
         t = _T()
@@ -730,15 +1318,29 @@ class _SettingsTabMixin:
             f" font-weight: 600; }}")
         outer.addWidget(heading)
         intro = QLabel(
-            "What the real board is - the base result is solved with these. "
-            "Set them to match your fabrication and operating conditions, "
-            "then press <b>Re-run Solver</b> (or Solve). To try "
-            "alternatives without changing the base, use the "
-            "<b>What-If</b> button on the heatmap."
+            "The base result is solved with these. Change a value, then "
+            "press <b>Re-run Solver</b> (or Run). To try alternatives "
+            "without changing the base, use the <b>What-If</b> button on "
+            "the board."
         )
         intro.setWordWrap(True)
         intro.setStyleSheet(f"QLabel {{ color: {t['fg_label']}; }}")
         outer.addWidget(intro)
+
+        def section_heading(title: str, note: str) -> None:
+            head = QLabel(title)
+            head.setStyleSheet(
+                f"QLabel {{ color: {t['fg_strong']}; font-size: 14px;"
+                f" font-weight: 600; padding: 8px 0 2px 0;"
+                f" border-bottom: 1px solid {t['border']}; }}")
+            outer.addWidget(head)
+            text = QLabel(note)
+            text.setWordWrap(True)
+            text.setStyleSheet(f"QLabel {{ color: {t['fg_label']}; }}")
+            outer.addWidget(text)
+
+        def fields(keys) -> tuple:
+            return tuple(f for f in self._SETTINGS_FIELDS if f[0] in keys)
 
         prjpcb = ""
         pcbdoc = ""
@@ -756,20 +1358,54 @@ class _SettingsTabMixin:
             lbl.setWordWrap(True)
             outer.addWidget(lbl)
 
+        # ================= Board: what the real board is =================
+        section_heading(
+            "Board",
+            "What the real board is. Set these to match your fabrication "
+            "and operating conditions.")
+
         # ----- Assembly variant (Altium) -----
         outer.addWidget(self._build_variant_picker())
 
-        # ----- Physics group -----
-        solve_box = self._make_settings_group(
-            "Physics",
-            self._SETTINGS_FIELDS,
+        # ----- Copper and via plating -----
+        outer.addWidget(self._make_settings_group(
+            "Copper and via plating",
+            fields(self._BOARD_COPPER_FIELD_KEYS),
             source=self._solve_settings,
             attr_prefix="settings_edit_",
-            # The conductive-fill resistivity field is rebuilt in its own
-            # "Conductive via fill" group below (alongside the mode + material
-            # pickers), and the mesh fields get their own group.
-            skip_keys={"conductive_fill_resistivity_ohm_mm"}
-            | set(self._MESH_FIELD_KEYS),
+        ))
+
+        # ----- Thermal environment -----
+        # The board's operating temperature and how readily it sheds heat.
+        # The heat transfer coefficient is used only by the electro-thermal
+        # solve (Analysis below), which greys it while off.
+        outer.addWidget(self._make_settings_group(
+            "Thermal",
+            fields(self._THERMAL_FIELD_KEYS),
+            source=self._solve_settings,
+            attr_prefix="settings_edit_",
+        ))
+
+        # ----- Conductive via fill group -----
+        outer.addWidget(self._build_conductive_fill_box())
+
+        # ----- Stackup copper-thickness group -----
+        outer.addWidget(self._build_stackup_settings_box())
+
+        # ================= Analysis: how FYPA solves it =================
+        section_heading(
+            "Analysis",
+            "How FYPA solves this design. A design you open starts from "
+            "<i>Settings &gt; Solver &gt; Defaults for new designs</i>; "
+            "changes here apply to this design only.")
+        outer.addWidget(self._build_quality_box())
+
+        # ----- Model options -----
+        model_box = self._make_settings_group(
+            "Model",
+            fields(self._MODEL_FIELD_KEYS),
+            source=self._solve_settings,
+            attr_prefix="settings_edit_",
         )
         self._settings_area_weighted_check = QCheckBox(
             "Weight multi-pin coupling by pad area")
@@ -784,6 +1420,40 @@ class _SettingsTabMixin:
         )
         self._settings_area_weighted_check.toggled.connect(
             self._on_settings_field_changed)
+        # Adaptive SMPS regulator-gain iteration. Same attribute name +
+        # handler as before, so the solve-time reads and resolve-enable logic
+        # are unchanged. Enabled only for designs with an auto-gain SMPS
+        # regulator; _refresh_solve_stale_overlay keeps the enabled state in
+        # sync as the design changes. The design's own choice: its result
+        # records it, and a design opened without one starts from the
+        # Settings > Solver default.
+        self._adaptive_gain_check = QCheckBox("Adaptive SMPS gain")
+        _ag_on = self._design_adaptive_gain(getattr(self, "metadata", None))
+        self._adaptive_gain_check.setChecked(
+            load_adaptive_regulator_gain() if _ag_on is None else _ag_on)
+        _ag_has_smps = _viewer_has_adaptive_smps(
+            getattr(self, "metadata", None),
+            getattr(self, "_loaded_project", None),
+        )
+        self._adaptive_gain_check.setEnabled(_ag_has_smps)
+        self._adaptive_gain_check.setToolTip(
+            "When checked, re-solve iterates SMPS regulator gain using the "
+            "solved input voltage (includes SERIES and copper IR drop). LDO "
+            "regulators are unaffected. Adds extra solve time."
+            if _ag_has_smps else
+            "Requires a REGULATOR with PDN_REGULATOR_TYPE=SMPS and no PDN_GAIN "
+            "(auto-gain). LDO regulators and manual PDN_GAIN are not iterated."
+        )
+        self._adaptive_gain_check.toggled.connect(self._on_adaptive_gain_toggled)
+        _model_layout = model_box.layout()
+        if _model_layout is not None:
+            _model_layout.addRow(self._settings_area_weighted_check)
+            _model_layout.addRow(self._adaptive_gain_check)
+        outer.addWidget(model_box)
+
+        # ----- Electro-thermal coupling -----
+        thermal_box = QGroupBox("Electro-thermal")
+        thermal_form = QFormLayout(thermal_box)
         # Coupled electro-thermal solve. Off by default: with it off the
         # solve is bit-identical to an isothermal run, so every existing
         # result is reproduced exactly.
@@ -797,9 +1467,9 @@ class _SettingsTabMixin:
             "rises ~0.39 %/K, so a heavily loaded rail can read 10-20 % "
             "optimistic without this.\n\n"
             "Heat leaves the board through both faces at the 'Board heat "
-            "transfer coefficient' above; with 'Spread heat across the "
-            "board' it first spreads through every net's copper, the "
-            "laminate and the vias. Costs one extra factorisation per "
+            "transfer coefficient' (Board > Thermal); with 'Spread heat "
+            "across the board' it first spreads through every net's copper, "
+            "the laminate and the vias. Costs one extra factorisation per "
             "iteration (typically 3-8).\n\n"
             "Off = isothermal at the board temperature (the default)."
         )
@@ -825,55 +1495,15 @@ class _SettingsTabMixin:
         )
         self._settings_thermal_spreading_check.toggled.connect(
             self._on_settings_field_changed)
-        _solve_layout = solve_box.layout()
-        if _solve_layout is not None:
-            _solve_layout.addRow(self._settings_area_weighted_check)
-            _solve_layout.addRow(self._settings_electrothermal_check)
-            _solve_layout.addRow(self._settings_thermal_spreading_check)
+        thermal_form.addRow(self._settings_electrothermal_check)
+        thermal_form.addRow(self._settings_thermal_spreading_check)
+        outer.addWidget(thermal_box)
         self._apply_electrothermal_enabled()
-        # Adaptive SMPS regulator-gain iteration. Same attribute name +
-        # handler as before, so the solve-time reads and resolve-enable logic
-        # are unchanged. Enabled only for designs with an auto-gain SMPS
-        # regulator; _refresh_solve_stale_overlay keeps the enabled state in
-        # sync as the design changes.
-        self._adaptive_gain_check = QCheckBox("Adaptive SMPS gain")
-        self._adaptive_gain_check.setChecked(load_adaptive_regulator_gain())
-        _ag_has_smps = _viewer_has_adaptive_smps(
-            getattr(self, "metadata", None),
-            getattr(self, "_loaded_project", None),
-        )
-        self._adaptive_gain_check.setEnabled(_ag_has_smps)
-        self._adaptive_gain_check.setToolTip(
-            "When checked, re-solve iterates SMPS regulator gain using the "
-            "solved input voltage (includes SERIES and copper IR drop). LDO "
-            "regulators are unaffected. Adds extra solve time."
-            if _ag_has_smps else
-            "Requires a REGULATOR with PDN_REGULATOR_TYPE=SMPS and no PDN_GAIN "
-            "(auto-gain). LDO regulators and manual PDN_GAIN are not iterated."
-        )
-        self._adaptive_gain_check.toggled.connect(self._on_adaptive_gain_toggled)
-        if _solve_layout is not None:
-            _solve_layout.addRow(self._adaptive_gain_check)
-        outer.addWidget(solve_box)
 
-        # ----- Conductive via fill group -----
-        outer.addWidget(self._build_conductive_fill_box())
-
-        # ----- Stackup copper-thickness group -----
-        outer.addWidget(self._build_stackup_settings_box())
-
-        # ----- Advanced (collapsed): mesh accuracy + capacitor loop knobs.
-        # Neither describes the board itself, so they stay out of the way.
-        advanced_body = QWidget()
-        advanced_layout = QVBoxLayout(advanced_body)
-        advanced_layout.setContentsMargins(0, 0, 0, 0)
-        advanced_layout.setSpacing(12)
-
-        # ----- Mesh group (accuracy, not physics) -----
+        # ----- Mesh (collapsed): accuracy, mostly set by Solve quality -----
         mesh_box = self._make_settings_group(
-            "Mesh (accuracy and speed - not physics)",
-            tuple(f for f in self._SETTINGS_FIELDS
-                  if f[0] in self._MESH_FIELD_KEYS),
+            "Standard mesh settings and geometry precision",
+            fields(self._MESH_FIELD_KEYS),
             source=self._solve_settings,
             attr_prefix="settings_edit_",
         )
@@ -891,41 +1521,29 @@ class _SettingsTabMixin:
         )
         self._settings_adaptive_check.toggled.connect(
             self._on_settings_field_changed)
+        self._settings_micro_scale_check = QCheckBox(
+            "Micro-scale geometry (thin films)")
+        self._settings_micro_scale_check.setChecked(
+            bool(getattr(self._solve_settings, "micro_scale", False)))
+        self._settings_micro_scale_check.setToolTip(
+            "For copper (or a resistive film) only a few microns wide, such "
+            "as an on-chip heater. Copper snaps to a 0.1 µm grid instead of "
+            "1 µm, and each source or sink pad ties together only the copper "
+            "within 0.1 µm of it instead of 5 µm. At the PCB defaults a "
+            "3.8 µm strip meshes as 4 µm and each terminal shorts 5 µm of "
+            "it. Draw such geometry on a 0.1 µm grid. Off for PCBs (the "
+            "default): the coarser grid absorbs more float noise."
+        )
+        self._settings_micro_scale_check.toggled.connect(
+            self._on_settings_field_changed)
         _mesh_layout = mesh_box.layout()
         if _mesh_layout is not None:
             _mesh_layout.addRow(self._settings_adaptive_check)
-        advanced_layout.addWidget(mesh_box)
-
-        # ----- Capacitor loop-inductance group -----
-        # Analysis knobs for the Capacitors tab - no FEM re-solve; the
-        # group's own button re-runs identification + Tier 1 in place.
-        caploop_box = self._make_settings_group(
-            "Capacitor loop inductance (applied by Re-run "
-            "Capacitor Check)",
-            self._SETTINGS_CAPLOOP_FIELDS,
-            source=self._caploop_settings(),
-            attr_prefix="settings_edit_cl_",
-        )
-        _cl_layout = caploop_box.layout()
-        if _cl_layout is not None:
-            cl_btn = QPushButton("Re-run Capacitor Check")
-            cl_btn.setToolTip(
-                "Apply the values above to the Capacitors tab - "
-                "re-identifies escape vias / cavities and recomputes "
-                "the Tier-1 inductances. No FEM re-solve.")
-            cl_btn.clicked.connect(self._on_rerun_cap_check)
-            cl_row = QHBoxLayout()
-            cl_row.addWidget(cl_btn)
-            cl_row.addStretch(1)
-            _cl_layout.addRow(cl_row)
-        advanced_layout.addWidget(caploop_box)
-        # AC-only: hidden in DC mode (fypa.viewer.product_mode).
-        self._settings_caploop_box = caploop_box
-        caploop_box.setVisible(self._product_mode() == "ac")
-        advanced, _adv_header = self._make_collapsible_section(
-            "Advanced - mesh accuracy and capacitor loop inductance",
-            advanced_body, expanded=False)
-        outer.addWidget(advanced)
+            _mesh_layout.addRow(self._settings_micro_scale_check)
+        self._sync_solve_quality()
+        mesh_section, _mesh_header = self._make_collapsible_section(
+            "Mesh settings", mesh_box, expanded=False)
+        outer.addWidget(mesh_section)
 
         # ----- Status line + buttons -----
         self._settings_status_label = QLabel("")
@@ -1304,28 +1922,16 @@ class _SettingsTabMixin:
             combo.setCurrentIndex(target)
             combo.blockSignals(False)
 
-    def _build_appearance_settings_box(self) -> QWidget:
+    def _build_appearance_settings_box(self) -> QGroupBox:
         """Theme picker (Dark / Light). The choice is persisted via
         :func:`save_theme_mode` and applied to the running QApplication
         immediately - the viewer window is rebuilt so the inline-styled
         widgets (layer list, tables, side panel) pick up the new colours.
         """
         t = _T()
-        box = QGroupBox("Appearance")
-        box.setStyleSheet(
-            f"QGroupBox {{ border: 1px solid {t['border']}; border-radius: 4px;"
-            f"            margin-top: 14px; padding: 12px;"
-            f"            background-color: {t['bg']}; }}"
-            f"QGroupBox::title {{ subcontrol-origin: margin; left: 12px;"
-            f"                   padding: 0 6px; color: {t['fg_strong']};"
-            f"                   font-weight: 600; }}"
-        )
-
+        box = QGroupBox()
         form = QFormLayout(box)
-        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        form.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
-        form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(8)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
 
         self._theme_combo = QComboBox()
         self._theme_combo.addItem("Dark", "dark")
@@ -1340,12 +1946,43 @@ class _SettingsTabMixin:
             "matches the rest of the tooling; Light is friendlier in "
             "bright rooms. The choice is remembered for the next launch."
         )
-        self._fit_combo_width(self._theme_combo)
         self._theme_combo.currentIndexChanged.connect(self._on_theme_combo_changed)
 
-        label_widget = QLabel("Colour theme")
+        label_widget = QLabel("Theme")
         label_widget.setStyleSheet(f"QLabel {{ color: {t['fg']}; }}")
         form.addRow(label_widget, self._theme_combo)
+        self._scheme_combo = QComboBox()
+        for scheme in ("original", "blue"):
+            self._scheme_combo.addItem(scheme.title(), scheme)
+        self._scheme_combo.setCurrentIndex(self._scheme_combo.findData(current_colour_scheme()))
+        self._scheme_combo.currentIndexChanged.connect(self._on_theme_combo_changed)
+        form.addRow("Colour scheme", self._scheme_combo)
+        self._toolbar_labels = QCheckBox("Show toolbar captions")
+        self._toolbar_labels.setChecked(prefs.view_option("captions"))
+        self._toolbar_labels.toggled.connect(lambda on: self._view_pref("captions", on))
+        form.addRow("Canvas", self._toolbar_labels)
+        self._view_3d_hint = QCheckBox("Show the 3D view controls hint")
+        self._view_3d_hint.setChecked(prefs.view_option("view_3d_hint", True))
+        self._view_3d_hint.setToolTip(
+            "When checked, the 3D view shows a small box in the bottom-right "
+            "corner of the canvas with its mouse and key controls. Applies "
+            "immediately; persists across launches.")
+        self._view_3d_hint.toggled.connect(
+            lambda on: self._view_pref("view_3d_hint", bool(on)))
+        form.addRow("3D view", self._view_3d_hint)
+        from fypa.viewer.realistic import MASK_COLOURS, FINISHES, SILK_COLOURS
+        self._appearance_choices = {}
+        for key, title, choices in (("mask", "Solder mask", MASK_COLOURS),
+                                    ("finish", "Surface finish", FINISHES),
+                                    ("silk", "Silkscreen", SILK_COLOURS)):
+            picker = QComboBox()
+            for value, label, _colour in choices:
+                picker.addItem(label, value)
+            picker.setCurrentIndex(max(0, picker.findData(prefs.view_option(key, ""))))
+            picker.currentIndexChanged.connect(
+                lambda i, name=key, widget=picker: self._view_pref(name, widget.itemData(i)))
+            form.addRow(title, picker)
+            self._appearance_choices[key] = picker
 
         # High-quality zoom (supersampling / SSAA). When on, the heatmap
         # canvas renders oversized and downsamples, so thin copper and
@@ -1370,15 +2007,8 @@ class _SettingsTabMixin:
         ssaa_label.setStyleSheet(f"QLabel {{ color: {t['fg']}; }}")
         form.addRow(ssaa_label, self._ssaa_check)
 
-        # Status / hint line. Starts with the static usage hint and is
-        # overwritten by :meth:`_on_theme_combo_changed` to confirm a
-        # toggle took effect and prompt the user to restart.
         self._theme_status_label = QLabel(
-            f"<span style='color:{t['fg_hint']};'>"
-            "Dark by default. Switching here saves the choice and updates "
-            "the menubar and dialogs immediately; restart FYPA for the "
-            "side panel and tables to repaint."
-            "</span>"
+            "The theme and colour scheme apply immediately. Board colours are independent."
         )
         self._theme_status_label.setWordWrap(True)
         form.addRow(QLabel(""), self._theme_status_label)
@@ -1390,6 +2020,16 @@ class _SettingsTabMixin:
         save_supersampling_enabled(bool(checked))
         if self._gl_viewer is not None:
             self._gl_viewer.set_supersampling(bool(checked))
+
+    def _view_pref(self, key, value):
+        prefs.save_view_option(key, value)
+        for window in QApplication.topLevelWidgets():
+            if getattr(window, "_canvas", None) is not None:
+                window._canvas.sync()
+                window._gl_viewer.update()
+            position_tag = getattr(window, "_position_view_mode_tag", None)
+            if callable(position_tag):
+                position_tag()
 
     def _on_theme_combo_changed(self, _idx: int) -> None:
         """Handle the user picking a different theme from the combobox.
@@ -1407,8 +2047,10 @@ class _SettingsTabMixin:
         mode = self._theme_combo.currentData()
         if not isinstance(mode, str) or mode not in _THEME_PRESETS:
             return
-        if mode == current_theme_mode():
+        scheme = self._scheme_combo.currentData()
+        if mode == current_theme_mode() and scheme == current_colour_scheme():
             return
+        prefs.save_colour_scheme(scheme)
         save_theme_mode(mode)
         app = QApplication.instance()
         if app is not None:
@@ -1421,7 +2063,16 @@ class _SettingsTabMixin:
                 f"Theme set to <b>{_esc(mode.capitalize())}</b>. "
                 "Refreshing widgets…</span>"
             )
-        QTimer.singleShot(0, self._refresh_inline_theme)
+        for window in QApplication.topLevelWidgets():
+            refresh = getattr(window, "_refresh_inline_theme", None)
+            # A second viewer can still be under construction while the event
+            # loop is running. Its board and tab indices must already exist.
+            if callable(refresh) and getattr(window,"_settings_pages",None) is not None:
+                QTimer.singleShot(0, window, refresh)
+        for widget in QApplication.allWidgets():
+            sheet = getattr(widget, "_theme_sheet", None)
+            if sheet is not None:
+                widget.setStyleSheet(sheet(_T()))
 
     @staticmethod
     def _fmt_settings_value(v) -> str:
@@ -1440,11 +2091,20 @@ class _SettingsTabMixin:
     _parse_settings_value = staticmethod(_parse_numeric_text)
 
     def _on_settings_reset(self) -> None:
-        """Restore every Properties-tab solve input to its built-in default. The
-        user still has to press Re-run Solver to commit. (The Settings tab's
-        Display options have their own reset.)"""
+        """Restore every Properties-tab solve input to the value a newly
+        opened design starts with: the built-in defaults, and Settings >
+        Solver > Defaults for new designs for solve quality, electro-thermal
+        and adaptive SMPS gain. The user still has to press Re-run Solver
+        to commit. (The Settings tab's Display options have their own
+        reset.)"""
         from fypa.altium.loader import SolveSettings as _SolveSettings
-        defaults = _SolveSettings()
+        defaults = _SolveSettings(**prefs.new_design_solve_defaults())
+        ag = getattr(self, "_adaptive_gain_check", None)
+        if ag is not None:
+            ag.setChecked(prefs.load_adaptive_regulator_gain())
+        quality = getattr(self, "_solve_quality_combo", None)
+        if quality is not None:
+            quality.setCurrentIndex(quality.findData(defaults.quality))
         for key, *_ in self._SETTINGS_FIELDS:
             edit = getattr(self, f"settings_edit_{key}", None)
             if edit is not None:
@@ -1452,6 +2112,9 @@ class _SettingsTabMixin:
         chk = getattr(self, "_settings_adaptive_check", None)
         if chk is not None:
             chk.setChecked(bool(defaults.adaptive_mesh))
+        ms = getattr(self, "_settings_micro_scale_check", None)
+        if ms is not None:
+            ms.setChecked(bool(defaults.micro_scale))
         et = getattr(self, "_settings_electrothermal_check", None)
         if et is not None:
             et.setChecked(bool(defaults.electrothermal))
@@ -1501,13 +2164,18 @@ class _SettingsTabMixin:
         field is dirty."""
         any_dirty = False
         mark = self._mark_field_dirty
+        quality = getattr(self, "_solve_quality_combo", None)
+        manual = quality is None or quality.currentData() == "standard"
+        if quality is not None:
+            any_dirty = quality.currentData() != self._solve_settings.quality
+            mark(quality, any_dirty)
 
         for key, *_ in self._SETTINGS_FIELDS:
             edit = getattr(self, f"settings_edit_{key}", None)
             if edit is None:
                 continue
             baseline = getattr(self._solve_settings, key, None)
-            if baseline is None:
+            if baseline is None or (not manual and key in self._MESH_FIELD_KEYS):
                 mark(edit, False)
                 continue
             try:
@@ -1520,9 +2188,16 @@ class _SettingsTabMixin:
 
         chk = getattr(self, "_settings_adaptive_check", None)
         if chk is not None:
-            dirty = bool(chk.isChecked()) != bool(
+            dirty = manual and bool(chk.isChecked()) != bool(
                 getattr(self._solve_settings, "adaptive_mesh", False))
             mark(chk, dirty)
+            any_dirty = any_dirty or dirty
+
+        ms = getattr(self, "_settings_micro_scale_check", None)
+        if ms is not None:
+            dirty = bool(ms.isChecked()) != bool(
+                getattr(self._solve_settings, "micro_scale", False))
+            mark(ms, dirty)
             any_dirty = any_dirty or dirty
 
         aw = getattr(self, "_settings_area_weighted_check", None)
@@ -1609,6 +2284,121 @@ class _SettingsTabMixin:
 
         return any_dirty
 
+    def _show_solve_quality(self) -> None:
+        self.tabs.setCurrentIndex(self._properties_tab_index)
+        self._solve_quality_combo.setFocus(Qt.ShortcutFocusReason)
+
+    def _mesh_form_values(self) -> dict:
+        """The Properties tab's solve quality and mesh fields, for a
+        re-solve (a new import replaces the quality with the Settings >
+        Solver default). The launcher has no Properties tab: its quality is
+        that default, kept in its settings."""
+        if getattr(self, "_settings_launcher_mode", False):
+            return {"quality": self._solve_settings.quality}
+        quality = self._solve_quality_combo.currentData()
+        values = {"quality": quality, "adaptive_mesh": self._settings_adaptive_check.isChecked()}
+        for key, label, *_ in self._SETTINGS_FIELDS:
+            if key not in self._MESH_FIELD_KEYS:
+                continue
+            text = getattr(self, f"settings_edit_{key}").text().strip()
+            try:
+                values[key] = self._parse_settings_value(text)
+            except ValueError:
+                if quality == "standard":
+                    raise ValueError(f"{label!r}: not a number ({text!r})")
+                # An unfinished Standard edit must not block a fixed preset.
+                values[key] = getattr(self._solve_settings, key)
+        return values
+
+    def _gerber_initial_settings(self, metadata):
+        """Use the new Gerber board's own physics with the selected mesh,
+        starting from the Settings > Solver defaults for new designs."""
+        from dataclasses import replace
+        from fypa.altium.loader import SolveSettings
+
+        return replace(SolveSettings.from_metadata(metadata),
+                       **{**self._mesh_form_values(),
+                          **prefs.new_design_solve_defaults()})
+
+    def _build_quality_box(self) -> QGroupBox:
+        box = QGroupBox("Solve quality")
+        layout = QVBoxLayout(box)
+        combo = self._solve_quality_combo = QComboBox()
+        combo.setAccessibleName("Solve quality")
+        for key in QUALITY_NOTES:
+            combo.addItem(self._quality_label(key), key)
+        combo.setCurrentIndex(combo.findData(self._solve_settings.quality))
+        self._fit_combo_width(combo)
+        layout.addWidget(combo, 0, Qt.AlignLeft)
+        self._solve_quality_note = QLabel()
+        self._solve_quality_note.setWordWrap(True)
+        layout.addWidget(self._solve_quality_note)
+        self._solve_quality_note.setText(QUALITY_NOTES[combo.currentData()])
+        combo.currentIndexChanged.connect(self._sync_solve_quality)
+        combo.currentIndexChanged.connect(self._on_settings_field_changed)
+        return box
+
+    def _sync_solve_quality(self) -> None:
+        quality = self._solve_quality_combo.currentData()
+        self._solve_quality_note.setText(QUALITY_NOTES[quality])
+        manual = quality == "standard"
+        for key in self._MESH_FIELD_KEYS:
+            edit = getattr(self, f"settings_edit_{key}", None)
+            if edit is not None:
+                edit.setEnabled(manual)
+        self._settings_adaptive_check.setEnabled(manual)
+
+    def _restore_mesh_controls(self) -> None:
+        """Reopening a saved solution may replace another board in place."""
+        from PySide6.QtCore import QSignalBlocker
+
+        settings = self._solve_settings
+        combo = self._solve_quality_combo
+        with QSignalBlocker(combo):
+            combo.setCurrentIndex(combo.findData(settings.quality))
+        for key in self._MESH_FIELD_KEYS:
+            edit = getattr(self, f"settings_edit_{key}")
+            with QSignalBlocker(edit):
+                edit.setText(self._fmt_settings_value(getattr(settings, key)))
+        with QSignalBlocker(self._settings_adaptive_check):
+            self._settings_adaptive_check.setChecked(settings.adaptive_mesh)
+        for key in ("micro_scale", "electrothermal", "thermal_spreading"):
+            box = getattr(self, f"_settings_{key}_check")
+            with QSignalBlocker(box):
+                box.setChecked(bool(getattr(settings, key)))
+        edit = self.settings_edit_heat_transfer_w_per_m2k
+        with QSignalBlocker(edit):
+            edit.setText(self._fmt_settings_value(settings.heat_transfer_w_per_m2k))
+        self._apply_electrothermal_enabled()
+        self._sync_solve_quality()
+        self._update_settings_field_styles()
+
+    @staticmethod
+    def _design_adaptive_gain(metadata) -> bool | None:
+        """Whether *metadata*'s solve iterated adaptive SMPS gain, or None
+        when it doesn't say (a load-only stub, or an older result)."""
+        info = metadata.get("regulator_adaptive_gain") if isinstance(
+            metadata, dict) else None
+        enabled = info.get("enabled") if isinstance(info, dict) else None
+        return enabled if isinstance(enabled, bool) else None
+
+    def _show_design_adaptive_gain(self, metadata, *, new_design: bool) -> None:
+        """Set the Adaptive SMPS gain box to the design now in this window:
+        what its result was solved with, else - for a design just opened -
+        the Settings > Solver default. The same design with nothing
+        recorded (a load-only reload) keeps the box as it is."""
+        chk = getattr(self, "_adaptive_gain_check", None)
+        if chk is None:
+            return
+        on = self._design_adaptive_gain(metadata)
+        if on is None:
+            if not new_design:
+                return
+            on = prefs.load_adaptive_regulator_gain()
+        if chk.isChecked() != on:
+            with QSignalBlocker(chk):
+                chk.setChecked(on)
+
     def _on_electrothermal_toggled(self, _checked: bool) -> None:
         """Grey the heat-transfer field when the coupled solve is off - it
         has no effect there, and a live-looking field that does nothing is
@@ -1629,7 +2419,8 @@ class _SettingsTabMixin:
             "How readily the board sheds heat to ambient, both faces "
             "combined. Lower = hotter copper = larger IR drop."
             if on else
-            "Enabled by 'Coupled electro-thermal solve (self-heating)'."
+            "Enabled by 'Coupled electro-thermal solve (self-heating)' under "
+            "Analysis > Electro-thermal."
         )
 
     def _on_settings_field_changed(self, *_args) -> None:

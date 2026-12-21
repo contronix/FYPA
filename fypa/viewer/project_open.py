@@ -31,48 +31,72 @@ from fypa.viewer.settings_tab import _SettingsTabMixin
 from fypa.viewer.solve_worker import _choose_pcbdoc, _SolveProgressUpdater, _SolveWorker
 
 
-_ALTIUM_PICK = ("Pick a .PrjPcb (or a .PcbDoc on its own when you don't have "
-                "the project)")
+# One Open Design for every design FYPA reads, as in FYTA: the file type
+# picks the importer. A .fypa project is offered too, except for a clean open
+# (a project file has no caches of its own to ignore).
+OPEN_DESIGN_LABEL = "&Open Design…"
+OPEN_DESIGN_CLEAN_LABEL = "Open Design (&Clean)…"
+OPEN_DESIGN_CLEAN_SHORTCUT = "Ctrl+Shift+L"
+
+_DESIGN_TYPES = ("Altium project or board (*.PrjPcb *.PcbDoc);;"
+                 "KiCad project or board (*.kicad_pro *.kicad_pcb)")
+DESIGN_FILTER = ("Designs (*.PrjPcb *.PcbDoc *.kicad_pro *.kicad_pcb *.fypa);;"
+                 f"{_DESIGN_TYPES};;FYPA project (*.fypa);;All files (*)")
+CLEAN_DESIGN_FILTER = ("Designs (*.PrjPcb *.PcbDoc *.kicad_pro *.kicad_pcb);;"
+                       f"{_DESIGN_TYPES};;All files (*)")
 
 
-def pick_altium_design(parent, start_dir: str = "", *,
-                       clean: bool = False) -> Path | None:
-    """File dialog for File > Import Altium Design[ (Clean)]: a ``.PrjPcb``,
-    or a ``.PcbDoc`` for a board-only import. ``None`` when cancelled."""
+def pick_design(parent, start_dir: str = "", *,
+                clean: bool = False) -> Path | None:
+    """File dialog for File > Open Design[ (Clean)] and the launcher cards:
+    an Altium ``.PrjPcb`` or ``.PcbDoc``, a KiCad ``.kicad_pro`` or
+    ``.kicad_pcb``, or (not clean) a ``.fypa`` project. ``None`` when
+    cancelled."""
     from PySide6.QtWidgets import QFileDialog
 
-    from fypa.design_source import ALTIUM_DESIGN_FILTER
     from fypa.viewer.theme import _file_dialog_options
     path_str, _ = QFileDialog.getOpenFileName(
         parent,
-        "Import Altium design (clean)" if clean else "Import Altium design",
+        "Open design (clean)" if clean else "Open design",
         start_dir,
-        f"{ALTIUM_DESIGN_FILTER};;Altium project (*.PrjPcb);;"
-        "Altium board (*.PcbDoc);;All files (*)",
+        CLEAN_DESIGN_FILTER if clean else DESIGN_FILTER,
         options=_file_dialog_options(),
     )
     return Path(path_str) if path_str else None
 
 
-def _altium_import_auto_solve_status_tip(auto_solve: bool) -> str:
-    if auto_solve:
-        return (
-            f"{_ALTIUM_PICK}; reuse the cached solution if the design is "
-            "unchanged, otherwise extract + solve."
-        )
-    return (
-        f"{_ALTIUM_PICK}; load the design info, then press Solve "
-        "in the viewer to run the simulation."
-    )
+def open_design_at(window, path: Path, *, clean: bool = False) -> None:
+    """Open what :func:`pick_design` returned: a ``.fypa`` as a project
+    file, anything else through the Altium / KiCad import."""
+    if path.suffix.lower() == ".fypa":
+        _open_project_file_at(window, path)
+    else:
+        _open_altium_project_at(window, path, None, clean=clean)
 
 
+def open_design_status_tip(auto_solve: bool, *, clean: bool = False) -> str:
+    """Status tip for File > Open Design[ (Clean)]."""
+    if clean:
+        pick = ("Pick an Altium .PrjPcb or .PcbDoc, or a KiCad .kicad_pro or "
+                ".kicad_pcb")
+        then = ("ignore any cached design info or solution and the setup "
+                "saved beside the board (kept as a .bak), and read it again "
+                "from scratch")
+        then += " and solve" if auto_solve else " (press Run when ready)"
+    else:
+        pick = ("Pick an Altium .PrjPcb or .PcbDoc, a KiCad .kicad_pro or "
+                ".kicad_pcb, or a .fypa project")
+        then = ("reuse the cached solution if the design is unchanged, "
+                "otherwise read and solve" if auto_solve else
+                "load the design info, then press Run to run the simulation")
+    return f"{pick}; {then}. For KiCad, fill all zones and save first."
 
 
 def _altium_import_worker_options(
     prjpcb_name: str, *, clean: bool,
     auto_solve: bool | None = None,
 ) -> dict:
-    """Worker flags + progress-dialog copy for Import Altium Design."""
+    """Worker flags + progress-dialog copy for File > Open Design."""
     if auto_solve is None:
         auto_solve = load_auto_solve_on_import()
     if clean:
@@ -95,7 +119,7 @@ def _altium_import_worker_options(
             "dialog_title": "Loading project (clean)",
             "dialog_text": (
                 f"Loading design info for {prjpcb_name} (ignoring cache)…\n"
-                "Press Solve in the viewer when you're ready to run the "
+                "Press Run in the viewer when you're ready to run the "
                 "simulation."
             ),
         }
@@ -118,55 +142,12 @@ def _altium_import_worker_options(
         "dialog_title": "Loading project",
         "dialog_text": (
             f"Loading design info for {prjpcb_name}…\n"
-            "Press Solve in the viewer when you're ready to run the "
+            "Press Run in the viewer when you're ready to run the "
             "simulation."
         ),
     }
 
 
-
-
-KICAD_IMPORT_LABEL = "Import &KiCad Design (beta)…"
-KICAD_IMPORT_CLEAN_LABEL = "Import KiCad Design (beta, Clea&n)…"
-KICAD_IMPORT_SHORTCUT = "Ctrl+K"
-KICAD_IMPORT_CLEAN_SHORTCUT = "Ctrl+Shift+K"
-
-
-def _kicad_import_status_tip(auto_solve: bool, *, clean: bool = False) -> str:
-    """Status tip for the Import KiCad Design (beta) actions."""
-    pick = "Pick a .kicad_pro or .kicad_pcb (KiCad 7 or newer; beta)"
-    if clean:
-        then = ("ignore any cached design info or solution and the setup saved "
-                "beside the board (kept as a .bak), and re-read from scratch")
-    elif auto_solve:
-        then = ("reuse the cached solution if the design is unchanged, "
-                "otherwise read + solve")
-    else:
-        then = "load the design info, then press Solve to run the simulation"
-    return f"{pick}; {then}. Fill all zones in KiCad and save first."
-
-
-def pick_kicad_design(parent, start_dir: str = "", *,
-                      clean: bool = False) -> Path | None:
-    """File dialog for a KiCad design; returns its ``.kicad_pcb`` or ``None``.
-
-    Either file of the project may be picked - the ``.kicad_pro`` is what a
-    KiCad user recognises as "the project" - but FYPA keys a KiCad design on
-    its board, so the result is always the ``.kicad_pcb`` beside it.
-    """
-    from PySide6.QtWidgets import QFileDialog
-
-    from fypa.viewer.theme import _file_dialog_options
-    path_str, _ = QFileDialog.getOpenFileName(
-        parent,
-        "Import KiCad design (beta, clean)" if clean else "Import KiCad design (beta)",
-        start_dir,
-        "KiCad project or board (*.kicad_pro *.kicad_pcb);;All files (*)",
-        options=_file_dialog_options(),
-    )
-    if not path_str:
-        return None
-    return _canonical_design_path(Path(path_str))
 
 
 def _canonical_design_path(path: Path) -> Path:
@@ -177,22 +158,6 @@ def _canonical_design_path(path: Path) -> Path:
     return path
 
 
-def _altium_import_clean_status_tip(auto_solve: bool) -> str:
-    if auto_solve:
-        return (
-            f"{_ALTIUM_PICK}; ignore any cached design info or solution and "
-            "the setup saved beside the board (kept as a .bak), and "
-            "re-extract + re-solve from scratch."
-        )
-    return (
-        f"{_ALTIUM_PICK}; ignore any cached design info or solution and "
-        "the setup saved beside the board (kept as a .bak), and "
-        "re-extract from scratch (press Solve when ready)."
-    )
-
-
-
-
 def _resolve_project_solution_path(proj) -> str | None:
     """Return a readable solution-pickle path for *proj*, or ``None``."""
     sol_path = proj.solve_pickle
@@ -200,8 +165,8 @@ def _resolve_project_solution_path(proj) -> str | None:
         sol_path = None
         if proj.prjpcb_path:
             try:
-                from fypa.cli import _solve_cache_path
-                cand = _solve_cache_path(
+                from fypa.cli import _recover_solve_path
+                cand = _recover_solve_path(
                     Path(proj.prjpcb_path),
                     Path(proj.pcbdoc_path) if proj.pcbdoc_path else None,
                 )
@@ -259,6 +224,15 @@ def _open_project_file_at(window, path: Path, *, from_recent: bool = False) -> N
         from fypa.cli import _load_solution_pickle
         return _load_solution_pickle(Path(sol_path))
 
+    def _opened(viewer, metadata):
+        record_recent_project({"kind": "fypa", "path": str(path)})
+        warning = proj.recovered_solve_warning(sol_path, metadata)
+        if warning:
+            viewer._set_solve_stale(True)
+            logging.getLogger(__name__).warning("%s", warning)
+            if not _headless_platform():
+                QMessageBox.warning(viewer, "Recovered cached solution", warning)
+
     def _ok(result):
         solution, metadata = result
         if hasattr(window, "_open_viewer_and_close"):
@@ -266,19 +240,18 @@ def _open_project_file_at(window, path: Path, *, from_recent: bool = False) -> N
                 solution, metadata, project=proj, project_path=path,
             )
             if new_win is not None:
-                record_recent_project({"kind": "fypa", "path": str(path)})
-            if new_win is not None:
+                _opened(new_win, metadata)
                 new_win._refresh_design_issues(announce=True,
                                                new_design=True)
             return
         ok = window._apply_solve_result(
             solution, metadata, None,
-            window._solve_settings,
+            _opened_mesh_settings(window, metadata),
             window._via_current_warn_a, window._display_percentile_high,
             project=proj, project_path=path,
         )
         if ok:
-            record_recent_project({"kind": "fypa", "path": str(path)})
+            _opened(window, metadata)
 
     def _err(exc_type, message):
         QMessageBox.critical(
@@ -334,7 +307,7 @@ def _open_solution_at(window, path: Path, *, from_recent: bool = False) -> None:
             return
         ok = window._apply_solve_result(
             solution, metadata, None,
-            window._solve_settings,
+            _opened_mesh_settings(window, metadata),
             window._via_current_warn_a, window._display_percentile_high,
             is_import=True,
             status_done="Solution loaded.",
@@ -466,6 +439,24 @@ def _start_launcher_altium_solve(
 
 
 
+def _opened_mesh_settings(window, metadata):
+    """Restore the recorded mesh when reusing a window for a saved solve."""
+    from dataclasses import replace
+    from fypa.altium.loader import SolveSettings
+
+    saved = SolveSettings.from_metadata(metadata)
+    return replace(window._solve_settings, quality=saved.quality,
+                   mesh_min_angle_deg=saved.mesh_min_angle_deg,
+                   mesh_max_size_mm=saved.mesh_max_size_mm,
+                   adaptive_mesh=saved.adaptive_mesh,
+                   micro_scale=saved.micro_scale,
+                   electrothermal=saved.electrothermal,
+                   thermal_spreading=saved.thermal_spreading,
+                   heat_transfer_w_per_m2k=saved.heat_transfer_w_per_m2k,
+                   electrothermal_max_iterations=saved.electrothermal_max_iterations,
+                   electrothermal_tolerance_c=saved.electrothermal_tolerance_c)
+
+
 def _resync_settings_fields(window, values: dict) -> None:
     """Push ``{settings_attr: value}`` into the matching Settings-tab edits."""
     for key, value in values.items():
@@ -481,13 +472,32 @@ def _resync_settings_fields(window, values: dict) -> None:
 
 
 def _schedule_cli_altium_import(window, target: dict) -> None:
-    """Apply CLI ``gui`` overrides, then import like File > Import Altium."""
+    """Apply CLI ``gui`` overrides, then import like File > Open Design."""
     settings = getattr(window, "_solve_settings", None)
     overrides = {
         key: target[key]
         for key in ("mesh_min_angle_deg", "mesh_max_size_mm")
         if target.get(key) is not None
     }
+    # Only the two manual mesh fields select Standard. Geometry precision
+    # and thermal options are independent of the chosen mesh preset.
+    quality = target.get("quality") or ("standard" if overrides else None)
+    if target.get("heat_transfer_w_per_m2k") is not None:
+        overrides["heat_transfer_w_per_m2k"] = target["heat_transfer_w_per_m2k"]
+    if settings is not None:
+        for key in ("micro_scale", "electrothermal", "thermal_spreading"):
+            if target.get(key) is None:
+                continue
+            value = bool(target[key])
+            setattr(settings, key, value)
+            box = getattr(window, f"_settings_{key}_check", None)
+            if box is not None:
+                box.setChecked(value)
+    if quality and settings is not None:
+        settings.quality = quality
+        combo = getattr(window, "_solve_quality_combo", None)
+        if combo is not None:
+            combo.setCurrentIndex(combo.findData(quality))
     if overrides and settings is None:
         logging.getLogger(__name__).warning(
             "Ignoring CLI mesh override(s) %s: this window has no solve "
@@ -606,7 +616,18 @@ def _open_altium_project_at(
     if not _confirm_replace_project(window):
         return
 
-    window._solve_settings.apply_to_modules()
+    from dataclasses import replace
+    from fypa.viewer.prefs import new_design_solve_defaults
+    try:
+        # A design opened here is new to this window: it starts from the
+        # Settings > Solver defaults, not the previous design's choices.
+        settings = replace(window._solve_settings,
+                           **{**window._mesh_form_values(),
+                              **new_design_solve_defaults()})
+    except ValueError as exc:
+        QMessageBox.warning(window, "Check mesh settings", str(exc))
+        return
+    settings.apply_to_modules()
     imp = _altium_import_worker_options(
         prjpcb_path.name, clean=clean,
         auto_solve=True if force_solve else load_auto_solve_on_import(),
@@ -617,7 +638,7 @@ def _open_altium_project_at(
         from fypa.viewer.setup_restore import flush_setup_save
         flush_setup_save(window)
     window._start_solve_worker(
-        prjpcb_path, window._solve_settings,
+        prjpcb_path, settings,
         window._via_current_warn_a, window._display_percentile_high,
         pcbdoc_selector=str(selected_pcbdoc) if selected_pcbdoc else None,
         use_design_cache=imp["use_design_cache"],
@@ -653,6 +674,8 @@ def _gerber_import_inputs_from_recent(entry: dict):
         outline_file=_opt("outline"),
         silk_top_file=_opt("silk_top"),
         silk_bot_file=_opt("silk_bot"),
+        mask_top_file=_opt("mask_top"),
+        mask_bot_file=_opt("mask_bot"),
         ignored_files=[],
         stackup=[
             GerberStackupLayer(

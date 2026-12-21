@@ -40,16 +40,15 @@ from fypa.viewer.widgets import (
 class _ProbeMixin:
     """Voltage-difference tool, cursor tooltip, via and marker hover probes."""
 
-    # --- Voltage-difference (Shift-drag) tool -------------------------------
+    # --- Shift measure ------------------------------------------------------
     #
-    # When the user holds Shift while hovering copper in either Voltage or
-    # Voltage Drop mode, an anchor is captured at the cursor and a thin
-    # white line is drawn from there to the live cursor position. The
-    # status-bar probe label gains a "Difference = X V" suffix that
-    # reports the live cursor's voltage minus the anchor voltage. The
-    # over-copper / mode checks happen exactly once on shift-press - once
-    # the tool is active, the line tracks the cursor regardless of where
-    # it ends up.
+    # Holding Shift over the 2D board (not in editor mode, where Shift
+    # extends a selection) anchors a thin white line at the cursor, drawn to
+    # the live cursor position. While it is held the status-bar probe label
+    # adds the cursor's offset from the anchor ("dx +1.250  dy -0.400 mm")
+    # and, in Voltage or Voltage Drop mode, the voltage difference from it
+    # ("Δ +12.5e-3 V", the anchor's voltage read now). Releasing Shift
+    # clears it. As FYTA's Shift measure (fyta/viewer/board_view.py).
 
     def eventFilter(self, obj, event) -> bool:
         """Application-wide hook for Shift press/release. Filter is
@@ -69,6 +68,28 @@ class _ProbeMixin:
             if (not event.isAutoRepeat()
                     and self.isActiveWindow()):
                 self._on_shift_pressed()
+                # Ctrl already down: this measure is a current cut.
+                if (self._measure_anchor_xy is not None
+                        and event.modifiers() & Qt.ControlModifier):
+                    self._set_measure_cut()
+        elif (et == QEvent.KeyPress and event.key() == Qt.Key_Control
+              and not event.isAutoRepeat()
+              and self._measure_anchor_xy is not None):
+            # Ctrl added to a held Shift measure: it becomes a current cut.
+            self._set_measure_cut()
+        elif (et == QEvent.KeyRelease and event.key() == Qt.Key_Control
+              and not event.isAutoRepeat()
+              and self._measure_anchor_xy is not None
+              and getattr(self, "_measure_cut", False)):
+            self._place_measure_cut()
+        elif (et == QEvent.KeyPress and event.key() == Qt.Key_Escape
+              and not event.isAutoRepeat() and self.isActiveWindow()
+              and getattr(self, "_find_bar", None) is not None
+              and self._find_bar.isVisible()):
+            # Escape closes the Find bar first; the part it found stays
+            # selected (a second Escape clears as below).
+            self._find_bar.close_bar()
+            return True
         elif (et == QEvent.KeyPress and event.key() == Qt.Key_Escape
               and not event.isAutoRepeat() and self.isActiveWindow()
               and self._editor_mode
@@ -107,7 +128,10 @@ class _ProbeMixin:
         elif et == QEvent.KeyRelease and event.key() == Qt.Key_Shift:
             if (not event.isAutoRepeat()
                     and self._measure_anchor_xy is not None):
-                self._on_shift_released()
+                if getattr(self, "_measure_cut", False):
+                    self._place_measure_cut()
+                else:
+                    self._on_shift_released()
         elif et == QEvent.WindowDeactivate and obj is self:
             if self._measure_anchor_xy is not None:
                 self._on_shift_released()
@@ -121,6 +145,7 @@ class _ProbeMixin:
             self._position_editor_panel()
             self._position_whatif_banner()
             self._position_view_mode_tag()
+            self._position_find_bar()
         return False
 
     def _position_scale_overlay(self) -> None:
@@ -136,6 +161,18 @@ class _ProbeMixin:
         y = gl.height() - bar.height() - margin
         bar.move(margin, max(margin, y))
         bar.raise_()
+
+    def _sync_scale_overlay_visible(self) -> None:
+        """Show the colour-scale strip only when there is a heatmap to read:
+        the design has rails AND has been solved. An unsolved stub has rails
+        but no results, so a 0-1 scale there would read as one that isn't."""
+        bar = getattr(self, "_scale_overlay", None)
+        if bar is None:
+            return
+        show = bool(self._rails) and self._has_solve_results() and not getattr(self, "_plain_copper", False)
+        bar.setVisible(show)
+        if show:
+            self._position_scale_overlay()
 
     def _apply_view_mode_tag_theme(self) -> None:
         """Pin the 3D view tag's colours to the active theme (re-run on a
@@ -163,7 +200,8 @@ class _ProbeMixin:
         box = getattr(self, "view_3d_box", None)
         if tag is None or gl is None or box is None:
             return
-        if not box.isChecked():
+        from fypa.viewer import prefs as _prefs
+        if not box.isChecked() or not _prefs.view_option("view_3d_hint", True):
             tag.hide()
             return
         margin = 12
@@ -254,98 +292,115 @@ class _ProbeMixin:
             app.removeEventFilter(self)
         super().closeEvent(event)
 
+    def _measure_allowed(self) -> bool:
+        """The Shift measure needs a design, the 2D view (in 3D the line
+        would sit on one plane while the pick follows another layer) and
+        not editor mode (Shift extends the selection there)."""
+        return (self.metadata is not None
+                and not self.view_3d_box.isChecked()
+                and not self._editor_mode)
+
     def _on_shift_pressed(self) -> None:
-        mode = self.mode_combo.currentText()
-        if mode not in ("Voltage", _VOLTAGE_DROP_MODE):
+        if self._measure_anchor_xy is not None or not self._measure_allowed():
             return
-        # 2D only. In 3D the anchor would sit on a specific layer's z
-        # plane but the cursor's "current voltage" comes from a ray-pick
-        # that can land on a different layer - the resulting difference
-        # would mix two unrelated readings.
-        if self.view_3d_box.isChecked():
-            return
-        if not self._layer_probes:
-            return
-        # Probe the live cursor position (rather than the last hover
-        # event) so the anchor reflects exactly where the user pressed
-        # Shift, even if the throttled hover handler hasn't fired since.
+        # The live cursor position (rather than the last hover event), so
+        # the anchor is exactly where the user pressed Shift even if the
+        # throttled hover handler hasn't fired since.
         local = self._gl_viewer.mapFromGlobal(QCursor.pos())
         if not (0 <= local.x() < self._gl_viewer.width()
                 and 0 <= local.y() < self._gl_viewer.height()):
             return
-        hit = self._probe_voltage_at_pixel(local.x(), local.y())
-        if hit is None:
-            return
-        voltage, world_xy = hit
-        self._measure_anchor_xy = world_xy
-        self._measure_anchor_voltage = float(voltage)
-        # Seed the line with a zero-length segment so it appears at the
-        # anchor immediately; subsequent mouse moves grow the far endpoint.
-        self._gl_viewer.set_measurement_line(
-            world_xy[0], world_xy[1], world_xy[0], world_xy[1],
-        )
+        wx, wy = self._gl_viewer.screen_to_world(local.x(), local.y())
+        self._measure_anchor_xy = (wx, wy)
+        self._measure_end_xy = (wx, wy)
+        self._measure_cut = False
+        # A zero-length line shows the anchor at once; moves grow it.
+        self._gl_viewer.set_measurement_line(wx, wy, wx, wy)
+        # Read the probe bar again so "dx +0.000  dy +0.000" shows now.
+        self._last_probe_at = 0.0
+        self._on_gl_mouse_hovered(wx, wy, True)
 
     def _on_shift_released(self) -> None:
         if self._measure_anchor_xy is None:
             return
         self._measure_anchor_xy = None
-        self._measure_anchor_voltage = None
+        self._measure_cut = False
         self._gl_viewer.clear_measurement_line()
 
-    def _probe_voltage_at_pixel(
-        self, x_px: float, y_px: float,
-    ) -> tuple[float, tuple[float, float]] | None:
-        """Return ``(voltage_V, (world_x, world_y))`` for the cursor at
-        ``(x_px, y_px)`` in widget-logical pixels, or ``None`` if there's
-        no copper / no usable voltage at that point. Uses the same FEM
-        probe + stub-fallback flow as :meth:`_on_gl_mouse_hovered` so
-        anything the status bar shows a voltage for is a valid anchor."""
-        is_3d = self.view_3d_box.isChecked()
-        if is_3d:
-            hit = self._probe_at_point_3d(x_px, y_px)
-            if hit is not None:
-                # The picker's hit point (on the relief surface when the
-                # relief view is on, else on the layer plane).
-                wx, wy = self._last_probe_3d_xy
-                return float(hit[0]), (wx, wy)
-            stub_hit = self._probe_at_stub_3d(x_px, y_px)
-            if stub_hit is not None and stub_hit[0] is not None:
-                phys = stub_hit[1].get("physical", "")
-                z = self._layer_z_for(phys)
-                wx, wy = self._gl_viewer.screen_to_world_at_z(x_px, y_px, z)
-                return float(stub_hit[0]), (wx, wy)
-            return None
-        wx, wy = self._gl_viewer.screen_to_world(x_px, y_px)
-        hit = self._probe_at_point(wx, wy)
+    def _set_measure_cut(self) -> None:
+        """Shift+Ctrl: the held measure becomes a current cut, placed when
+        either key is released (see :mod:`fypa.viewer.current_cuts`)."""
+        self._measure_cut = True
+        # Read the probe bar again so the cut hint shows now.
+        self._last_probe_at = 0.0
+        end = getattr(self, "_measure_end_xy", None) or self._measure_anchor_xy
+        if end is not None:
+            self._on_gl_mouse_hovered(end[0], end[1], True)
+
+    def _place_measure_cut(self) -> None:
+        """End the held measure and leave its line on the board as a
+        current cut (unless it is only a few pixels long)."""
+        anchor = self._measure_anchor_xy
+        # The live cursor, not the last (throttled) hover, as the anchor.
+        local = self._gl_viewer.mapFromGlobal(QCursor.pos())
+        if (0 <= local.x() < self._gl_viewer.width()
+                and 0 <= local.y() < self._gl_viewer.height()):
+            end = self._gl_viewer.screen_to_world(local.x(), local.y())
+        else:
+            end = getattr(self, "_measure_end_xy", None)
+        self._on_shift_released()
+        if anchor is not None and end is not None:
+            self._add_current_cut(anchor, end)
+
+    def _voltage_at_world(self, x: float, y: float) -> float | None:
+        """The shown voltage at board point (x, y) in 2D - the FEM probe,
+        then the stub estimate, as the probe bar reads it - or ``None``."""
+        hit = self._probe_at_point(x, y)
         if hit is not None:
-            return float(hit[0]), (wx, wy)
-        stub_hit = self._probe_at_stub(wx, wy)
+            return float(hit[0])
+        stub_hit = self._probe_at_stub(x, y)
         if stub_hit is not None and stub_hit[0] is not None:
-            return float(stub_hit[0]), (wx, wy)
+            return float(stub_hit[0])
         return None
 
-    def _apply_measurement_difference(
-        self, world_x: float, world_y: float,
-        current_voltage: float | None,
-    ) -> str:
-        """If the Shift-drag tool is active, update the overlay line to
-        span from the anchor to ``(world_x, world_y)`` and return the
-        ``"   Difference = X V"`` suffix to append to the status-bar
-        text. Returns an empty string when no measurement is in
-        progress, or cancels the measurement if the active mode is no
-        longer Voltage / Voltage Drop."""
-        if self._measure_anchor_xy is None or self._measure_anchor_voltage is None:
-            return ""
-        if (self.mode_combo.currentText() not in ("Voltage", _VOLTAGE_DROP_MODE)
-                or self.view_3d_box.isChecked()):
+    def _measure_bits(self, world_x: float, world_y: float,
+                      voltage: float | None) -> list[str]:
+        """The probe bar's words for the Shift measure to ``(world_x,
+        world_y)``, where the shown voltage is ``voltage``: the offset from
+        the anchor and, in Voltage or Voltage Drop mode, the voltage's
+        difference from the anchor's (read now, so a mode change while
+        Shift is held reads right). Also moves the line's far end. Empty
+        when no measure is held; ends it when it is no longer allowed."""
+        if self._measure_anchor_xy is None:
+            return []
+        if not self._measure_allowed():
             self._on_shift_released()
-            return ""
+            return []
         ax, ay = self._measure_anchor_xy
+        self._measure_end_xy = (world_x, world_y)
+        bits = [f"dx {world_x - ax:+.3f}  dy {world_y - ay:+.3f} mm"]
+        if getattr(self, "_measure_cut", False):
+            # Yellow while it is a cut in the making, white as a measure.
+            self._gl_viewer.set_measurement_line(ax, ay, world_x, world_y,
+                                                 cut=True)
+            return bits + ["release to place a current cut (Shift+C clears)"]
         self._gl_viewer.set_measurement_line(ax, ay, world_x, world_y)
-        if current_voltage is None or not np.isfinite(current_voltage):
-            return "   Difference = (n/a)"
-        diff = float(current_voltage) - self._measure_anchor_voltage
-        return f"   Difference = {diff:.5g} V"
+        if self.mode_combo.currentText() not in ("Voltage", _VOLTAGE_DROP_MODE):
+            return bits
+        a_val = self._voltage_at_world(ax, ay)
+        if voltage is None or a_val is None or not np.isfinite(voltage):
+            return bits + ["Δ n/a"]
+        return bits + [f"Δ {float(voltage) - a_val:+.5g} V"]
+
+    #: Between the probe bar's items, as FYTA's board readout.
+    _PROBE_SEP = "   ·   "
+
+    def _set_probe_line(self, world_x: float, world_y: float,
+                        bits: list[str]) -> None:
+        """Show ``x … y … mm`` then the non-empty ``bits`` in the probe bar."""
+        head = f"x {world_x:.3f}  y {world_y:.3f} mm"
+        self.probe_label_widget.setText(
+            self._PROBE_SEP.join([head, *(b for b in bits if b)]))
 
     def _on_gl_mouse_hovered(self, world_x: float, world_y: float,
                              inside: bool) -> None:
@@ -388,7 +443,11 @@ class _ProbeMixin:
             and bool(self._visible_all_copper_layer_ids())
         )
         if not self._layer_probes and not has_visible_all_copper:
-            self.probe_label_widget.setText("Hover the plot to probe values")
+            measure = self._measure_bits(world_x, world_y, None)
+            if measure:
+                self._set_probe_line(world_x, world_y, measure)
+            else:
+                self.probe_label_widget.setText("Hover the plot to probe values")
             self._hide_cursor_tooltip()
             return
         hit = None
@@ -399,6 +458,9 @@ class _ProbeMixin:
                 world_x, world_y = self._last_probe_3d_xy
         elif self._layer_probes:
             hit = self._probe_at_point(world_x, world_y)
+        canvas = getattr(self, "_canvas", None)
+        if canvas:
+            canvas.pin.follow(hit[0] if hit and self.mode_combo.currentText() != "Via Current" else None)
         if hit is None:
             # Fall back to stub (no-current copper) probe, then to the
             # all-copper overlay so non-rail physical copper still
@@ -424,20 +486,12 @@ class _ProbeMixin:
                             self._layer_z_for(stub_info["physical"])))
                 stub_info = self._with_original_net(stub_info, sx, sy)
                 stub_hit = (v_stub, stub_info)
-                net_part = (f"   Net = {stub_info['net']}"
-                            if stub_info.get("net") else "")
-                layer_part = (f"   Layer = {stub_info['physical']}"
-                              if stub_info.get("physical") else "")
-                v_part = (f"   Voltage ≈ {v_stub:.5g} V   (no current)"
-                          if v_stub is not None else "   (no current)")
-                diff_part = self._apply_measurement_difference(
-                    world_x, world_y, v_stub,
-                )
-                self.probe_label_widget.setText(
-                    f"x = {world_x:>8.3f} mm   y = {world_y:>8.3f} mm"
-                    f"{v_part}{net_part}{layer_part}"
-                    f"{via_part}{marker_part}{diff_part}"
-                )
+                v_part = (f"Voltage ≈ {v_stub:.5g} V (no current)"
+                          if v_stub is not None else "no current")
+                self._set_probe_line(world_x, world_y, [
+                    stub_info.get("physical", ""), v_part,
+                    self._net_bit(stub_info), via_part, marker_part,
+                    *self._measure_bits(world_x, world_y, v_stub)])
                 self._update_cursor_tooltip((v_stub, stub_info),
                                             via_row=via_row,
                                             marker_row=marker_row)
@@ -464,60 +518,54 @@ class _ProbeMixin:
                     if c is not None:
                         bare_hit["net"] = f"{c.name}  [pending solve]"
                 bare_hit = self._with_original_net(bare_hit, world_x, world_y)
-                net_part = (f"   Net = {bare_hit['net']}"
-                            if bare_hit.get("net") else "")
-                layer_part = (f"   Layer = {bare_hit['physical']}"
-                              if bare_hit.get("physical") else "")
-                diff_part = self._apply_measurement_difference(
-                    world_x, world_y, None,
-                )
-                self.probe_label_widget.setText(
-                    f"x = {world_x:>8.3f} mm   y = {world_y:>8.3f} mm"
-                    f"{net_part}{layer_part}"
-                    f"{via_part}{marker_part}{diff_part}"
-                )
+                self._set_probe_line(world_x, world_y, [
+                    bare_hit.get("physical", ""), self._net_bit(bare_hit),
+                    via_part, marker_part,
+                    *self._measure_bits(world_x, world_y, None)])
                 self._update_cursor_tooltip((None, bare_hit),
                                             via_row=via_row,
                                             marker_row=marker_row)
                 return
-            diff_part = self._apply_measurement_difference(
-                world_x, world_y, None,
-            )
-            self.probe_label_widget.setText(
-                f"x = {world_x:>8.3f} mm   y = {world_y:>8.3f} mm"
-                f"{via_part}{marker_part}{diff_part}"
-            )
+            self._set_probe_line(world_x, world_y, [
+                via_part, marker_part,
+                *self._measure_bits(world_x, world_y, None)])
             self._update_cursor_tooltip(None, via_row=via_row,
                                         marker_row=marker_row)
             return
         v_float, lp = hit
         # A copy: ``lp`` is the cached layer probe and must keep its name.
         lp = self._with_original_net(lp, world_x, world_y)
-        net_part = f"   Net = {lp['net']}" if lp.get("net") else ""
-        layer_part = (f"   Layer = {lp['physical']}"
-                      if lp.get("physical") else "")
         via_row, via_part = self._via_hover_part(world_x, world_y)
         marker_row = self._pick_hovered_marker(world_x, world_y)
         marker_part = (self._format_marker_hover_text(marker_row)
                        if marker_row is not None else "")
-        diff_part = self._apply_measurement_difference(
-            world_x, world_y, v_float,
-        )
-        self.probe_label_widget.setText(
-            f"x = {world_x:>8.3f} mm   y = {world_y:>8.3f} mm   "
-            f"{self._probe_label} = {v_float:.5g} {self._probe_unit}"
-            f"{net_part}{layer_part}{via_part}{marker_part}{diff_part}"
-        )
+        self._set_probe_line(world_x, world_y, [
+            lp.get("physical", ""),
+            f"{self._probe_label} {v_float:.5g} {self._probe_unit}",
+            self._net_bit(lp), via_part, marker_part,
+            *self._measure_bits(world_x, world_y, v_float)])
         self._update_cursor_tooltip((v_float, lp), via_row=via_row,
                                     marker_row=marker_row)
+
+    @staticmethod
+    def _net_bit(info: dict) -> str:
+        """The probe bar's ``net …`` item for a probe dict, or ``""``."""
+        return f"net {info['net']}" if info.get("net") else ""
 
     # --- Original net of merged copper -------------------------------------
     #
     # The low-Ω merge folds a net into another before the solve (HS_SNS into
     # +12V through R80, R1, R2), after which all its copper reports the
     # surviving name. ``metadata["premerged_copper"]`` keeps that copper's
-    # outline under the original name; the hover uses it to say
-    # "Net = +12V (HS_SNS)" so a shorted rail is not mistaken for its own.
+    # outline under the original name; the hover, probe bar and copper
+    # properties use it to say "HS_SNS → +12V" so a shorted rail is not
+    # mistaken for its own.
+
+    @staticmethod
+    def _merged_net_label(net, orig: str | None) -> str:
+        """``"HS_SNS → +12V"`` for copper merged into ``net`` from ``orig``
+        (which may list several, "A, B"); just ``net`` when it was not."""
+        return f"{orig} → {net}" if orig else str(net)
 
     def _premerged_index(self):
         """``({layer_id: (STRtree, [(polygon, CANONICAL, original)])},
@@ -592,8 +640,9 @@ class _ProbeMixin:
         """``info`` with its net label annotated for what the bare net name
         hides:
 
-        * "+12V (HS_SNS)" when the copper at (x, y) belonged to a net the
-          low-Ω merge folded away;
+        * "HS_SNS → +12V" when the copper at (x, y) belonged to a net the
+          low-Ω merge folded away (its own name first, then the net it was
+          solved as);
         * "… joined to +12V via Q4 (unsolved)" when a part set up as SERIES
           (e.g. a FET modelled as on) joins this net to another but no solve
           has included it yet.
@@ -611,7 +660,7 @@ class _ProbeMixin:
             joined = ""
         if not orig and not joined:
             return info
-        label = f"{net} ({orig})" if orig else str(net)
+        label = self._merged_net_label(net, orig)
         out = dict(info)
         out["net"] = label + joined
         return out
@@ -933,6 +982,51 @@ class _ProbeMixin:
             return None
         return v - float(lp.get("value_offset", 0.0))
 
+    def _sample_layer_probe_many(self, lp: dict, xs, ys) -> np.ndarray:
+        """Array form of :meth:`_sample_layer_probe`: the value at each
+        (xs[i], ys[i]), NaN where the scalar call returns ``None`` (off the
+        copper, off the mesh, or in a hidden shorted section). One shapely
+        and one k-d tree call for the whole batch."""
+        xs = np.asarray(xs, dtype=np.float64).ravel()
+        ys = np.asarray(ys, dtype=np.float64).ravel()
+        out = np.full(xs.shape, np.nan)
+        prepped = lp.get("prepared_shape")
+        if prepped is None or xs.size == 0:
+            return out
+        try:
+            import shapely
+            geom = getattr(prepped, "context", prepped)
+            inside = np.asarray(shapely.contains_xy(geom, xs, ys), dtype=bool)
+        except Exception:
+            return out
+        idx = np.flatnonzero(inside)
+        if idx.size == 0:
+            return out
+        interp = self._ensure_interpolator(lp)
+        if interp is None:
+            return out
+        if not hasattr(interp, "sample_many"):
+            # Not a _FastTriSampler: point by point, as the scalar probe.
+            for i in idx:
+                v = self._sample_layer_probe(lp, float(xs[i]), float(ys[i]))
+                if v is not None:
+                    out[i] = v
+            return out
+        keep = lp.get("tri_keep")
+        check_hidden = keep is not None and lp.get("triangulation") is not None
+        try:
+            vals, tris = interp.sample_many(xs[idx], ys[idx],
+                                            exact_locate=check_hidden)
+        except Exception:
+            return out
+        if check_hidden:
+            hidden = (tris >= 0) & (tris < keep.size)
+            hidden[hidden] = ~np.asarray(keep, dtype=bool)[tris[hidden]]
+            vals = np.where(hidden, np.nan, vals)
+        vals = np.where(np.isfinite(vals), vals, np.nan)
+        out[idx] = vals - float(lp.get("value_offset", 0.0))
+        return out
+
     # Ray-march resolution for the relief-view hover pick: steps down the
     # relief's z range, then bisection steps on the bracketing interval.
     _RELIEF_PICK_STEPS: int = 32
@@ -957,14 +1051,12 @@ class _ProbeMixin:
         camera, so a ridge in front correctly occludes the slope behind.
         Returns ``(value, x, y, z)`` (z pre-exaggeration) or ``None`` if
         the ray misses the copper.
-        """
-        def _gap(z: float):
-            wx, wy = self._gl_viewer.screen_to_world_at_z(x_px, y_px, z)
-            v = self._sample_layer_probe(lp, wx, wy)
-            if v is None:
-                return None, None, wx, wy
-            return z - (z_base + self._relief_lift_for_value(v)), v, wx, wy
 
+        The march is sampled as one batch (:meth:`_sample_layer_probe_many`):
+        it runs on every hover, for every visible layer, and point by point
+        it held the GUI thread long enough that a mouse press waited behind
+        it, so every pan or orbit in a relief view started late.
+        """
         # Step count: at least _RELIEF_PICK_STEPS, but also enough that the
         # ray moves no more than _RELIEF_PICK_MAX_XY_STEP_MM sideways per
         # step - on an oblique view a coarse march would hop clean over a
@@ -979,30 +1071,41 @@ class _ProbeMixin:
             steps = max(steps, min(
                 self._RELIEF_PICK_MAX_STEPS,
                 int(math.ceil(travel / self._RELIEF_PICK_MAX_XY_STEP_MM))))
-        prev_z = z_hi
-        for i in range(steps + 1):
-            z = z_hi - span * i / steps
-            gap, v, wx, wy = _gap(z)
-            if gap is None:
-                prev_z = z
-                continue
-            if gap > 0.0:
-                prev_z = z
-                continue
-            # Crossing between prev_z (above / off copper) and z (on or
-            # below the surface). Bisect, keeping the low end on copper.
-            lo_z, hi_z = z, prev_z
-            best = (v, wx, wy, z)
-            for _ in range(self._RELIEF_PICK_BISECT):
-                mid = 0.5 * (lo_z + hi_z)
-                g, mv, mx, my = _gap(mid)
-                if g is not None and g <= 0.0:
-                    lo_z = mid
-                    best = (mv, mx, my, mid)
-                else:
-                    hi_z = mid
-            return best
-        return None
+
+        # The ray is a straight line, so its (x, y) is affine in z: the
+        # same points screen_to_world_at_z gives, without a call each.
+        def _ray(frac):
+            return (x_top + (x_bot - x_top) * frac,
+                    y_top + (y_bot - y_top) * frac)
+
+        def _gaps(zs):
+            frac = (z_hi - zs) / span
+            xs, ys = _ray(frac)
+            vs = self._sample_layer_probe_many(lp, xs, ys)
+            gaps = zs - (z_base + self._relief_lifts_for_values(vs))
+            # Off the copper counts as above the surface.
+            return np.where(np.isfinite(vs), gaps, np.inf), vs, xs, ys
+
+        zs = z_hi - span * np.arange(steps + 1) / steps
+        gaps, vs, xs, ys = _gaps(zs)
+        below = np.flatnonzero(gaps <= 0.0)
+        if below.size == 0:
+            return None
+        i = int(below[0])
+        # Crossing between the step before (above / off copper) and step i
+        # (on or below the surface). Bisect, keeping the low end on copper.
+        lo_z = float(zs[i])
+        hi_z = float(zs[i - 1]) if i > 0 else z_hi
+        best = (float(vs[i]), float(xs[i]), float(ys[i]), lo_z)
+        for _ in range(self._RELIEF_PICK_BISECT):
+            mid = 0.5 * (lo_z + hi_z)
+            g, mv, mx, my = _gaps(np.array([mid]))
+            if g[0] <= 0.0:
+                lo_z = mid
+                best = (float(mv[0]), float(mx[0]), float(my[0]), mid)
+            else:
+                hi_z = mid
+        return best
 
     # --- Via hover probe ----------------------------------------------------
 
@@ -1100,18 +1203,19 @@ class _ProbeMixin:
         return self._via_hover_index_cache
 
     def _format_via_hover_text(self, row: dict) -> str:
-        """Format the bottom-bar suffix for a hovered via row. Empty
-        string if neither current nor voltage is usable."""
+        """The probe bar's item for a hovered via row: ``via 1.5 A, 0.987
+        V`` (its current, then its top voltage). Empty string if neither
+        is usable."""
         cur = row.get("current")
         v_top = row.get("v_top")
         parts: list[str] = []
         if cur is not None and np.isfinite(cur):
-            parts.append(f"I = {cur:.4g} A")
+            parts.append(f"{cur:.4g} A")
         if v_top is not None and np.isfinite(v_top):
-            parts.append(f"V = {v_top:.5g} V")
+            parts.append(f"{v_top:.5g} V")
         if not parts:
             return ""
-        return "   Via: " + "   ".join(parts)
+        return "via " + ", ".join(parts)
 
     def _pick_hovered_via(self, world_x: float, world_y: float) -> dict | None:
         """Dispatch the via-hover probe by view mode. Returns the row
@@ -1310,13 +1414,15 @@ class _ProbeMixin:
     # When the cursor is over a SOURCE or SINK marker the bottom probe label
     # gets a suffix naming the directive and the current it sources/sinks.
     # SINK current = the prescribed load (directive value). SOURCE current
-    # has no prescribed value - derive it from steady-state KCL on the rail
-    # group as the sum of all SINK loads on the same rail.
+    # has no prescribed value - derive it from steady-state KCL as the load
+    # on its rail: the SINKs on it plus the input current of every regulator
+    # it feeds, down the chain (fypa.rail_currents, as the Topology tab).
 
     def _directive_current_for_hover(self, d: dict) -> float | None:
         """Current to report for a directive marker, or None if unknown.
-        SINK: the prescribed load. SOURCE: sum of SINK loads on its rail
-        group (KCL - what the source must deliver under DC steady state)."""
+        SINK: the prescribed load. SOURCE: the load on the rail it drives,
+        downstream regulators included (KCL - what the source must deliver
+        under DC steady state)."""
         role = d.get("role")
         if role == "SINK":
             try:
@@ -1328,36 +1434,52 @@ class _ProbeMixin:
         return None
 
     def _source_rail_load_current(self, d: dict) -> float | None:
-        """Sum of SINK currents on the same rail group as ``d``'s pins."""
+        """Load on the rail ``d``'s P terminal drives (its return is not a
+        rail it supplies)."""
         if self.metadata is None:
             return None
-        source_nets: set[str] = set()
-        for term in (d.get("terminals") or {}).values():
-            for pin in term.get("pins", []):
-                net = pin.get("net")
-                if net:
-                    source_nets.add(net)
-        return self._rail_load_for_nets(source_nets)
+        from fypa.rail_currents import pin_nets
+        return self._rail_load_for_nets(pin_nets(d, "P"))
 
     def _rail_load_for_nets(self, source_nets: set[str]) -> float | None:
-        """Total SINK load on the rail group(s) the given nets belong to,
-        or ``None`` when the nets map to no known rail. Shared by the
-        solved-marker and editor-marker SOURCE hover so both report the
-        same KCL figure."""
+        """Total DC load on the rail(s) the given nets belong to - SINKs
+        plus downstream regulator inputs - or ``None`` when the nets map to
+        no known rail or nothing loads it. Shared by the solved-marker and
+        editor-marker SOURCE hover so both report the same KCL figure, the
+        one the Topology tab shows on a source's output port."""
         if not source_nets:
             return None
-        net_to_rail: dict[str, str] = {}
-        for rail, members in self._rail_to_members.items():
-            for n in members:
-                net_to_rail[n] = rail
-        rails = {net_to_rail[n] for n in source_nets if n in net_to_rail}
-        if not rails:
-            return None
-        rail_members: set[str] = set()
-        for rail in rails:
-            rail_members.update(self._rail_to_members.get(rail, [rail]))
-        total, any_found = self._rail_sink_load(rail_members)
-        return total if any_found else None
+        currents = self._hover_rail_currents()
+        rails = {currents.net_to_rail[n] for n in source_nets
+                 if n in currents.net_to_rail}
+        loads = [load for rail in sorted(rails)
+                 if (load := currents.rail_load(rail)) is not None]
+        return sum(loads) if loads else None
+
+    def _hover_rail_currents(self):
+        """:class:`~fypa.rail_currents.RailCurrents` over the solved
+        directives with the project's editor directives laid over them, as
+        the Topology tab's live preview merges them: a schematic directive an
+        editor one overrides is dropped, and so is the solved copy of an
+        editor directive when the project holds the live one (else it would
+        count twice, issue #51). A solve bundle opened without a project
+        keeps its editor-origin directives."""
+        from fypa.rail_currents import RailCurrents
+        from fypa.topology.preview import editor_directives_for_rail_currents
+
+        overridden = self._overridden_designators()
+        solved = (self.metadata.get("directives", [])
+                  if self.metadata else [])
+        base = [d for d in solved
+                if d.get("role") != "AUTO_BRIDGE"
+                and d.get("designator") not in overridden
+                and not (self._project is not None
+                         and d.get("schdoc") == _EDITOR_SCHDOC)]
+        if self._project is not None:
+            base += editor_directives_for_rail_currents(
+                list(self._project.editor_directives), base,
+                self._rail_to_members)
+        return RailCurrents(base, self._rail_to_members)
 
     def _rail_sink_load(self, rail_members: set[str]) -> tuple[float, bool]:
         """Sum of every SINK load coupling into ``rail_members`` - solved
@@ -1421,12 +1543,12 @@ class _ProbeMixin:
 
     def _editor_directive_current(self, d) -> float | None:
         """Hover current for an :class:`EditorDirective` - the prescribed
-        load for a SINK, or the KCL rail-load sum for a SOURCE (same basis
+        load for a SINK, or the KCL rail load for a SOURCE (same basis
         as :meth:`_directive_current_for_hover` uses for solved markers)."""
         if d.role == "SINK":
             return d.current
         if d.role == "SOURCE":
-            return self._rail_load_for_nets({d.p_net, d.n_net} - {None})
+            return self._rail_load_for_nets({d.p_net} - {None})
         return None
 
     def _editor_marker_hover_rows(self) -> list[dict]:
@@ -1596,7 +1718,7 @@ class _ProbeMixin:
         if per_pin is None or not np.isfinite(per_pin):
             lines.append("I: (n/a)")
             if pending:
-                lines.append("(pending - press Solve)")
+                lines.append("(pending - press Run)")
             return lines
         prefix = "I ≈" if role == "SOURCE" else "I ="
         lines.append(f"{prefix} {per_pin:.4g} A")
@@ -1606,34 +1728,34 @@ class _ProbeMixin:
         if role == "SOURCE":
             lines.append("(rail load)")
         if pending:
-            lines.append("(pending - press Solve)")
+            lines.append("(pending - press Run)")
         return lines
 
     def _format_marker_hover_text(self, row: dict) -> str:
-        """One-line suffix for the hovered SOURCE/SINK marker. Shows the
-        per-pin current (directive total / pins on this terminal) AND
-        the terminal total so a multi-pin sink doesn't misleadingly
-        report the whole load on each marker. SOURCE values are tagged
-        ``≈ … (rail load)`` to flag they're derived from KCL rather than
-        prescribed by the user. Editor edits not yet resolved get a
-        trailing ``[pending - Solve]`` so the user knows the figure is
-        their unsolved input, not a solved value."""
+        """The probe bar's item for the hovered SOURCE/SINK marker:
+        ``SINK U3 0.5 A (1.5 A total)``. Shows the per-pin current
+        (directive total / pins on this terminal) AND the terminal total
+        so a multi-pin sink doesn't misleadingly report the whole load on
+        each marker. SOURCE values are tagged ``≈ … (rail load)`` to flag
+        they're derived from KCL rather than prescribed by the user.
+        Editor edits not yet resolved get a trailing ``[pending - Run]``
+        so the user knows the figure is their unsolved input, not a solved
+        value."""
         role = row.get("role", "")
         label = row.get("label", "") or "?"
         per_pin = row.get("current_a")
         total = row.get("directive_current_a")
         n_pins = int(row.get("terminal_pin_count") or 1)
-        pend = "  [pending - Solve]" if row.get("pending") else ""
+        pend = " [pending - Run]" if row.get("pending") else ""
         if per_pin is None or not np.isfinite(per_pin):
-            return f"   {role} {label}: I = (n/a){pend}"
-        prefix = "I ≈" if role == "SOURCE" else "I ="
+            return f"{role} {label} current n/a{pend}"
+        prefix = "≈ " if role == "SOURCE" else ""
         suffix = " (rail load)" if role == "SOURCE" else ""
         if n_pins > 1 and total is not None and np.isfinite(total):
             total_part = f" ({total:.4g} A total){suffix}"
         else:
             total_part = suffix
-        return (f"   {role} {label}: {prefix} {per_pin:.4g} A"
-                f"{total_part}{pend}")
+        return f"{role} {label} {prefix}{per_pin:.4g} A{total_part}{pend}"
 
     def _stub_prepared_shape(self, stub: dict):
         """Return (and cache) a shapely PreparedGeometry for a stub polygon."""
@@ -1811,6 +1933,12 @@ class _ProbeMixin:
         """
         t = _T()
 
+        from fypa.viewer.sections import SectionButton
+        for button in self.findChildren(SectionButton):
+            button.restyle()
+        if getattr(self, "_canvas", None):
+            self._canvas.sync()
+            self._gl_viewer.update()
         # --- Board tab: re-style side panel widgets in place ---
         def _restyle_eye_list(lw) -> None:
             lw.setStyleSheet(
@@ -1851,7 +1979,7 @@ class _ProbeMixin:
             _restyle_eye_list(self.overlay_list)
 
         # Editor overlay buttons (edit toggle, free SOURCE/SINK and their
-        # click-absorbing backdrop) and the tab row's Solve button pin
+        # click-absorbing backdrop) and the tab row's Run button pin
         # their colours inline at build
         # time, so re-apply the active theme to them here.
         self._restyle_editor_overlay_buttons()
@@ -2396,8 +2524,10 @@ class _ProbeMixin:
         stackup_overrides)``. Raises ``ValueError``
         (caught by the Re-run handler) on bad input."""
         from fypa.altium.loader import SolveSettings as _SolveSettings
-        kwargs: dict[str, float] = {}
+        kwargs = self._mesh_form_values()
         for key, label, *_rest in self._SETTINGS_FIELDS:
+            if key in self._MESH_FIELD_KEYS:
+                continue
             edit = getattr(self, f"settings_edit_{key}", None)
             if edit is None:
                 continue
@@ -2406,9 +2536,9 @@ class _ProbeMixin:
                 kwargs[key] = self._parse_settings_value(text)
             except ValueError:
                 raise ValueError(f"{label!r}: not a number ({text!r})")
-        chk = getattr(self, "_settings_adaptive_check", None)
-        if chk is not None:
-            kwargs["adaptive_mesh"] = chk.isChecked()
+        ms = getattr(self, "_settings_micro_scale_check", None)
+        if ms is not None:
+            kwargs["micro_scale"] = ms.isChecked()
         aw = getattr(self, "_settings_area_weighted_check", None)
         if aw is not None:
             kwargs["area_weighted_pin_coupling"] = aw.isChecked()
@@ -2425,6 +2555,20 @@ class _ProbeMixin:
                 kwargs["conductive_fill_mode"] = data
         kwargs["layer_copper_resistivity_20c_microohm_cm"] = (
             self._gather_layer_resistivities())
+        # This run's loads and copper sensitivity: Settings > Run and copper
+        # sensitivity, and the Run chooser's last choice while it is on.
+        from fypa.viewer import prefs as _prefs
+        kwargs["copper_sensitivity"] = _prefs.load_sensitivity_enabled()
+        kwargs["sensitivity_per_rail"] = _prefs.load_sensitivity_per_rail()
+        choice = getattr(self, "_run_choice", None)
+        design = str((getattr(self, "metadata", None) or {}).get(
+            "prjpcb_path") or "")
+        if (choice is not None and choice.design == design
+                and _prefs.load_run_ask_loads()):
+            kwargs["loads_off"] = tuple(sorted(choice.loads_off))
+            kwargs["regulators_lumped"] = tuple(sorted(choice.lumped))
+            kwargs["sensitivity_loads_off"] = tuple(
+                sorted(choice.sensitivity_off))
         new_settings = _SolveSettings(**kwargs)
 
         def _read_display(key: str, label: str) -> float:

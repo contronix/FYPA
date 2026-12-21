@@ -68,6 +68,47 @@ _PEAK_PERCENTILE = 99.9
 _SUPPLY_TERMS = {"SINK": ("P", "N"), "REGULATOR": ("IN_P", "IN_N")}
 
 
+def _peak_density(values: np.ndarray) -> float:
+    if values.size >= 100:
+        return float(np.percentile(values, _PEAK_PERCENTILE))
+    return float(values.max())
+
+
+def _check_peak_density(parts, densities, peak, marker):
+    """Audit the percentile without changing the saved field or its marker.
+
+    The linear voltage interpolant is constant when all three corner
+    voltages are equal. The historical gradient formula can nevertheless
+    produce large spurious currents by cancellation on very small faces.
+    Only faces at or above the lower percentile bracket can move the result.
+    """
+    if not peak > 0:
+        return peak
+    lower = densities[marker]
+    offset = 0
+    for _, tri, pot, *_ in parts:
+        section = densities[offset:offset + len(tri)]
+        offset += len(tri)
+        high = np.flatnonzero((section >= lower) & (section > 0))
+        if high.size:
+            a, b, c = pot[tri[high]].T
+            if np.any((a == b) & (a == c)):
+                break
+    else:
+        return peak
+
+    # A suspect maximum alone proves little. Recompute the same statistic
+    # over the same faces, including all zero-gradient triangles at zero.
+    checked = densities.copy()
+    offset = 0
+    for _, tri, pot, *_ in parts:
+        section = checked[offset:offset + len(tri)]
+        offset += len(tri)
+        a, b, c = pot[tri].T
+        section[(a == b) & (a == c)] = 0.0
+    return _peak_density(checked)
+
+
 def build_report(
     solution,
     metadata: dict,
@@ -133,10 +174,14 @@ def build_report(
 
     if fypa_version is None:
         try:
-            from fypa.cli import __version__ as fypa_version
+            from fypa.cli import display_version
+            fypa_version = display_version()
         except Exception:
             fypa_version = "?"
 
+    from fypa.solve_quality import quality_note
+    mesher = metadata.get("mesher_config") or {}
+    quality = str(mesher.get("quality", "standard" if mesher else ""))
     report = Report(
         project_name=str(metadata.get("project_name") or "Untitled"),
         prjpcb_path=str(metadata.get("prjpcb_path") or ""),
@@ -150,6 +195,8 @@ def build_report(
         solve_stale=solve_stale,
         source_kind=source_kind,
         analyses=_analyses_label(rails, metadata),
+        solve_quality=quality,
+        quality_note=quality_note(quality, mesher),
         setup_rows=_setup_rows(metadata, solution, settings, solve_stale),
         stackup_rows=_stackup_rows(metadata),
         messages=list(messages or []),
@@ -157,6 +204,26 @@ def build_report(
     if topology and settings.include_topology:
         report.topology_svg = _topology_svg(metadata)
     return report
+
+
+def report_context(solution, metadata: dict,
+                   settings: ReportSettings | None = None) -> _Context:
+    """The report's shared lookups (pin voltages, rail loads, regulator
+    input currents) for one solve, without building any rail. The heat
+    export for FYTA (:mod:`fypa.fyta_export`) reads its part powers through
+    this so they are the report's figures."""
+    settings = settings or ReportSettings()
+    metadata = metadata or {}
+    sampler = SolutionSampler(solution, metadata)
+    _names, rail_to_members = compute_rail_groups(
+        cast("TopologyMetadata", metadata))
+    net_to_rail = {n: rail for rail, members in rail_to_members.items()
+                   for n in members}
+    directives = [d for d in metadata.get("directives", [])
+                  if d.get("role") != "AUTO_BRIDGE"]
+    pin_v = _sample_directive_pins(sampler, directives)
+    return _Context(sampler, metadata, directives, pin_v, rail_to_members,
+                    net_to_rail, settings)
 
 
 def load_results(
@@ -207,10 +274,11 @@ def topology_results(
         sources = ctx.sources_of(name)
         if not sources:
             continue
-        src_di, src, setpoint = max(sources, key=lambda s: s[2])
+        src_di, src, setpoint = ctx.setpoint_source(sources)
         rail = RailReport(name=name, kind="supply",
                           members=list(rail_to_members.get(name, [name])),
-                          nominal_v=setpoint, source_label="", load_a=None)
+                          nominal_v=None, source_label="", load_a=None,
+                          polarity=ctx.polarity(name))
         ctx._loads(rail, setpoint, ctx.source_return_v(src_di, src))
         checks.rail_findings(rail, settings)
         out.extend((ld, rail) for ld in rail.loads)
@@ -223,15 +291,19 @@ def topology_results(
             p_volts = ctx.volts(di, term)
             if not p_volts:
                 continue
-            n_volts = ctx.volts(di, ret)
+            rail = ctx.rail_of(d, term)
+            # The worst pin in size space: on a negative rail the one
+            # nearest 0 V, and the return pin furthest the other way.
+            s = ctx.polarity(rail) if rail else 1
+            n_volts = [s * v for v in ctx.volts(di, ret)]
             if n_volts:
                 v_ret = max(n_volts)
             else:
-                rail = ctx.rail_of(d, term)
-                v_ret = ctx.src_ret.get(rail, 0.0) if rail else 0.0
-            v_p = (sum(p_volts) / len(p_volts)
-                   if (role, term) in _OUTPUT_TERMS else min(p_volts))
-            ports[f"{role}:{label}:{term}"] = v_p - v_ret
+                v_ret = s * (ctx.src_ret.get(rail, 0.0) if rail else 0.0)
+            p_sizes = [s * v for v in p_volts]
+            v_p = (sum(p_sizes) / len(p_sizes)
+                   if (role, term) in _OUTPUT_TERMS else min(p_sizes))
+            ports[f"{role}:{label}:{term}"] = s * (v_p - v_ret)
     return out, ports
 
 
@@ -280,8 +352,10 @@ def _float(x) -> float | None:
 def _regulator_kind(d: dict) -> str:
     rtype = d.get("regulator_type")
     topo = d.get("smps_topology")
-    if rtype == "SMPS" and topo:
-        return f"SMPS {topo.lower()}"
+    phases = int(d.get("phases") or 0)
+    if rtype == "SMPS" and (topo or phases > 1):
+        return (f"SMPS {topo.lower()}" if topo else "SMPS") + (
+            f", {phases} phases" if phases > 1 else "")
     return rtype or "Regulator"
 
 
@@ -357,6 +431,19 @@ class _Context:
                     out.append((di, d, v))
         return out
 
+    @staticmethod
+    def setpoint_source(sources: list[tuple[int, dict, float]]
+                        ) -> tuple[int, dict, float]:
+        """The supply a rail is judged against: the one furthest from 0 V
+        (the highest on a positive rail, the most negative on a negative
+        one)."""
+        return max(sources, key=lambda s: abs(s[2]))
+
+    def polarity(self, rail: str) -> int:
+        """-1 for a rail whose supplies are all below 0 V, else +1."""
+        rng = self.ranges.get(rail)
+        return rng.polarity if rng is not None else 1
+
     def source_return_v(self, di: int, d: dict) -> float:
         """Absolute potential at a source's return pins (0 V for an ideal
         return). Referencing loads to this removes the global datum's offset."""
@@ -389,7 +476,7 @@ class _Context:
         parts = []
         loss = 0.0
         v_min = (math.inf, None)
-        v_max = -math.inf
+        v_max = (-math.inf, None)
         j_faces, j_xy = [], []
         for xys, tri, pot, pd in zip(ls.vertex_xys, ls.triangles,
                                      ls.potentials, ls.power_densities):
@@ -403,7 +490,9 @@ class _Context:
             i_lo = int(np.argmin(vu))
             if vu[i_lo] < v_min[0]:
                 v_min = (float(vu[i_lo]), tuple(xys[used[i_lo]]))
-            v_max = max(v_max, float(vu.max()))
+            i_hi = int(np.argmax(vu))
+            if vu[i_hi] > v_max[0]:
+                v_max = (float(vu[i_hi]), tuple(xys[used[i_hi]]))
             p = xys[tri]
             area = 0.5 * np.abs(
                 (p[:, 1, 0] - p[:, 0, 0]) * (p[:, 2, 1] - p[:, 0, 1])
@@ -419,15 +508,14 @@ class _Context:
             return None
         j_all = np.concatenate(j_faces)
         xy_all = np.concatenate(j_xy)
-        if j_all.size >= 100:
-            peak = float(np.percentile(j_all, _PEAK_PERCENTILE))
-        else:
-            peak = float(j_all.max())
+        peak = _peak_density(j_all)
         under = np.flatnonzero(j_all <= peak)
         i_pk = int(under[np.argmax(j_all[under])]) if under.size else 0
         stats = {
             "parts": parts, "loss": loss, "v_min": v_min[0],
-            "v_min_xy": v_min[1], "v_max": v_max, "peak_j": peak,
+            "v_min_xy": v_min[1], "v_max": v_max[0], "v_max_xy": v_max[1],
+            "peak_j": peak,
+            "checked_peak_j": _check_peak_density(parts, j_all, peak, i_pk),
             "peak_j_xy": (float(xy_all[i_pk, 0]), float(xy_all[i_pk, 1])),
         }
         self._layer_cache[key] = stats
@@ -466,10 +554,10 @@ class _Context:
             return None
 
         rail = RailReport(name=name, kind=kind, members=members,
-                          nominal_v=None, source_label="", load_a=None)
+                          nominal_v=None, source_label="", load_a=None,
+                          polarity=self.polarity(name))
         if kind == "supply":
-            src_di, src, setpoint = max(sources, key=lambda s: s[2])
-            rail.nominal_v = setpoint
+            src_di, src, setpoint = self.setpoint_source(sources)
             src_ret = self.source_return_v(src_di, src)
             label = str(src.get("display_name") or src.get("label")
                         or src.get("designator"))
@@ -485,7 +573,8 @@ class _Context:
                 rail.source_label += f", {sense}"
             if len(sources) > 1:
                 rail.source_label += f" + {len(sources) - 1} more"
-            rail.load_a = self.rail_load(name)
+            load = self.rail_load(name)
+            rail.load_a = None if load is None else rail.polarity * load
             self._loads(rail, setpoint, src_ret)
             if rail.source_min_v is not None and rail.source_max_v is not None:
                 rail.source_label += (f", range {rail.source_min_v:.4g}–"
@@ -501,7 +590,16 @@ class _Context:
         return rail
 
     def _loads(self, rail: RailReport, setpoint: float, src_ret: float) -> None:
+        """The rail's loads, worked out in size space (see
+        :attr:`RailReport.polarity`): every potential is multiplied by the
+        rail's polarity, so on a negative rail the worst pin is the one
+        nearest 0 V and the drop is measured towards it. ``setpoint`` and
+        ``src_ret`` are the real (signed) values."""
         members = set(rail.members)
+        s = rail.polarity
+        raw_ret = src_ret
+        setpoint, src_ret = s * setpoint, s * src_ret
+        rail.nominal_v = setpoint
         rng = self.ranges.get(rail.name)
         if rng is not None and rng.toleranced:
             rail.source_min_v, rail.source_max_v = rng.v_min, rng.v_max
@@ -512,9 +610,9 @@ class _Context:
             p_term, n_term = _SUPPLY_TERMS[role]
             if not (_pin_nets(d, p_term) & members):
                 continue
-            p_pins = [(p, v) for p, v in self.pin_v.get((di, p_term), [])
+            p_pins = [(p, s * v) for p, v in self.pin_v.get((di, p_term), [])
                       if v is not None]
-            n_volts = self.volts(di, n_term)
+            n_volts = [s * v for v in self.volts(di, n_term)]
             label = str(d.get("label") or d.get("designator") or "?")
             key = f"{role}:{label}"
             # A free marker is keyed by its EDIT_<id> label but shown by name.
@@ -523,11 +621,13 @@ class _Context:
             limits: dict = {}
             if role == "SINK":
                 current = _float(d.get("value"))
+                current = None if current is None else s * current
                 kind = "sink"
                 min_v = _float(d.get("min_voltage"))
                 max_v = _float(d.get("max_voltage"))
             else:
                 current = self.regulator_input_current(d)
+                current = None if current is None else s * current
                 out_rail = self.rail_of(d, "OUT_P")
                 kind = "regulator input"
                 label = f"{label} → {out_rail}" if out_rail else label
@@ -571,13 +671,14 @@ class _Context:
                         load.margin_high_v = max_v - load.v_high
             rail.loads.append(load)
             for pin, v in self.pin_v.get((di, p_term), []):
+                # The real (signed) voltage at each pin, for the listing.
                 rail.pin_rows.append({
                     "load": label, "pad": pin_display_pad(pin),
                     "net": pin.get("net", ""),
                     "layer": self.sampler.layer_name(pin.get("layer_id")),
                     "x_mm": pin.get("x_mm"), "y_mm": pin.get("y_mm"),
                     "v_abs": v,
-                    "v_load": None if v is None else v - (
+                    "v_load": None if v is None else v - s * (
                         max(n_volts) if n_volts else src_ret),
                 })
         v_loads = [ld.v_load for ld in rail.loads if ld.v_load is not None]
@@ -590,7 +691,7 @@ class _Context:
         margins = [ld.limiting_margin_v for ld in rail.loads
                    if ld.limiting_margin_v is not None]
         rail.min_margin_v = min(margins) if margins else None
-        self.src_ret[rail.name] = src_ret
+        self.src_ret[rail.name] = raw_ret
 
     def _series_and_regulators(self, rail: RailReport) -> None:
         members = set(rail.members)
@@ -626,7 +727,10 @@ class _Context:
                 loss = None
                 if (v_in is not None and i_in is not None
                         and v_out is not None and i_out is not None):
+                    # Signed: on a negative rail both factors are negative.
                     loss = v_in * i_in - v_out * i_out
+                i_out = None if i_out is None else abs(i_out)
+                i_in = None if i_in is None else abs(i_in)
                 sense = _remote_sense_label(d)
                 rail.regulators.append(RegulatorResult(
                     designator=str(d.get("label") or d.get("designator")),
@@ -650,13 +754,21 @@ class _Context:
             total_loss += st["loss"]
             v_hi = max(v_hi, st["v_max"])
             v_lo = min(v_lo, st["v_min"])
-            if worst is None or st["v_min"] < worst[0]:
-                worst = (st["v_min"], phys, st["v_min_xy"])
+            # The worst point: the lowest, or on a negative rail the highest
+            # (nearest 0 V) - compared in size space.
+            if rail.polarity > 0:
+                size, xy = st["v_min"], st["v_min_xy"]
+            else:
+                size, xy = -st["v_max"], st["v_max_xy"]
+            if worst is None or size < worst[0]:
+                worst = (size, phys, xy)
             results.append((phys, net, st))
         # One row per physical layer, merging the rail's nets on it.
         by_phys: dict[str, LayerResult] = {}
         v_range: dict[str, tuple[float, float]] = {}
+        checked_by_phys = {}
         for phys, net, st in results:
+            checked_by_phys[phys] = max(checked_by_phys.get(phys, 0.0), st["checked_peak_j"])
             lr = by_phys.get(phys)
             if lr is None:
                 by_phys[phys] = LayerResult(
@@ -677,10 +789,21 @@ class _Context:
                     lr.peak_j_xy = st["peak_j_xy"]
         for lr in by_phys.values():
             lr.share = lr.loss_w / total_loss if total_loss > 0 else 0.0
+            checked = checked_by_phys[lr.layer]
+            if lr.peak_j_a_per_mm2 - checked > max(0.01 * lr.peak_j_a_per_mm2, 0.001):
+                lr.checked_peak_j_a_per_mm2 = checked
         rail.layers = list(by_phys.values())
         rail.loss_w = total_loss if results else None
         rail.peak_j_a_per_mm2 = max(
             (lr.peak_j_a_per_mm2 for lr in rail.layers), default=None)
+        if rail.peak_j_a_per_mm2 is not None:
+            checked = max(checked_by_phys.values())
+            peak = rail.peak_j_a_per_mm2
+            if peak - checked > max(0.01 * peak, 0.001):
+                rail.peak_j_note = (
+                    "Roundoff may inflate this peak. Setting current to zero on "
+                    "triangles with identical vertex voltages gives "
+                    f"{checked:.3g} A/mm². Verify the hotspot on a refined mesh.")
         if worst is not None and worst[2] is not None:
             rail.worst_point = (worst[1], float(worst[2][0]),
                                 float(worst[2][1]))
@@ -712,6 +835,24 @@ class _Context:
             rail.thermal_note = ("Not analysed. Electrothermal coupling was "
                                  "off for this solve.")
             return
+        # Use the final relaxed field, including any board spreading. A
+        # local power-density estimate is only meaningful for the old model.
+        solution = self.sampler.solution
+        rises = [
+            getattr(solution.layer_solutions[self.sampler.index_by_pair[pair]],
+                    "max_temperature_rise_c", None)
+            for pair in self.rail_layers(rail.name)
+        ]
+        peak = max((value for value in rises if value is not None), default=None)
+        if peak is not None:
+            rail.max_temp_rise_c = peak
+            model = "board heat spreading" if cfg.get("spreading") else "local cooling"
+            rail.thermal_note = (
+                f"Maximum over the rail's solved copper triangles with {model}.")
+            return
+        if cfg.get("spreading"):
+            rail.thermal_note = "The saved solve has no temperature field for this rail."
+            return
         h = _float(cfg.get("heat_transfer_w_per_m2k"))
         if not h:
             rail.thermal_note = "Not analysed: no heat-transfer coefficient."
@@ -730,9 +871,9 @@ class _Context:
         # (p in W/mm², h in W/m²K).
         rail.max_temp_rise_c = peak_pd * 1e6 / h
         rail.thermal_note = (
-            f"Local temperature-rise estimate from copper loss alone, "
-            f"h = {h:g} W/m²K, no lateral spreading. Resistivity was "
-            "iterated with temperature in the solve.")
+            f"Local estimate from copper loss at h = {h:g} W/m²K, without spreading. "
+            "Uses the 99.9th percentile on layers with at least 100 triangles "
+            "and the maximum on smaller layers.")
 
     # --- figures ---------------------------------------------------------------
 
@@ -749,10 +890,10 @@ class _Context:
                 loads.append({
                     "label": ld.label,
                     "value": ("-" if ld.v_load is None
-                              else f"{ld.v_load:.3f} V"),
+                              else f"{rail.signed(ld.v_load):.3f} V"),
                     "status": ld.status, "via": via,
                 })
-            sub = (f"{rail.nominal_v:.4g} V setpoint"
+            sub = (f"{rail.signed(rail.nominal_v):.4g} V setpoint"
                    if rail.nominal_v is not None else "")
             rail.figures["power_path"] = figures.power_path_png(
                 rail.source_label.split(" (")[0], sub, rail.load_a, loads)
@@ -773,7 +914,8 @@ class _Context:
                     continue
                 st = self.layer_stats(phys, net)
                 for xys, tri, pot, _pd, _c, _js in (st or {}).get("parts", []):
-                    drop = setpoint - (pot - src_ret)
+                    # ``setpoint`` is a size; the drop is towards 0 V.
+                    drop = setpoint - rail.polarity * (pot - src_ret)
                     parts.append((xys, tri, drop[tri].mean(axis=1)))
             pins = [(ld.worst_xy[0], ld.worst_xy[1], ld.label)
                     for ld in rail.loads
@@ -783,16 +925,20 @@ class _Context:
             rail.figures["drop_map"] = figures.mesh_map_png(
                 parts, title=f"Voltage drop · {drop_layer}",
                 unit_label="Drop from setpoint (mV)", cmap="YlOrRd",
-                marker=(wx, wy, f"lowest point · {hi * 1e3:.3g} mV"),
+                marker=(wx, wy, f"{rail.worst_word} point · "
+                                f"{hi * 1e3:.3g} mV"),
                 pins=pins, scale=1e3,
                 vmin=min(lo, 0.0), vmax=hi)
             share = next((lr.share for lr in rail.layers
                           if lr.layer == drop_layer), None)
             rail.captions["drop_map"] = (
                 f"Voltage drop on {drop_layer}, the layer with the rail's "
-                "lowest voltage" + (f" ({share:.0%} of the rail's copper loss)"
-                                    if share is not None else "")
-                + ". Squares mark load pins; the circle marks the lowest point.")
+                + ("lowest voltage" if rail.polarity > 0
+                   else "voltage nearest 0 V")
+                + (f" ({share:.0%} of the rail's copper loss)"
+                   if share is not None else "")
+                + ". Squares mark load pins; the circle marks the "
+                + f"{rail.worst_word} point.")
         # Current-density map on the layer with the highest peak.
         top = max(rail.layers, key=lambda lr: lr.peak_j_a_per_mm2)
         parts = []
@@ -876,6 +1022,7 @@ def _setup_rows(metadata: dict, solution, settings: ReportSettings,
                  + (f" · min angle {mesher.get('minimum_angle_deg', 0):g}°"
                     f" · max size {mesher.get('maximum_size_mm', 0):g} mm"
                     if mesher else "")))
+    from fypa.solve_quality import cuda_note
     stats = metadata.get("solver_stats") or {}
     info = getattr(solution, "solver_info", None) or {}
     if stats or info:
@@ -886,6 +1033,8 @@ def _setup_rows(metadata: dict, solution, settings: ReportSettings,
                      + (f" · residual {res:.2g}" if res is not None else "")
                      + (f" · ground-node current {gnd * 1e3:.3g} mA"
                         if gnd is not None else "")))
+    if note := cuda_note(info):
+        rows.append(("CUDA", note))
     thermal = metadata.get("thermal_config") or {}
     rows.append(("Electrothermal", "On" if thermal.get("enabled") else "Off"))
     rows.append(("Via current limit", f"{settings.via_limit_a:g} A per via"))
@@ -911,8 +1060,8 @@ def _setup_rows(metadata: dict, solution, settings: ReportSettings,
                  "plus maximum minus nominal (the rail lightly loaded). An "
                  "SMPS drawing more input current at a low input is not "
                  "included."))
-    rows.append(("Solve status", "Stale: the design was edited after this "
-                 "solve" if solve_stale else "Current"))
+    rows.append(("Solve status", "Stale. Re-solve to check the current "
+                 "project and settings." if solve_stale else "Current"))
     return rows
 
 

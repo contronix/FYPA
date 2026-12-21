@@ -10,9 +10,14 @@ never need to import from this file.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
 
-import numpy as np
+# As fypa/__init__.py: four OpenBLAS threads, set before numpy is imported.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
+
+from dataclasses import dataclass  # noqa: E402
+
+import numpy as np  # noqa: E402
 import pytest
 import shapely
 from shapely.geometry import MultiPolygon, Point
@@ -57,6 +62,18 @@ def _isolate_qsettings(tmp_path_factory, monkeypatch):
 
     monkeypatch.setattr(QtCore, "QSettings", _IsolatedQSettings)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_project_caches(tmp_path_factory, monkeypatch):
+    """Keep extract, design-info and solve caches out of the repository and
+    apart between tests: a cache another test left would skip the very
+    extraction a test exercises."""
+    try:
+        from fypa import cli
+    except ImportError:  # solver-only environments
+        return
+    monkeypatch.setattr(cli, "_CACHE_DIR", tmp_path_factory.mktemp("fypa-cache"))
 
 
 def _strip_conductance(thickness_mm: float = DEFAULT_THICKNESS_MM) -> float:
