@@ -16,6 +16,7 @@ directive - it meshes the referenced nets and stamps the lumped element.
 from __future__ import annotations
 
 import logging
+import math
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +64,40 @@ def merged_net_targets(loaded) -> dict[int, int]:
                 if new != old:
                     out.setdefault(int(old), new)
     return out
+
+
+def merging_bridges(loaded, a: int, b: int) -> list[str]:
+    """Designators of the auto-bridged low-Ω parts that merged net ``a``
+    and net ``b`` (indices, as drawn) into one: every parallel part on each
+    hop of the shortest chain of bridges between them. Empty when no
+    recorded bridge joins them (an old design-info pickle)."""
+    from collections import deque
+
+    hops: dict[int, dict[int, set[str]]] = {}
+    for br in getattr(loaded, "absorbed_bridges", None) or ():
+        p = getattr(br, "p_net_index", None)
+        n = getattr(br, "n_net_index", None)
+        des = getattr(br, "designator", None)
+        if p is None or n is None or p == n or not des:
+            continue
+        hops.setdefault(p, {}).setdefault(n, set()).add(des)
+        hops.setdefault(n, {}).setdefault(p, set()).add(des)
+    came: dict[int, int] = {a: a}
+    todo = deque([a])
+    while todo and b not in came:
+        net = todo.popleft()
+        for nxt in hops.get(net, {}):
+            if nxt not in came:
+                came[nxt] = net
+                todo.append(nxt)
+    if b not in came:
+        return []
+    out: set[str] = set()
+    net = b
+    while net != a:
+        out |= hops[came[net]][net]
+        net = came[net]
+    return sorted(out, key=lambda d: (len(d), d))
 
 
 def apply_editor_directives(loaded, editor_directives) -> list[str]:
@@ -563,6 +598,25 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
                 {pin.net_index for pin in p_term.pins}
                 == {pin.net_index for pin in n_term.pins}
             )
+            p_idx = net_index.get((ed.p_net or "").upper())
+            n_idx = net_index.get((ed.n_net or "").upper())
+            if (shared_pads or same_net) and p_idx is not None \
+                    and n_idx is not None and p_idx != n_idx \
+                    and merged_to.get(p_idx, p_idx) == merged_to.get(n_idx, n_idx):
+                # Two names, one net: a low-Ω part the loader bridged
+                # merged them, so the overlap is that merge, not a typo.
+                links = merging_bridges(loaded, p_idx, n_idx)
+                by = (f"by {', '.join(links)}" if links
+                      else "by a low-resistance link")
+                warnings.append(
+                    f"{label}: {ed.p_net} and {ed.n_net} are already one net "
+                    f"- they were joined {by} when the design loaded - so "
+                    f"this SERIES row has nothing to connect. Skipped. To "
+                    f"model the connection between them, give "
+                    f"{', '.join(links) or 'that link'} a resistance on the "
+                    f"Bridges tab."
+                )
+                continue
             if shared_pads or same_net:
                 where = (f"pad(s) {', '.join(shared_pads)}" if shared_pads
                          else f"net {ed.p_net!r}")
@@ -637,6 +691,10 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
         applied += _append_editor_regulators(
             loaded, pending_regulators, _uf_find, warnings)
 
+    # A load on a negative rail has its current turned round by the loader
+    # (fypa.altium.loader._reverse_sinks_on_negative_rails), schematic loads
+    # and these alike.
+
     # Open-loop rails (only sources or only sinks) are detected centrally in
     # :func:`fypa.altium.loader._flag_open_loop_rails`, which runs over the
     # merged schematic + editor directive list at solve time - so a rail
@@ -686,14 +744,28 @@ def _resolve_regulator_terminals(ed, label, component_center, resolve_terminal,
     share one ground)."""
     if ed.kind != "component" or not ed.designator:
         return None, f"{label}: a REGULATOR must be bound to a component; skipped."
-    if ed.voltage is None or ed.voltage <= 0:
+    if ed.voltage is None:
         return None, f"{label}: REGULATOR has no output voltage; skipped."
+    # A negative output (an inverting converter's -15 V) is fine: OUT stays
+    # on the rail and the return on GND, and the element holds
+    # V(OUT) - V(GND) = -15. Only 0 V is no output at all.
+    if ed.voltage == 0:
+        return None, (f"{label}: REGULATOR output ({ed.p_net or '?'}) is set to "
+                      "0 V; a regulator's output can't be 0 V; skipped.")
     center = component_center(ed.designator)
     if center is None:
         return None, (f"{label}: component {ed.designator!r} not found on the "
                       "board (renamed or deleted); skipped.")
     out_n_net = ed.n_net or ed.in_n_net
     in_n_net = ed.in_n_net or ed.n_net
+    if (ed.p_net or "").upper() == (ed.in_p_net or "").upper():
+        return None, (f"{label}: REGULATOR input and output are both on "
+                      f"{ed.p_net!r}; skipped.")
+    if (getattr(ed, "phase_in_des", None) or getattr(ed, "phase_out_des", None)
+            or getattr(ed, "phase_ret_des", None)):
+        return _resolve_phase_terminals(ed, label, component_center,
+                                        resolve_terminal, top_layer,
+                                        out_n_net, in_n_net)
     wanted = (("OUT net", ed.p_net, ed.p_pins), ("OUT return", out_n_net, ed.n_pins),
               ("IN net", ed.in_p_net, ed.in_p_pins), ("IN return", in_n_net, ed.in_n_pins))
     terms = []
@@ -706,10 +778,104 @@ def _resolve_regulator_terminals(ed, label, component_center, resolve_terminal,
             return None, (f"{label}: REGULATOR {what} {net!r} not found on the "
                           "board; skipped.")
         terms.append(term)
-    if (ed.p_net or "").upper() == (ed.in_p_net or "").upper():
-        return None, (f"{label}: REGULATOR input and output are both on "
-                      f"{ed.p_net!r}; skipped.")
-    return tuple(terms), None
+    return (*terms, ()), None
+
+
+def _resolve_phase_terminals(ed, label, component_center, resolve_terminal,
+                             top_layer, out_n_net, in_n_net):
+    """A multi-phase editor REGULATOR's terminals: ``(out_p, out_n, in_p,
+    in_n, phases)``. The first four are phase 1's - its inductor's pads on
+    the OUT net, its return part's on GND, its input part's on IN, and the
+    return part's on GND again - where the element sits; ``phases`` holds
+    ``(designator, out_p, gnd, in_p)`` for every other phase, which become
+    legs (see :func:`_phase_legs`). The input part is the power stage (or
+    the high-side FET); the return part is its low-side FET when the phase
+    is built from discrete FETs, else the stage itself."""
+    phases = ed.phases
+    if not phases:
+        return None, (f"{label}: a multi-phase REGULATOR needs two or more "
+                      "phases, each a power stage and an inductor; skipped.")
+    for what, net in (("OUT net", ed.p_net), ("GND net", out_n_net),
+                      ("IN net", ed.in_p_net)):
+        if not net:
+            return None, f"{label}: REGULATOR {what} is not set; skipped."
+    resolved = []
+    for stage, ret, inductor in phases:
+        terms = []
+        for des, net in ((inductor, ed.p_net), (ret, out_n_net),
+                         (stage, ed.in_p_net), (ret, in_n_net)):
+            center = component_center(des)
+            if center is None:
+                return None, (f"{label}: phase part {des!r} not found on the "
+                              "board (renamed or deleted); skipped.")
+            term = resolve_terminal(net, designator=des, fallback_xy=center,
+                                    fallback_layer_id=top_layer)
+            if term is None:
+                return None, (f"{label}: REGULATOR net {net!r} not found on "
+                              "the board; skipped.")
+            terms.append(term)
+        resolved.append((inductor, *terms))
+    first = resolved[0]
+    others = tuple((des, out_p, gnd, in_p)
+                   for des, out_p, gnd, in_p, _in_n in resolved[1:])
+    return (first[1], first[2], first[3], first[4], others), None
+
+
+def _phase_legs(phases, gain: float):
+    """The legs of a multi-phase editor REGULATOR's phases 2..N: each phase's
+    ``1/N`` of the output current leaves its power stage's GND pads for its
+    inductor's OUT pads, and ``gain/N`` of it is drawn from the stage's IN
+    pads into its GND pads. Returns ``(legs, share)``."""
+    from fypa.altium.annotations import SwitchPathLeg
+
+    share = 1.0 / (len(phases) + 1)
+    legs = []
+    for des, out_p, gnd, in_p in phases:
+        legs.append(SwitchPathLeg(designator=des, kind="phase", resistance=0.0,
+                                  p=gnd, n=out_p, coeff=share))
+        legs.append(SwitchPathLeg(designator=des, kind="phase_in",
+                                  resistance=0.0, p=in_p, n=gnd,
+                                  coeff=gain * share))
+    return tuple(legs), share
+
+
+def smps_gain(vout: float, vin: float | None, eff: float,
+              topo: str | None) -> float:
+    """Input-to-output current ratio of an SMPS: ``Vout / (Vin · η)``, or
+    ``±1/η`` for an inverter or when nothing gives the input voltage.
+
+    Signed, so power balances on a negative rail: a +5 V → -15 V converter
+    has a negative gain, its output current is negative (the loads push
+    current into the -15 V copper), and the input draw ``gain · i_out``
+    comes out positive. Without a Vin the input is taken as positive, so
+    the sign follows ``vout``."""
+    if topo != "INVERTER" and vin:
+        return vout / (vin * eff)
+    return math.copysign(1.0 / eff, vout)
+
+
+def editor_regulator_gain(ed, vin: float | None) -> float | None:
+    """The gain :func:`_append_editor_regulators` gives an editor REGULATOR
+    whose input rail sits at ``vin`` (``None`` when nothing drives it), or
+    ``None`` for one it would skip. Lets the viewer estimate rail loads with
+    pending regulators without re-running the resolve."""
+    if ed.voltage is None or ed.voltage == 0:
+        return None
+    efficiency = getattr(ed, "efficiency", None)
+    topology = getattr(ed, "smps_topology", None)
+    reg_type = (getattr(ed, "regulator_type", None) or "").upper() or (
+        "SMPS" if (efficiency or topology) else "LDO")
+    if reg_type == "LDO":
+        return 1.0
+    if reg_type != "SMPS":
+        return None
+    eff = float(efficiency) if efficiency else 1.0
+    if not (0.0 < eff <= 1.0):
+        return None
+    topo = (topology or "").upper() or None
+    if topo not in _SMPS_TOPOLOGIES:
+        topo = None
+    return smps_gain(float(ed.voltage), vin, eff, topo)
 
 
 def _append_editor_regulators(loaded, pending, rail_root, warnings) -> int:
@@ -778,19 +944,18 @@ def _append_editor_regulators(loaded, pending, rail_root, warnings) -> int:
                                 f"{eff}; skipped.")
                 continue
             if topo == "INVERTER":
-                gain = 1.0 / eff
+                gain = smps_gain(vout, None, eff, topo)
             else:
                 adaptive = True
                 vin = supply.get(_rail(terms[2]) or "")
-                if vin and vin > 0:
-                    gain = vout / (vin * eff)
-                else:
-                    gain = 1.0 / eff
+                gain = smps_gain(vout, vin, eff, topo)
+                if not vin:
                     warnings.append(
                         f"{label}: nothing drives the input rail "
                         f"{ed.in_p_net!r}, so the SMPS gain can't be derived "
                         "from Vin; starting from 1/η.")
         v_min, v_max = _editor_voltage_range(ed, label, warnings)
+        legs, share = (_phase_legs(terms[4], gain) if terms[4] else ((), 1.0))
         loaded.annotations.directives.append(RegulatorSpec(
             designator=ed.designator, schdoc_name=_EDITOR_SCHDOC,
             voltage=vout, gain=gain,
@@ -800,6 +965,7 @@ def _append_editor_regulators(loaded, pending, rail_root, warnings) -> int:
             efficiency=eff,
             adaptive_gain_eligible=adaptive,
             smps_topology=topo,
+            switch_path_legs=legs, phase_share=share,
             out_sense_p=sense[0], out_sense_n=sense[1],
             v_min=v_min, v_max=v_max,
             dropout=_opt_float(getattr(ed, "dropout", None)),
@@ -814,11 +980,40 @@ def _append_editor_regulators(loaded, pending, rail_root, warnings) -> int:
 _UNNAMED_NET = "(none)"
 
 
+def _survivor_keys(loaded) -> dict[str, str]:
+    """``{merged-away net name: surviving net name}``, both upper-cased.
+
+    A net the low-Ω merge folded away keeps its name in ``extracted.nets``
+    but its copper is on the surviving net now, and the solve (net indices
+    after the merge) sees only that one. The open-loop model keys a
+    merged-away name as the survivor so a SINK on ``X_CON`` and a REGULATOR
+    out on ``X`` share a rail, as they do in the solve."""
+    nets = list(getattr(loaded.extracted, "nets", ()) or ())
+    out: dict[str, str] = {}
+    for old, new in merged_net_targets(loaded).items():
+        if 0 <= old < len(nets) and 0 <= new < len(nets):
+            a = (getattr(nets[old], "name", "") or "").upper()
+            b = (getattr(nets[new], "name", "") or "").upper()
+            if a and b and a != b:
+                out.setdefault(a, b)
+    return out
+
+
 def _pdn_loop_items(loaded, editor_directives, p_net_resolver=None):
     """The :mod:`fypa.open_loop` items for the schematic + editor directives,
     as the re-solve would see them, and the editor directive id behind each
     item (``None`` for a schematic one). Shared by
     :func:`has_closed_pdn_loop` and :func:`stranded_ideal_sinks`."""
+    m = _pdn_loop_model(loaded, editor_directives, p_net_resolver)
+    return m.items, m.ids, m.OL
+
+
+def _pdn_loop_model(loaded, editor_directives, p_net_resolver=None):
+    """:func:`_pdn_loop_items`, plus a display label per item and the
+    editor rows the re-solve would skip (``skipped``: one reason each), for
+    :func:`pdn_loop_blockers`."""
+    from types import SimpleNamespace
+
     from fypa.altium.annotations import (
         RegulatorSpec,
         ResistorSpec,
@@ -837,8 +1032,10 @@ def _pdn_loop_items(loaded, editor_directives, p_net_resolver=None):
 
     from fypa import open_loop as OL
 
+    survivor = _survivor_keys(loaded)
+
     def _keys(*names) -> set[str]:
-        return {k for k in (_net_key(n) for n in names) if k}
+        return {survivor.get(k, k) for k in (_net_key(n) for n in names) if k}
 
     def _term_keys(term) -> set[str]:
         out: set[str] = set()
@@ -848,12 +1045,16 @@ def _pdn_loop_items(loaded, editor_directives, p_net_resolver=None):
             if idx != NO_NET and 0 <= idx < len(nets):
                 k = _net_key(getattr(nets[idx], "name", None))
                 if k:
-                    out.add(k)
+                    out.add(survivor.get(k, k))
         return out
+
+    from fypa.altium.loader import directive_label
 
     items: list[OL.Item] = []
     # Editor directive id per item (None for schematic directives).
     ids: list[str | None] = []
+    labels: list[str] = []
+    skipped: list[str] = []
 
     override_desigs = {
         ed.overrides_designator for ed in editor_directives
@@ -876,21 +1077,40 @@ def _pdn_loop_items(loaded, editor_directives, p_net_resolver=None):
         elif isinstance(d, ResistorSpec):
             items.append(OL.Item("series", out=_term_keys(d.p), inp=_term_keys(d.n)))
         ids.extend([None] * (len(items) - n_before))
+        labels.extend([directive_label(d)] * (len(items) - n_before))
 
     for ed in editor_directives:
+        label = (ed.designator
+                 or (f"marker {ed.name}" if ed.name else "a marker"))
         if ed.role == "REGULATOR":
-            if (ed.voltage is None or ed.kind != "component"
-                    or not ed.p_net or not ed.in_p_net):
+            # The same rules as _resolve_regulator_terminals.
+            if ed.voltage is None:
+                skipped.append(f"{label}: the REGULATOR row has no output "
+                               "voltage, so it is left out.")
+                continue
+            # A negative output (-15 V) is a real regulator; 0 V is none.
+            if ed.voltage == 0:
+                skipped.append(
+                    f"{label}: the REGULATOR row for {ed.p_net or '?'} is set "
+                    "to 0 V. A regulator's output can't be 0 V, so it is "
+                    "left out.")
+                continue
+            if ed.kind != "component" or not ed.p_net or not ed.in_p_net:
                 continue
             items.append(OL.Item("regulator", out=_keys(ed.p_net),
                                  inp=_keys(ed.in_p_net),
                                  ret=_keys(ed.n_net or ed.in_n_net,
                                            ed.in_n_net or ed.n_net)))
             ids.append(ed.id)
+            labels.append(label)
             continue
         if ed.role == "SOURCE" and ed.voltage is None:
+            skipped.append(f"{label}: the SOURCE row has no voltage, so it "
+                           "is left out.")
             continue
         if ed.role == "SINK" and ed.current is None:
+            skipped.append(f"{label}: the SINK row has no current, so it is "
+                           "left out.")
             continue
         if ed.role == "SERIES" and (ed.resistance is None or ed.resistance <= 0):
             continue
@@ -906,9 +1126,14 @@ def _pdn_loop_items(loaded, editor_directives, p_net_resolver=None):
         names = [p_name] + ([ed.n_net] if two_net else [])
         # A terminal on unnamed copper can't be solved - treat the whole
         # directive as unresolved, as apply_editor_directives drops it.
-        if len(_keys(*names)) != len(names):
+        if len({_net_key(nm) for nm in names} - {None}) != len(names):
+            if ed.role in ("SOURCE", "SINK"):
+                skipped.append(f"{label}: the {ed.role} sits on copper with no "
+                               "net name, so it is left out.")
             continue
         p, n = _keys(p_name), (_keys(ed.n_net) if two_net else set())
+        if ed.role == "SERIES" and p == n:
+            continue  # across two nets the merge made one: re-solve skips it
         if ed.role == "SOURCE":
             items.append(OL.Item("source", out=p, ret=n, ideal=not two_net))
         elif ed.role == "SINK":
@@ -916,8 +1141,10 @@ def _pdn_loop_items(loaded, editor_directives, p_net_resolver=None):
         else:
             items.append(OL.Item("series", out=p, inp=n))
         ids.append(ed.id)
+        labels.append(label)
 
-    return items, ids, OL
+    return SimpleNamespace(items=items, ids=ids, labels=labels,
+                           skipped=skipped, OL=OL)
 
 
 def has_closed_pdn_loop(loaded, editor_directives, *,
@@ -954,6 +1181,118 @@ def has_closed_pdn_loop(loaded, editor_directives, *,
     items, _ids, OL = _pdn_loop_items(loaded, editor_directives, p_net_resolver)
     dropped, _rails = OL.analyse(items)
     return any(it.kind == "sink" and i not in dropped for i, it in enumerate(items))
+
+
+def pdn_loop_blockers(loaded, editor_directives, *,
+                      p_net_resolver=None) -> list[str]:
+    """Why :func:`has_closed_pdn_loop` is False, in words for the Run
+    button's tooltip and its refusal: the :mod:`fypa.open_loop` reason each
+    source, regulator and sink can carry no current, most basic first, then
+    the rows the re-solve would leave out. Empty when there is a closed
+    rail. The solve's own version of these, worded for its failure dialog,
+    is :func:`fypa.altium.loader.solve_blocker_reasons`."""
+    if not loaded.extracted.enabled_copper_layer_ids():
+        return ["The board has no enabled copper layers."]
+    m = _pdn_loop_model(loaded, editor_directives, p_net_resolver)
+    OL, items, labels = m.OL, m.items, m.labels
+    dropped, rails = OL.analyse(items)
+    if any(it.kind == "sink" and i not in dropped
+           for i, it in enumerate(items)):
+        return []
+
+    spelling: dict[str, str] = {}
+    for n in getattr(loaded.extracted, "nets", ()) or ():
+        name = getattr(n, "name", "") or ""
+        spelling.setdefault(name.upper(), name)
+
+    def names(keys) -> str:
+        shown = sorted(spelling.get(str(k), str(k)) for k in keys)
+        return " / ".join(shown) if shown else "?"
+
+    reasons: list[str] = []
+    kinds = {it.kind for it in items}
+    if "source" not in kinds:
+        if kinds & {"regulator", "sink"}:
+            reasons.append(
+                "There is no SOURCE anywhere: power has to enter the board "
+                "through a SOURCE (a connector or supply pin), directly or "
+                "through regulators.")
+        else:
+            reasons.append("There are no sources, regulators or sinks yet.")
+    def left_out(nets) -> str:
+        """The ideal-return sources on that rail left out for their return."""
+        return ", ".join(sorted({labels[j] for j in
+                                 OL.ideal_feeders(items, dropped, rails, nets)}))
+
+    # A source left out for its ideal return strands everything below it,
+    # so it goes first; then regulators, sources, sinks (a sink is usually
+    # stranded by the regulator above it).
+    order = {"regulator": 0, "source": 1, "sink": 2}
+    for i in sorted(dropped, key=lambda i: (
+            dropped[i] != OL.COPPER_LOAD, order.get(items[i].kind, 3), i)):
+        it, why, label = items[i], dropped[i], labels[i]
+        fed_by = left_out(it.inp) if it.kind in ("regulator", "sink") else ""
+        if it.kind == "regulator" and why == OL.INPUT_UNFED and fed_by:
+            reasons.append(
+                f"Regulator {label} ({names(it.inp)} to {names(it.out)}): "
+                f"its input {names(it.inp)} is supplied only by {fed_by}, "
+                "which is left out (see above).")
+        elif it.kind == "regulator":
+            if why == OL.INPUT_UNFED:
+                reasons.append(
+                    f"Regulator {label} ({names(it.inp)} to {names(it.out)}): "
+                    f"nothing supplies its input {names(it.inp)}. Add a "
+                    f"SOURCE on {names(it.inp)}.")
+            else:
+                reasons.append(
+                    f"Regulator {label} ({names(it.inp)} to {names(it.out)}): "
+                    f"nothing draws from its output {names(it.out)}. Add a "
+                    f"SINK on {names(it.out)}.")
+        elif it.kind == "source" and why == OL.COPPER_LOAD:
+            loads = OL.copper_loads(items, rails, it.out)
+            who = sorted({labels[j] for j in loads})
+            gnd = names({n for j in loads for n in (
+                items[j].ret or (items[j].out | items[j].inp) & rails.returns)})
+            gnd = gnd if gnd != "?" else "a ground net"
+            shown = ", ".join(who[:4]) + (", ..." if len(who) > 4 else "")
+            reasons.append(
+                f"Source {label} on {names(it.out)} has an ideal return (no "
+                f"ground net), but {shown or 'a load'} on that rail "
+                f"return{'s' if len(who) == 1 else ''} through {gnd}, so "
+                f"that current cannot get back to the source. Give it a "
+                f"ground net ({gnd}).")
+        elif it.kind == "source":
+            reasons.append(
+                f"Source {label} on {names(it.out)}: nothing draws current "
+                f"from this rail. Add a SINK on it.")
+        elif why == OL.NO_RETURN:
+            reasons.append(
+                f"Sink {label} on {names(it.inp)} has an ideal return, but "
+                "everything supplying its rail returns through copper (e.g. "
+                "GND). Give it a ground net.")
+        else:
+            rail = rails.of(it.inp)
+            feeders = sorted({
+                labels[j] for j, other in enumerate(items)
+                if other.kind == "regulator" and rails.of(other.out) & rail
+            })
+            if fed_by:
+                reasons.append(
+                    f"Sink {label} on {names(it.inp)}: its only supply "
+                    f"{fed_by} is left out (see above).")
+            elif feeders:
+                reasons.append(
+                    f"Sink {label} on {names(it.inp)}: the regulator that "
+                    f"supplies it ({', '.join(feeders)}) has no supply itself.")
+            else:
+                reasons.append(
+                    f"Sink {label} on {names(it.inp)}: nothing supplies this "
+                    "rail. Add a SOURCE (or a regulator) on it.")
+    if not reasons:
+        reasons.append("No rail has both a supply and a load.")
+    # The rows left out last: one may be why a rail has no supply, but
+    # most are unrelated to it.
+    return reasons + list(m.skipped)
 
 
 def stranded_ideal_sinks(loaded, editor_directives, *,
@@ -993,7 +1332,8 @@ def rail_copper_return(loaded, editor_directives, net: str) -> str | None:
         return None
     items, _ids, OL = _pdn_loop_items(loaded, editor_directives)
     rails = OL.Rails(items)
-    rail = rails.of({net.upper()})
+    key = net.upper()
+    rail = rails.of({_survivor_keys(loaded).get(key, key)})
     if not rail:
         return None
     seen = Counter()
@@ -1199,6 +1539,7 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
     # discretising arcs has to happen per-region anyway.
     import numpy as _np
     import shapely as _shp
+    from fypa._pour_repair import is_valid
 
     sbr_fast: list = []          # (prim, outline_xy, [hole_xy, ...])
     sbr_slow: list = []          # primitives that need the slow path
@@ -1281,7 +1622,7 @@ def apply_copper_names(loaded, copper_names) -> list[str]:
             # from GEOS boolean output (Gerber) and are valid by
             # construction; the rare invalid ones fall back to the
             # per-instance sanitiser.
-            valid_mask = _shp.is_valid(batch_polys)
+            valid_mask = is_valid(batch_polys)
             for i, prim in enumerate(sbr_fast):
                 poly = batch_polys[i]
                 if poly is None or poly.is_empty:

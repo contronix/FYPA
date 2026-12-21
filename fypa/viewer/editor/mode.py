@@ -19,14 +19,16 @@ from PySide6.QtWidgets import (
 from fypa.viewer.assets import (
     _autosetup_icon,
     _load_editmode_icon,
-    _manual_setup_icon,
     _triangle_icon,
     _whatif_icon,
 )
-from fypa.viewer.prefs import save_adaptive_regulator_gain
 from fypa.viewer.theme import _T, current_theme_mode
 from fypa.viewer.widgets import _ClickAbsorbingPanel
 
+
+
+#: Design issue kind: the setup has no rail the solver could run.
+NOTHING_TO_SOLVE = "nothing-to-solve"
 
 class _EditorModeMixin:
     """Editor mode: entering / leaving it and its viewport buttons."""
@@ -36,7 +38,7 @@ class _EditorModeMixin:
     # Editor mode lets the user place PDN sources / sinks directly on the
     # board (on a real component, or as a free marker on copper) without
     # editing the Altium schematic. Edits accumulate in the .fypa project
-    # file; the Solve button re-runs the FEM with them applied.
+    # file; the Run button re-runs the FEM with them applied.
 
     # Shared QSS for the square icon buttons pinned on the viewport.
     _EDITOR_OVERLAY_BTN_QSS = (
@@ -51,7 +53,7 @@ class _EditorModeMixin:
         """Create the editor-mode toggle, the source / sink free-marker
         buttons, the setup pair and the What-If toggle as overlay children
         of the GL viewer, pinned top-left by
-        :meth:`_position_editor_overlays`. (Solve is on the tab row, on
+        :meth:`_position_editor_overlays`. (Run is on the tab row, on
         every tab: :meth:`_build_solve_button`.) The
         source / sink buttons are shown only while editor mode is active.
         Per-widget colours come from :meth:`_restyle_editor_overlay_buttons`
@@ -116,22 +118,17 @@ class _EditorModeMixin:
         # handler are unchanged, so the solve-time reads and the resolve-enable
         # logic keep working regardless of where the widget is.
 
-        # Auto / Manual setup - editor mode only, under the marker row.
-        # Same handlers as the Topology tab's pair, but icon-only squares
-        # here, like the marker row above; no tooltip - a hover reveals
-        # the label instead (hover_expand, below).
-        for attr, slot in (
-            ("_board_autosetup_btn",
-             lambda _c=False: self._topology_run_autosetup()),
-            ("_board_manual_btn",
-             lambda _c=False: self._topology_run_manual_setup()),
-        ):
-            sbtn = QPushButton(self._gl_viewer)
-            sbtn.setIconSize(QSize(18, 18))
-            sbtn.setCursor(Qt.PointingHandCursor)
-            sbtn.clicked.connect(slot)
-            sbtn.hide()
-            setattr(self, attr, sbtn)
+        # Auto setup - editor mode only, under the marker row. Same handler
+        # as the Topology tab's button, but an icon-only square here, like
+        # the marker row above; no tooltip - a hover reveals the label
+        # instead (hover_expand, below). (Setting up by hand as a table is
+        # the Sources & Sinks tab.)
+        sbtn = QPushButton(self._gl_viewer)
+        sbtn.setIconSize(QSize(18, 18))
+        sbtn.setCursor(Qt.PointingHandCursor)
+        sbtn.clicked.connect(lambda _c=False: self._topology_run_autosetup())
+        sbtn.hide()
+        self._board_autosetup_btn = sbtn
 
         # What-If panel toggle - under Edit. Viewer mode only:
         # hidden (and the panel closed) while editor mode is on.
@@ -149,8 +146,8 @@ class _EditorModeMixin:
 
         # The column buttons are icon-only squares that reveal their label
         # after a short hover (widen, then show the text) and shrink back on
-        # leave: Edit and What-If in viewer mode; Auto setup and
-        # Manual setup in editor mode. The edit toggle reveals
+        # leave: Edit and What-If in viewer mode; Auto setup in editor
+        # mode. The edit toggle reveals
         # nothing in editor mode, where it leads the marker row and would
         # widen over the SOURCE / SINK buttons. The label stands in for the
         # tooltip, except on a greyed-out button (hover_expand).
@@ -162,8 +159,6 @@ class _EditorModeMixin:
             btn: HoverExpander(btn, lambda: "Edit Mode", viewing),
             self._board_autosetup_btn: HoverExpander(
                 self._board_autosetup_btn, lambda: "Auto setup…", editing),
-            self._board_manual_btn: HoverExpander(
-                self._board_manual_btn, lambda: "Manual setup…", editing),
             wbtn: HoverExpander(wbtn, lambda: "What-If", always),
         }
         self._restyle_editor_overlay_buttons()
@@ -195,15 +190,13 @@ class _EditorModeMixin:
             if b is not None:
                 b.setStyleSheet(qss)
         self._sync_editor_toggle_look(force=True)
-        # Auto setup pastel yellow (deeper on light), Manual setup accent -
-        # matching the Topology tab's pair.
+        # Auto setup pastel yellow (deeper on light), matching the Topology
+        # tab's button.
         autosetup_yellow = ("#f2d675" if current_theme_mode() == "dark"
                             else "#c9a227")
         for attr, color, icon in (
             ("_board_autosetup_btn", autosetup_yellow,
              _autosetup_icon(autosetup_yellow, t["bg"])),
-            ("_board_manual_btn", t["accent"],
-             _manual_setup_icon(t["accent"], t["bg"])),
         ):
             sbtn = getattr(self, attr, None)
             if sbtn is None:
@@ -222,7 +215,6 @@ class _EditorModeMixin:
                 .format(c=color, bg=t["bg"], hover=t["bg_hover"],
                         dim=t["fg_dim"])
             )
-        self._restyle_solve_button()
         wbtn = getattr(self, "_whatif_btn", None)
         if wbtn is not None:
             # Fixed pastel orange (not a theme token), like Solve's fixed
@@ -344,6 +336,8 @@ class _EditorModeMixin:
         # change: it alters which nets exist, so the design must be rebuilt
         # whether or not there is a rail to solve yet (the click then
         # reloads the design without solving - see _on_resolve_clicked).
+        if getattr(self, "_sources_sinks_errors", list)():
+            return False    # a setup row with an error: fix it first
         return wanted and (self._has_solveable_directives()
                            or self._design_reload_pending())
 
@@ -371,7 +365,7 @@ class _EditorModeMixin:
 
     _NOTHING_TO_SOLVE_TIP = (
         "Nothing to solve yet - the design needs a SOURCE and a SINK on the "
-        "same rail. Switch on Edit to place them, then Solve."
+        "same rail. Switch on Edit to place them, then press Run."
     )
 
     def _has_solveable_directives(self) -> bool:
@@ -382,9 +376,27 @@ class _EditorModeMixin:
         design to inspect (a viewer opened from a bare pickle) or the check
         itself fails, so the button never gets stuck disabled for a solve
         the worker could actually run."""
+        return not self._run_blockers()
+
+    def _run_blocker_design_issues(self) -> list:
+        """:meth:`_run_blockers` as Design issues, one per reason, so the
+        panel says why Run is grey before Run is pressed."""
+        reasons = self._run_blockers()
+        if not reasons:
+            return []
+        from fypa.design_issues import WARNING, DesignIssue
+        return [DesignIssue(WARNING, NOTHING_TO_SOLVE, "Nothing to solve", r)
+                for r in reasons]
+
+    def _run_blockers(self) -> list[str]:
+        """Why nothing on the design can be solved, one reason per line
+        (:func:`fypa.editor_directives.pdn_loop_blockers`); empty when a rail
+        can be solved - or when there is no design in memory to check, or
+        the check fails, so Run is never held back by a check that could
+        not run."""
         loaded = getattr(self, "_loaded_project", None)
         if loaded is None:
-            return True
+            return []
         project = getattr(self, "_project", None)
         editor_directives = (
             list(project.editor_directives) if project is not None else []
@@ -404,25 +416,26 @@ class _EditorModeMixin:
             return c.name if c is not None else None
 
         try:
-            from fypa.editor_directives import has_closed_pdn_loop
-            return has_closed_pdn_loop(
+            from fypa.editor_directives import pdn_loop_blockers
+            return pdn_loop_blockers(
                 loaded, editor_directives, p_net_resolver=_named_copper_at,
             )
         except Exception:
-            logging.getLogger(__name__).debug(
-                "closed-loop check failed; enabling Solve", exc_info=True,
+            logging.getLogger(__name__).warning(
+                "closed-loop check failed; leaving Run on", exc_info=True,
             )
-            return True
+            return []
 
-    def _on_adaptive_gain_toggled(self, checked: bool) -> None:
-        save_adaptive_regulator_gain(checked)
+    def _on_adaptive_gain_toggled(self, _checked: bool) -> None:
+        # This design's choice, used by its next solve. The default for new
+        # designs is Settings > Solver's, which this leaves alone.
         self._refresh_solve_stale_overlay()
 
     def _position_editor_overlays(self) -> None:
         """Pin the overlay buttons to the GL viewer's top-left corner, as a
         column: Edit, then What-If (viewer mode). In editor
         mode the top row is the square edit toggle plus the SOURCE / SINK
-        marker buttons, with Auto setup and Manual setup beneath
+        marker buttons, with Auto setup beneath
         it and What-If hidden. Safe before the widgets exist (no-op); wired to every
         GL-viewer resize via :meth:`eventFilter`."""
         gl = getattr(self, "_gl_viewer", None)
@@ -436,19 +449,17 @@ class _EditorModeMixin:
         if wbtn is not None:
             wbtn.setVisible(not editing)
         abtn = getattr(self, "_board_autosetup_btn", None)
-        mbtn = getattr(self, "_board_manual_btn", None)
-        for b in (abtn, mbtn):
-            if b is not None:
-                b.setVisible(editing)
+        if abtn is not None:
+            abtn.setVisible(editing)
         expanders = getattr(self, "_overlay_expanders", {})
         # A mode switch mid-hover: drop the expansion of any button that
         # no longer reveals its label in this mode.
         for exp in expanders.values():
             exp.reset_if_inactive()
-        stack = (abtn, mbtn, wbtn)
+        stack = (abtn, wbtn)
         # Every button in the column is an icon-only square (Edit and
-        # What-If in viewer mode; Auto setup and Manual setup in editor
-        # mode, matching the marker row above them).
+        # What-If in viewer mode; Auto setup in editor mode, matching the
+        # marker row above it).
         column = [b for b in stack if b is not None and not b.isHidden()]
         if not editing:
             column.insert(0, btn)

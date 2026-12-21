@@ -1,7 +1,7 @@
 """The "Set up sources and sinks" chooser.
 
 Opens when a design loads with no PDN setup (no SOURCE / REGULATOR), and
-from Help > Set up sources and sinks…. It lays out the four ways to define
+from Design > Set up sources and sinks…. It lays out the four ways to define
 where power enters the board and where it is drawn, says when each one fits,
 and each card's button takes the user straight into that route:
 
@@ -10,7 +10,7 @@ and each card's button takes the user straight into that route:
   design's tool (the user has to leave FYPA for this one).
 * **Place on the board** - the Board tab's editor mode.
 * **Auto setup** - the Topology tab's Auto setup wizard.
-* **Manual setup** - the Topology tab's Manual setup tables.
+* **Sources & Sinks** - the Sources & Sinks tab's tables.
 
 A Gerber import has no schematic, so only the board route is offered there.
 """
@@ -74,12 +74,12 @@ _CARDS = (
      "applied until you review it.",
      _FYPA_STORE_NOTE,
      "Run auto setup…"),
-    (ROUTE_MANUAL, "Manual setup",
+    (ROUTE_MANUAL, "Sources & Sinks tables",
      "",
      "Enter every source, regulator and load in tables: pick the net, the "
      "part on it and its pins. Suits working from a power budget.",
      _FYPA_STORE_NOTE,
-     "Open tables…"),
+     "Open the tables"),
 )
 
 # Why a route is unavailable on a design with no schematic (Gerber import).
@@ -179,7 +179,7 @@ class SetupChooserDialog(QDialog):
             self._dont_show = QCheckBox(
                 "Don't show this again (Settings > General options)")
             self._dont_show.setToolTip(
-                "Help > Set up sources and sinks… opens this either way.")
+                "Design > Set up sources and sinks… opens this either way.")
             foot.addWidget(self._dont_show)
         foot.addStretch(1)
         not_now = QPushButton("Not now" if self._on_load else "Close")
@@ -286,8 +286,9 @@ class SetupChooserDialog(QDialog):
                        "board, then choose <b>File &gt; Reload Design</b> "
                        "(Ctrl+R) here.</p>")
             tip = (f"<p style='margin:10px 0 2px 0; color:{t['fg_muted']};'>"
-                   "KiCad import is in beta: check the copper on the Board "
-                   "tab against KiCad, and fill all zones before saving.</p>")
+                   "Tip: fill all zones in KiCad (<b>Edit &gt; Fill All "
+                   "Zones</b>, B) before saving, so their copper is in the "
+                   "board file.</p>")
             guide = _KICAD_GUIDE_URL
         else:
             lead = ("Add these parameters to each part in the schematic (on "
@@ -382,14 +383,13 @@ def run_setup_route(window, route: str | None) -> None:
             btn.setChecked(True)
         window.statusBar().showMessage(
             "Editor mode: click a part to give it a PDN role, or press S / L "
-            "to drop a free SOURCE / SINK on copper. Press Solve when done.",
+            "to drop a free SOURCE / SINK on copper. Press Run when done.",
             20000)
     elif route == ROUTE_AUTO:
         _show_tab("_topology_tab_index")
         window._topology_run_autosetup()
     elif route == ROUTE_MANUAL:
-        _show_tab("_topology_tab_index")
-        window._topology_run_manual_setup()
+        window._open_sources_sinks()
     elif route == ROUTE_IMPORT:
         from fypa.viewer.setup_import import import_setup_from_design
         import_setup_from_design(window)

@@ -55,7 +55,8 @@ _SCHEMATIC_SPEC_CLASSES = {"SourceSpec", "SinkSpec", "RegulatorSpec"}
 
 # Every net an entry can name, and every designator list it can reference.
 _NET_FIELDS = ("p_net", "n_net", "in_p_net", "in_n_net")
-_DES_FIELDS = ("p_des", "n_des", "sense_des", "sense_n_des")
+_DES_FIELDS = ("p_des", "n_des", "sense_des", "sense_n_des",
+               "phase_in_des", "phase_out_des", "phase_ret_des")
 _PIN_FIELDS = ("p_pins", "n_pins", "in_p_pins", "in_n_pins")
 # Anchor key holding the fingerprints of the other parts an entry names in
 # its designator lists ({upper designator: fingerprint}).
@@ -387,24 +388,88 @@ def setup_hash(setup: SavedSetup) -> str:
     return h.hexdigest()[:20]
 
 
-def load_setup(prjpcb_path: Path, pcbdoc_path: Path | None) -> SavedSetup | None:
+def _validate_dc_entries(doc: dict) -> None:
+    """Reject lossy coercions when a command explicitly requires saved data."""
+    import math
+
+    def finite(value):
+        return type(value) in (float, int) and math.isfinite(value)
+
+    if doc.get("kind") != "fypa-setup":
+        raise ValueError("expected a FYPA setup file")
+    for key in ("directives", "held", "copper_names"):
+        entries = doc.get(key, [])
+        if not isinstance(entries, list) or not all(isinstance(row, dict) for row in entries):
+            raise ValueError(f"invalid {key} list")
+    rows = doc.get("directives", []) + [h.get("directive") for h in doc.get("held", [])]
+    primary = {"SOURCE": "voltage", "REGULATOR": "voltage", "SINK": "current",
+               "SERIES": "resistance"}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("kind") not in ("component", "free"):
+            raise ValueError("invalid directive")
+        quantity = primary.get(str(row.get("role")).upper())
+        if not quantity or not finite(row.get(quantity)):
+            raise ValueError("missing role or invalid electrical value")
+        if row["kind"] == "component" and not isinstance(row.get("designator"), str):
+            raise ValueError("invalid component designator")
+        for field_name in _NET_FIELDS:
+            if row.get(field_name) is not None and not isinstance(row[field_name], str):
+                raise ValueError(f"invalid {field_name}")
+        if not isinstance(row.get("single_net", True), bool):
+            raise ValueError("invalid single_net flag")
+        for field_name in (*_DES_FIELDS, *_PIN_FIELDS, "sense_pins", "sense_n_pins"):
+            values = row.get(field_name)
+            if values is not None and (
+                not isinstance(values, list)
+                or not all(isinstance(item, str) and item.strip() for item in values)
+            ):
+                raise ValueError(f"invalid {field_name} list")
+        for key in ("min_voltage", "max_voltage", "v_min", "v_max", "dropout",
+                    "vin_min", "vin_max", "efficiency"):
+            if row.get(key) is not None and not finite(row[key]):
+                raise ValueError(f"invalid {key}")
+    for row in [r for r in rows if r["kind"] == "free"] + doc.get("copper_names", []):
+        if row.get("layer_id") is not None and type(row["layer_id"]) is not int:
+            raise ValueError("invalid layer number")
+        xy = row.get("anchor_xy")
+        if not isinstance(xy, list) or len(xy) != 2 or not all(map(finite, xy)):
+            raise ValueError("invalid copper position")
+
+
+def load_setup(prjpcb_path: Path, pcbdoc_path: Path | None, *,
+               strict: bool = False) -> SavedSetup | None:
     """The saved setup for this design, or ``None``. The file beside the
     design wins over the per-user copy. An unreadable file is logged and
-    treated as absent - a broken sidecar must never stop a design opening."""
+    treated as absent - a broken sidecar must never stop a design opening.
+
+    With explicit CLI restoration, fail on a broken file or malformed DC
+    entries. Falling through to an older per-user copy can change a solve.
+    """
     candidates = [sidecar_path(prjpcb_path, pcbdoc_path)]
     try:
         candidates.append(fallback_path(prjpcb_path, pcbdoc_path))
     except Exception:  # noqa: BLE001
         pass
     for path in candidates:
-        if not path.is_file():
-            continue
         try:
+            if not path.is_file():
+                if strict:
+                    # A directory or dangling link is not a missing sidecar.
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        continue
+                    raise ValueError("expected a readable setup file")
+                continue
             doc = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(doc, dict):
                 raise ValueError("not a JSON object")
+            if strict:
+                _validate_dc_entries(doc)
             return _from_doc(doc, path)
         except Exception as e:  # noqa: BLE001
+            if strict:
+                raise ValueError(f"Cannot use saved setup {path.name}. {e}") from e
             log.warning("Ignoring the setup sidecar %s: %s", path, e)
     return None
 
@@ -412,7 +477,7 @@ def load_setup(prjpcb_path: Path, pcbdoc_path: Path | None) -> SavedSetup | None
 def set_aside_setup(prjpcb_path: Path, pcbdoc_path: Path | None) -> list[Path]:
     """Rename this design's saved setup (the file beside the board and the
     per-user copy) to ``<name>.bak``, replacing an older backup, so the next
-    import starts without it - Import Altium Design (Clean). Returns the
+    import starts without it - Open Design (Clean). Returns the
     backups made; a file that can't be renamed is logged and left alone."""
     candidates = [sidecar_path(prjpcb_path, pcbdoc_path)]
     try:

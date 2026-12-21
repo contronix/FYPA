@@ -1,4 +1,4 @@
-"""About dialog, log-file access, and the Help menu."""
+"""About dialog, log-file access, and the Design and Help menus."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -65,7 +65,8 @@ def _show_about_dialog(parent: QWidget) -> None:
     """Help > About - a small themed dialog showing the version and a
     clickable link to the project's GitHub page."""
     try:
-        from fypa.cli import __version__ as fypa_version
+        from fypa.cli import display_version
+        fypa_version = display_version()
     except Exception:
         fypa_version = "unknown"
     t = _T()
@@ -93,6 +94,8 @@ def _show_about_dialog(parent: QWidget) -> None:
         f"<h2 style='color:{t['fg']}; margin:6px 0 0 0;'>FYPA</h2>"
         f"<p style='color:{t['accent']}; margin:2px 0;'>{product_title_html(t)}</p>"
         f"<p style='color:{t['fg_muted']}; margin:2px 0;'>Version {fypa_version}</p>"
+        f"<p style='color:{t['fg_muted']}; margin:2px 0;'>"
+        f"altium-monkey {altium_monkey_version()}</p>"
         f"<p style='margin:12px 0 2px 0;'>"
         f"<a href='{_GITHUB_URL}' style='color:{t['accent']};'>{_GITHUB_URL}</a>"
         "</p>"
@@ -122,20 +125,72 @@ def _show_about_dialog(parent: QWidget) -> None:
 
 
 
-def product_title_html(t: dict) -> str:
-    """``Altium / Gerber / KiCad (beta) PDN Analyser`` as rich text, the
-    "(beta)" set small and dimmed so it reads as a qualifier on KiCad rather
-    than part of the name. Shared by the start window and About.
+def altium_monkey_version() -> str:
+    """The installed altium-monkey version, for the About dialog.
 
-    ``<small>``, not a ``font-size`` on the span: inside an ``<h2>`` Qt's rich
-    text ignores an explicit font size (pt or keyword) but honours the
-    relative ``<small>``.
+    The package's own ``__version__`` comes first because it survives a
+    PyInstaller build, which drops dist-info metadata unless the spec copies
+    it. Package metadata is the fallback, then ``"not installed"``.
     """
-    return ("Altium / Gerber / KiCad"
-            f"<small><span style='font-weight:normal; color:{t['fg_dim']};'>"
-            "&nbsp;(beta)</span></small> PDN Analyser")
+    try:
+        import altium_monkey
+        version = getattr(altium_monkey, "__version__", None)
+        if version:
+            return str(version)
+    except Exception:
+        return "not installed"
+    try:
+        from importlib.metadata import version as _dist_version
+        return _dist_version("altium-monkey")
+    except Exception:
+        return "unknown"
 
 
+
+
+def product_title_html(t: dict) -> str:
+    """The product name under the wordmark, ``FEM Y-parameter Power
+    Analyser``, in the same form as FYTA's and FYSA's. Shared by the start
+    window and About. *t* (the theme) is unused now that the "(beta)"
+    qualifier is gone, but is kept so callers don't change.
+    """
+    del t
+    return "FEM Y-parameter Power Analyser"
+
+
+
+
+def _build_design_menu(window) -> None:
+    """Add the viewer's Design menu (Set up sources and sinks / Review
+    saved setup) to *window*'s menu bar. Viewer only: the routes it
+    offers act on an open design."""
+    design_menu = window.menuBar().addMenu("&Design")
+
+    setup = QAction("&Set up sources and sinks…", window)
+    setup.setStatusTip(
+        "The ways to define where power enters the board and where it "
+        "is drawn: in Altium, on the board, Auto setup or the Sources & "
+        "Sinks tab.")
+
+    def _open_setup() -> None:
+        from fypa.viewer.setup_chooser import open_setup_chooser
+        open_setup_chooser(window)
+
+    setup.triggered.connect(_open_setup)
+    design_menu.addAction(setup)
+
+    review = QAction("&Review saved setup…", window)
+    review.setStatusTip(
+        "Decide what to do with saved setup entries this version of the "
+        "design no longer matched: move each to a part, keep it for the "
+        "next import, or remove it.")
+
+    def _open_review() -> None:
+        from fypa.viewer.setup_restore import open_setup_review
+        open_setup_review(window)
+
+    review.triggered.connect(_open_review)
+    design_menu.addAction(review)
 
 
 def _build_help_menu(window) -> None:
@@ -144,34 +199,6 @@ def _build_help_menu(window) -> None:
     Shared by :class:`LauncherWindow` and :class:`PdnViewer` so both show
     the same Help entries immediately after their File menu."""
     help_menu = window.menuBar().addMenu("&Help")
-
-    # Viewer only: the routes it offers act on an open design.
-    if hasattr(window, "_topology_run_autosetup"):
-        setup = QAction("&Set up sources and sinks…", window)
-        setup.setStatusTip(
-            "The ways to define where power enters the board and where it "
-            "is drawn: in Altium, on the board, Auto setup or Manual setup.")
-
-        def _open_setup() -> None:
-            from fypa.viewer.setup_chooser import open_setup_chooser
-            open_setup_chooser(window)
-
-        setup.triggered.connect(_open_setup)
-        help_menu.addAction(setup)
-
-        review = QAction("&Review saved setup…", window)
-        review.setStatusTip(
-            "Decide what to do with saved setup entries this version of the "
-            "design no longer matched: move each to a part, keep it for the "
-            "next import, or remove it.")
-
-        def _open_review() -> None:
-            from fypa.viewer.setup_restore import open_setup_review
-            open_setup_review(window)
-
-        review.triggered.connect(_open_review)
-        help_menu.addAction(review)
-        help_menu.addSeparator()
 
     open_log = QAction("Open &Log", window)
     open_log.setStatusTip(

@@ -48,6 +48,7 @@ import shapely
 import shapely.affinity
 import shapely.geometry
 import shapely.ops
+from fypa._pour_repair import is_valid
 
 from fypa.altium.extract import (
     NO_NET,
@@ -95,6 +96,8 @@ LAYER_ID_DRILL: int = -11
 LAYER_ID_IGNORE: int = -12
 LAYER_ID_SILK_TOP: int = 33
 LAYER_ID_SILK_BOT: int = 34
+LAYER_ID_MASK_TOP: int = 37
+LAYER_ID_MASK_BOT: int = 38
 
 LAYER_ID_TOP: int = 1
 LAYER_ID_BOTTOM: int = 32
@@ -158,6 +161,8 @@ _CLASSIFIER_RULES: list[tuple[re.Pattern[str], int, int | None]] = [
     (_re(r"\.gd\d+$"), LAYER_ID_IGNORE, None),
     (_re(r"\.gg\d+$"), LAYER_ID_IGNORE, None),
     # Silk
+    (_re(r"\.gts$|[._-]F[._-]?Mask"), LAYER_ID_MASK_TOP, None),
+    (_re(r"\.gbs$|[._-]B[._-]?Mask"), LAYER_ID_MASK_BOT, None),
     (_re(r"\.gto$"), LAYER_ID_SILK_TOP, None),
     (_re(r"\.gbo$"), LAYER_ID_SILK_BOT, None),
     (_re(r"[._-]F[._-]?SilkS"), LAYER_ID_SILK_TOP, None),
@@ -455,7 +460,7 @@ def _arcpoly_to_polygon(outline, arc_centers) -> shapely.geometry.Polygon:
     pts = _tessellate_arcpoly_ring(outline, arc_centers)
     # Close ring implicitly; let shapely figure out validity.
     poly = shapely.geometry.Polygon(pts)
-    if not poly.is_valid:
+    if not is_valid(poly):
         poly = shapely.make_valid(poly)
         # ``make_valid`` may return a MultiPolygon or GeometryCollection;
         # caller will handle that by accepting any (multi)polygon.
@@ -875,7 +880,7 @@ def render_gerber_to_shapely(gerber_path: Path) -> shapely.geometry.base.BaseGeo
         )
     else:
         log.debug("%s: %d polarity flip(s)", gerber_path.name, flip_count)
-    if not accumulated.is_valid:
+    if not is_valid(accumulated):
         accumulated = shapely.make_valid(accumulated)
     return accumulated
 

@@ -1,6 +1,6 @@
 """Importing an Altium ``.PcbDoc`` on its own: steer the user to the project.
 
-File > Import Altium Design accepts a ``.PcbDoc`` as well as a ``.PrjPcb``,
+File > Open Design accepts a ``.PcbDoc`` as well as a ``.PrjPcb``,
 for the user who has the board but not its project. A board-only import has
 no schematic (:mod:`fypa.design_source`), so before it starts:
 
@@ -64,7 +64,7 @@ def no_project_text(pcbdoc: Path) -> str:
         "the project and its schematics and will be missing:</p>"
         f"<ul style='margin-left:-20px;'>{items}</ul>"
         f"<p>{escape(BOARD_ONLY_STILL_READ)} Set them up on the board, with "
-        "Auto setup or with Manual setup.</p>"
+        "Auto setup or on the Sources &amp; Sinks tab.</p>"
         "<p><b>If you have the .PrjPcb, import that instead.</b></p>")
 
 

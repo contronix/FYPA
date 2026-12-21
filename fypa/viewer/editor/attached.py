@@ -247,7 +247,7 @@ class _AttachedPdnMixin:
         if hidden > 0:
             foot.append(f"+ {hidden} more not shown")
         if any(r.get("pending") for r in rows):
-            foot.append("* pending - press Solve")
+            foot.append("* pending - press Run")
 
         html = (f"{head} <span style='color:{muted};'>"
                 f"{' &middot; '.join(bits)}</span>"
@@ -459,16 +459,21 @@ class _AttachedPdnMixin:
         self._refresh_solve_stale_overlay()
 
     def _mark_awaiting_first_solve(self) -> None:
-        """Stub loaded with design info but no FEM run yet - Solve is on."""
+        """Stub loaded with design info but no FEM run yet - Run is on."""
         self._awaiting_first_solve = True
         self._set_solve_stale(True)
 
     def _refresh_solve_stale_overlay(self) -> None:
-        """Recompute ``_solve_stale`` and refresh the Solve button, the
+        """Recompute ``_solve_stale`` and refresh the Run button, the
         adaptive-gain box and the tab strip's results state."""
         self._solve_stale = (bool(self._project_dirty)
                              or bool(self._settings_dirty)
                              or bool(self._initial_solve_stale))
+        canvas = getattr(self, "_canvas", None)
+        if canvas:
+            canvas.place()
+            if not canvas.results.isHidden():
+                canvas.results.describe()
         has_smps = _viewer_has_adaptive_smps(
             getattr(self, "metadata", None),
             getattr(self, "_loaded_project", None),
@@ -476,8 +481,8 @@ class _AttachedPdnMixin:
         self._has_adaptive_smps = has_smps
         ag_chk = getattr(self, "_adaptive_gain_check", None)
         if ag_chk is not None:
-            # Lives in the Settings tab now (always visible there); only its
-            # enabled state tracks SMPS eligibility.
+            # Lives in Properties > Analysis > Model (always visible there);
+            # only its enabled state tracks SMPS eligibility.
             ag_chk.setEnabled(has_smps)
             if not has_smps:
                 ag_chk.setToolTip(
@@ -492,70 +497,55 @@ class _AttachedPdnMixin:
                     "copper IR drop). LDO regulators are unaffected."
                 )
         self._refresh_solve_button()
+        # The panel's "Nothing to solve" entries follow the same checks.
+        issues = getattr(self, "_refresh_design_issues", None)
+        if issues is not None:
+            issues()
         self._position_editor_overlays()
         refresh_strip = getattr(self, "_refresh_tab_strip_state", None)
         if refresh_strip is not None:
             refresh_strip()
 
-    # --- the Solve button -----------------------------------------------------
+    # --- the Run button -----------------------------------------------------
     #
     # One button for the whole window, pinned at the right-hand end of the
     # tab row so it is in the same place on every tab. Always there and
-    # always called Solve: green when there is something to solve, greyed
-    # with a tooltip that says why when there is not.
-
-    _SOLVE_GREEN = "#2ca92c"
-    _SOLVE_WIDTH_SCALE = 1.5
+    # always called Run, as FYTA's (fypa.viewer.solve_button): on when
+    # there is something to solve; grey while the result is up to date, or
+    # while the window's checks find nothing to solve - a plain click then
+    # says why, a Ctrl+click solves anyway; off only when the window has no
+    # design to solve from.
 
     def _build_solve_button(self):
-        from PySide6.QtCore import QSize, Qt
-        from PySide6.QtWidgets import QPushButton
+        from PySide6.QtCore import Qt
+        from fypa.viewer.solve_button import SolveButton
 
-        btn = QPushButton("Solve")
-        btn.setObjectName("fypaSolveButton")
-        btn.setIconSize(QSize(18, 18))
-        btn.setCursor(Qt.PointingHandCursor)
+        btn = SolveButton()
+        # The window's hotkeys keep the keyboard; Run is a click (or F5).
         btn.setFocusPolicy(Qt.NoFocus)
-        btn.setEnabled(False)
-        btn.clicked.connect(lambda _checked=False: self._on_solve_requested())
+        btn.solveRequested.connect(
+            lambda forced: self._on_solve_requested(forced=forced))
+        btn.blockedClicked.connect(self._on_run_blocked_clicked)
         self._solve_btn = btn
-        self._restyle_solve_button()
-        # Half as wide again as the text and icon need, so the window's main
-        # action stands out in the tab row; the label stays centred.
-        btn.setFixedWidth(round(btn.sizeHint().width() * self._SOLVE_WIDTH_SCALE))
         return btn
 
-    def _restyle_solve_button(self) -> None:
-        """Theme the Solve button (build time and a live theme switch)."""
-        btn = getattr(self, "_solve_btn", None)
-        if btn is None:
-            return
-        from fypa.viewer.assets import _solve_icon
-        from fypa.viewer.theme import _T
+    _FORCE_RUN_HINT = "Ctrl+click Run to run the solver anyway."
 
-        t = _T()
-        green = self._SOLVE_GREEN
-        # A fixed "go" green (not a theme token) so Solve reads as the
-        # thing to press in both themes.
-        btn.setIcon(_solve_icon(green, t["bg"], t["fg_dim"]))
-        btn.setStyleSheet(
-            "QPushButton#fypaSolveButton {{ border: 1px solid {green};"
-            "  border-radius: 6px; padding: 4px 14px 4px 8px;"
-            "  font-weight: bold; background-color: {bg}; color: {green}; }}"
-            "QPushButton#fypaSolveButton:hover:enabled {{"
-            "  background-color: {hover}; }}"
-            "QPushButton#fypaSolveButton:pressed {{"
-            "  background-color: {green}; color: {bg}; }}"
-            "QPushButton#fypaSolveButton:disabled {{ color: {dim};"
-            "  border-color: {dim}; }}"
-            .format(green=green, bg=t["bg"], hover=t["bg_hover"],
-                    dim=t["fg_dim"]))
-
-    def _solve_button_state(self) -> tuple[bool, str]:
-        """``(enabled, tooltip)`` for the Solve button."""
+    def _solve_button_state(self) -> tuple[bool, bool, bool, str]:
+        """``(enabled, up_to_date, blocked, tooltip)`` for the Run button.
+        *blocked*: grey because the window's checks find nothing to solve;
+        a Ctrl+click still solves."""
         if not self._has_design_to_solve():
-            return False, ("This result isn't linked to a design, so there "
-                           "is nothing to solve it from.")
+            return False, False, False, (
+                "This result isn't linked to a design, so there is nothing "
+                "to solve it from.")
+        errs = getattr(self, "_sources_sinks_errors", list)()
+        if errs:
+            more = f" (and {len(errs) - 1} more)" if len(errs) > 1 else ""
+            return True, False, True, (
+                f"Fix the Sources & Sinks rows with errors first: "
+                f"{errs[0][1]}{more}\n\n{self._FORCE_RUN_HINT} Rows with "
+                "errors are left out.")
         enabled = bool(self._resolve_button_enabled())
         solveable = self._has_solveable_directives()
         if enabled and not solveable:
@@ -568,30 +558,147 @@ class _AttachedPdnMixin:
             tip = ("Run the solver again with the current setup and "
                    "settings")
         elif not solveable:
-            tip = self._NOTHING_TO_SOLVE_TIP
+            return True, False, True, self._nothing_to_solve_text()
         else:
-            tip = ("The result is up to date. Change the setup or a "
-                   "setting, or check Adaptive SMPS gain, to solve again.")
-        return enabled, tip + (" (F5)" if enabled else "")
+            return True, True, False, (
+                "The result is up to date: nothing has changed since this "
+                "solve, so another would give the same answer. Ctrl+click "
+                "to solve again anyway.")
+        return True, False, False, tip + " (F5)"
+
+    def _nothing_to_solve_text(self, *, limit: int = 6) -> str:
+        """Plain text: nothing can be solved yet, the reasons, and the
+        Ctrl+click way round."""
+        reasons = list(getattr(self, "_run_blockers", list)() or [])
+        if not reasons:
+            return f"{self._NOTHING_TO_SOLVE_TIP}\n\n{self._FORCE_RUN_HINT}"
+        lines = ["Nothing can be solved yet:"]
+        lines += [f"• {r}" for r in reasons[:limit]]
+        if len(reasons) > limit:
+            lines.append(f"… and {len(reasons) - limit} more")
+        return "\n".join(lines) + f"\n\n{self._FORCE_RUN_HINT}"
+
+    def _on_run_blocked_clicked(self) -> None:
+        """A plain click on a grey Run that has nothing to solve: say why,
+        rather than doing nothing."""
+        try:
+            _enabled, _fresh, blocked, tip = self._solve_button_state()
+        except Exception:  # noqa: BLE001 - a window without editor state
+            return
+        if blocked:
+            self.statusBar().notify(tip, 20000)
 
     def _refresh_solve_button(self) -> None:
         btn = getattr(self, "_solve_btn", None)
         if btn is None:
             return
         try:
-            enabled, tip = self._solve_button_state()
+            enabled, up_to_date, blocked, tip = self._solve_button_state()
         except Exception:  # noqa: BLE001 - a window without editor state
-            enabled, tip = False, ""
+            enabled, up_to_date, blocked, tip = False, False, False, ""
+        from fypa.viewer.prefs import load_run_ask_loads
+        choose = bool(load_run_ask_loads())
+        btn.choose_on_click = choose
+        if choose and enabled and not blocked:
+            tip += ("\nOpens the Run chooser first: which loads to solve, "
+                    "and which get Copper ROI.")
         btn.setEnabled(enabled)
+        btn.set_up_to_date(up_to_date)
+        btn.set_blocked(blocked)
         btn.setToolTip(tip)
+        # As FYTA's Analysis > Run: File > Run and F5 are off while the
+        # result is up to date or there is nothing to solve (the button's
+        # Ctrl+click still solves) - unless the Run chooser is on, where
+        # another choice of loads is a new solve.
+        act = getattr(self, "_act_solve", None)
+        if act is not None:
+            act.setEnabled(enabled and not blocked
+                           and (not up_to_date or choose))
 
-    def _on_solve_requested(self) -> None:
-        """The Solve button, File > Solve and F5."""
+    def _on_solve_requested(self, forced: bool = False, *,
+                            design_wait: bool = True) -> None:
+        """The Run button, File > Run and F5. *forced*: a Ctrl+click on
+        the button while it is grey (up to date, or nothing to solve).
+
+        A window opened from a saved result has no design in memory, so its
+        checks can't run: Run first waits for the design to load (in the
+        background, on a progress toast) and then comes back here, so the
+        checks below see the real design. *design_wait* False is that
+        second call."""
+        if design_wait and self._run_waits_for_design(forced):
+            return
         # The Topology part sidebar shows the result being replaced.
         if (self.tabs.currentIndex() == getattr(self, "_topology_tab_index", -1)
                 and hasattr(self, "_topology_close_sidebar")):
             self._topology_close_sidebar()
-        self._on_resolve_clicked()
+        chosen = self._ask_run_choice()
+        if chosen is False:
+            return                         # Cancel in the chooser
+        if chosen == "changed":
+            forced = True                  # a new choice is a new solve
+        elif (chosen == "same" and not forced
+              and getattr(getattr(self, "_solve_btn", None), "up_to_date",
+                          False)):
+            try:
+                self.statusBar().showMessage(
+                    "The result is up to date for these loads. Ctrl+click "
+                    "Run to solve again anyway.", 8000)
+            except RuntimeError:
+                pass
+            return
+        if forced:
+            if chosen != "changed":
+                logging.getLogger(__name__).info(
+                    "Run: Ctrl+click, solving again though nothing has "
+                    "changed")
+            self._on_resolve_clicked(force=True)
+        else:
+            self._on_resolve_clicked()
+
+    def _ask_run_choice(self):
+        """The Run chooser, while Settings has it on and the design has
+        loads to choose from. Returns False on Cancel, ``"changed"`` /
+        ``"same"`` against the choice the shown result was solved with, or
+        None when no chooser was shown."""
+        from fypa.viewer import prefs
+        if not prefs.load_run_ask_loads():
+            return None
+        from fypa.viewer import run_chooser as RC
+        try:
+            setup = RC.power_setup(self)
+        except Exception:  # noqa: BLE001 - never block Run on the list
+            logging.getLogger(__name__).debug(
+                "Run chooser: no load list", exc_info=True)
+            setup = RC.PowerSetup()
+        if not setup.loads:
+            return None
+        design = str((self.metadata or {}).get("prjpcb_path") or "")
+        prev = getattr(self, "_run_choice", None)
+        if prev is None or prev.design != design:
+            prev = RC.RunChoice(design)
+        answer = RC.ask_run_choice(self, setup, prev,
+                                   prefs.load_sensitivity_enabled())
+        if answer is None:
+            return False
+        choice, dont_ask = answer
+        self._run_choice = choice
+        if dont_ask:
+            prefs.save_run_ask_loads(False)
+            box = getattr(self, "_settings_run_ask_check", None)
+            if box is not None:
+                from PySide6.QtCore import QSignalBlocker
+                with QSignalBlocker(box):
+                    box.setChecked(False)
+            self._refresh_solve_button()
+        want = RC.wanted_choice(choice, prefs.load_sensitivity_enabled(),
+                                prefs.load_sensitivity_per_rail())
+        if want == RC.solved_choice(self.metadata):
+            return "same"
+        logging.getLogger(__name__).info(
+            "Run: %d load(s) left out, %d regulator(s) lumped, %d without "
+            "Copper ROI - a new choice, so solving", len(choice.loads_off),
+            len(choice.lumped), len(choice.sensitivity_off))
+        return "changed"
 
     def _mark_project_dirty(self) -> None:
         """Record that an editor edit happened: the project file is now
@@ -599,6 +706,9 @@ class _AttachedPdnMixin:
         self._project_dirty = True
         self._refresh_solve_stale_overlay()
         self._invalidate_topology()
+        ss = getattr(self, "_invalidate_sources_sinks", None)
+        if ss is not None:
+            ss()
         # Keep the setup saved beside the design (fypa.setup_sidecar).
         from fypa.viewer.setup_restore import schedule_setup_save
         schedule_setup_save(self)
@@ -611,6 +721,9 @@ class _AttachedPdnMixin:
         marks the project dirty itself."""
         self._display_dirty = True
         self._invalidate_topology()
+        ss = getattr(self, "_invalidate_sources_sinks", None)
+        if ss is not None:
+            ss()
         from fypa.viewer.setup_restore import schedule_setup_save
         schedule_setup_save(self)
 

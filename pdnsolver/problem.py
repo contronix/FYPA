@@ -30,7 +30,8 @@ class Layer:
     def __post_init__(self):
         # Extract individual polygons from MultiPolygon and cache them
         # This avoids expensive Shapely copying on repeated .geoms access
-        object.__setattr__(self, 'geoms', tuple(self.shape.geoms))
+        # Copy all parts in one GEOS pass instead of one Python call per island.
+        object.__setattr__(self, 'geoms', tuple(shapely.get_parts(self.shape)))
 
 
 @dataclass(frozen=True, eq=False)
@@ -108,21 +109,21 @@ class Network:
     has_source: bool = field(init=False)
 
     def __post_init__(self):
-        # Initialize the nodes
-        node_set = set()
+        # First terminal occurrence is deterministic across Problem rebuilds.
+        # Iterating a set of identity-hashed NodeIDs used to renumber internal
+        # variables and invalidate the linear factorisation on RHS-only edits.
+        nodes: dict[NodeID, int] = {}
         for element in self.elements:
             for terminal in element.terminals:
                 if not isinstance(terminal, NodeID):
                     raise TypeError("Terminal must be a NodeID")
-                node_set.add(terminal)
+                nodes.setdefault(terminal, len(nodes))
 
         # Do not allow floating elements
         for connection in self.connections:
-            if connection.node_id not in node_set:
+            if connection.node_id not in nodes:
                 raise ValueError("Connection must be connected to at least one element")
 
-        keys = list(node_set)
-        nodes = {key: i for i, key in enumerate(keys)}
         # This bypasses the frozen dataclass restriction
         object.__setattr__(self, "nodes", nodes)
         # Check if the network has a source
@@ -228,6 +229,12 @@ class VoltageRegulator(BaseLumped):
     # *f* loses that current and *t* receives it, so each leg is balanced on
     # its own and injects nothing into the rest of the network.
     switch_legs: tuple[tuple[NodeID, NodeID, float], ...] = ()
+    # The element's own share of ``i_v``. A multi-phase stage puts the
+    # element on one phase's inductor with ``1/N`` and every other phase's
+    # inductor in :attr:`switch_legs` at ``1/N`` too, so the phases split the
+    # output current equally - which is what the controller enforces - under
+    # one voltage equation. ``i_v`` stays the whole output current.
+    share: float = 1.0
     # Remote sense of the output (see VoltageSource): the regulator holds
     # V(sense_p) - V(sense_n) = voltage while delivering i_v at v_p / v_n.
     sense_p: NodeID | None = None
@@ -268,3 +275,8 @@ class Problem:
     # the solve also returns the adjoint field that ranks where extra copper
     # would raise V(f) - V(t) the most. Empty by default: no extra work.
     sensitivity_targets: tuple[tuple[str, BaseLumped], ...] = ()
+    # Targets that share one field: ``(group name, (key, ...))``. The group
+    # is solved as one adjoint whose objective is its loads' current-
+    # weighted mean voltage, and every member key gets that field (each
+    # keeps its own ``objective_v``). A target in no group gets its own.
+    sensitivity_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
