@@ -740,10 +740,12 @@ Begin
     AddHeader('Remote sense (optional)');
     AddField('SENSE_DES',  'Sense + at parts', 'DES',  False, 'e.g. U5 (the load); blank = local', '');
     AddField('SENSE_PINS', 'Sense + pins',     'PINS', False, 'pins on those parts, optional', '');
+    AddField('SENSE_PIN',  'Sense + own pin',  'PINS', False, 'sense pin of this part, e.g. OUTS; instead of parts', '');
     If WithReturn Then
     Begin
         AddField('SENSE_N_DES',  'Sense - at parts', 'DES',  False, 'blank = local return', '');
         AddField('SENSE_N_PINS', 'Sense - pins',     'PINS', False, 'pins on those parts, optional', '');
+        AddField('SENSE_N_PIN',  'Sense - own pin',  'PINS', False, 'sense pin of this part; instead of parts', '');
     End;
 End;
 
@@ -1034,6 +1036,12 @@ Begin
         Errs.Add('Sense + pins needs Sense + at parts (the part the sense line lands on).');
     If (FieldVal('SENSE_N_PINS') <> '') And (FieldVal('SENSE_N_DES') = '') Then
         Errs.Add('Sense - pins needs Sense - at parts (the part the sense line lands on).');
+    If (FieldVal('SENSE_PIN') <> '') And
+       ((FieldVal('SENSE_DES') <> '') Or (FieldVal('SENSE_PINS') <> '')) Then
+        Errs.Add('Give either Sense + own pin or Sense + at parts, not both.');
+    If (FieldVal('SENSE_N_PIN') <> '') And
+       ((FieldVal('SENSE_N_DES') <> '') Or (FieldVal('SENSE_N_PINS') <> '')) Then
+        Errs.Add('Give either Sense - own pin or Sense - at parts, not both.');
 
     { --- terminals --- }
     If (Role = 'SOURCE') Or (Role = 'SINK') Then
