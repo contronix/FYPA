@@ -5,7 +5,7 @@ a sentence on what the tab will show, and the action that gets it there:
 
 * ``"setup"`` - nothing is set up: **Set up sources and sinks…** opens the
   setup chooser, and a line of links goes straight to a route.
-* ``"solve"`` - set up but not solved: **Solve**.
+* ``"solve"`` - set up but not solved: **Run**.
 * ``None`` - nothing the user can press here (a Gerber import missing the
   data the tab needs, a failed mesh): just the explanation.
 
@@ -15,6 +15,7 @@ Actions: ``"chooser"``, ``"solve"`` and the route names in
 """
 from __future__ import annotations
 
+import html
 from collections.abc import Callable
 
 from PySide6.QtCore import Qt
@@ -39,7 +40,7 @@ SOLVE_TITLE = "Not solved yet"
 _ROUTE_LINKS = (
     (ROUTE_BOARD, "Place on the board"),
     (ROUTE_AUTO, "Auto setup"),
-    (ROUTE_MANUAL, "Manual setup"),
+    (ROUTE_MANUAL, "Sources & Sinks tables"),
 )
 
 _MAX_WIDTH_PX = 520
@@ -131,7 +132,7 @@ class EmptyStatePanel(QWidget):
                 "The ways to define where power enters the board and where it "
                 "is drawn, and when each one fits.")
         elif action == ACTION_SOLVE:
-            self.button.setText("Solve")
+            self.button.setText("Run")
             self.button.setToolTip("Run the solver with the current setup.")
         self.button.setVisible(action in (ACTION_SETUP, ACTION_SOLVE))
 
@@ -142,7 +143,7 @@ class EmptyStatePanel(QWidget):
                      if has_schematic or r == ROUTE_BOARD]
             links = "Or go straight to: " + " &nbsp;·&nbsp; ".join(
                 f"<a href='{r}' style='color:{accent}; text-decoration:none;'>"
-                f"{label}</a>" for r, label in items)
+                f"{html.escape(label)}</a>" for r, label in items)
         self._links.setText(links)
         self._links.setVisible(bool(links))
 

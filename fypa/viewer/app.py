@@ -11,10 +11,12 @@ from fypa.viewer.assets import (
     _set_window_aumid,
     _set_windows_app_user_model_id,
 )
+from fypa.viewer.cuda_settings import cuda_session
 from fypa.viewer.launcher import LauncherWindow
 from fypa.viewer.prefs import _apply_performance_prefs
 from fypa.viewer.project_open import _schedule_cli_altium_import
 from fypa.viewer.theme import apply_app_theme, load_saved_theme_mode
+from fypa.viewer.wheel_guard import install_wheel_guard
 from fypa.viewer.window import PdnViewer
 
 
@@ -35,7 +37,7 @@ def main(solution, warnings_list=None, metadata=None,
     ``prjpcb_path`` and a resolved ``pcbdoc_path`` (silent first-board /
     ``--pcbdoc`` selection - no multi-board picker). Optional ``clean`` and
     mesh overrides (only when the user passed ``--mesh-*``). Starts the same
-    File > Import Altium Design worker path after the launcher is shown.
+    File > Open Design worker path after the launcher is shown.
     """
     # Route Python warnings.warn() (e.g. padne's SolverWarning) into the
     # logging system for the whole process. Set once here at startup rather
@@ -49,6 +51,8 @@ def main(solution, warnings_list=None, metadata=None,
     owns_app = app is None
     if owns_app:
         app = QApplication(sys.argv)
+    # The wheel scrolls the page, not a hovered spin box or combo box.
+    install_wheel_guard(app)
     # Theme - load the persisted choice (default: dark) and apply the
     # matching palette + base stylesheet to the QApplication BEFORE any
     # window is constructed, so the side panel, menubar and dialogs
@@ -57,12 +61,18 @@ def main(solution, warnings_list=None, metadata=None,
     # Apply persisted Performance prefs (fuse backend, mesh workers, solver
     # timeout) to os.environ + pdnsolver before any solve can run.
     _apply_performance_prefs()
+    cuda_session()  # Choose the solve cache before scheduling any import.
     # Application-wide icon (covers Qt's WM_SETICON path).
     icon = _load_app_icon()
     if icon is not None:
         app.setWindowIcon(icon)
     if solution is None:
         win = LauncherWindow()
+        # Import the Altium reader while the launcher waits for a choice.
+        from PySide6.QtCore import QTimer
+
+        from fypa.altium.extract import preload_altium_reader
+        QTimer.singleShot(0, preload_altium_reader)
         if gerber_import_target is not None:
             # Defer the dialog one event-loop tick so the launcher window
             # has a chance to lay out + show before the modal file picker

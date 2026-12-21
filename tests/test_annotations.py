@@ -4321,19 +4321,25 @@ def _multi_channel_des_proj():
     )
 
 
-def test_source_des_on_multi_channel_part_is_refused():
-    """A designator list cannot be qualified per channel, so refuse it.
+def test_source_des_naming_a_part_placed_once_is_shared_with_a_warning():
+    """A multi-placement host whose *_DES names a part placed only once.
 
-    Regression: every placement got the identical N pads, stacking one 5 V
-    source per channel on the same return node and multiplying the injected
-    current, with ok=True and no warning.
+    Every placement gets that part's pads - there is no other copy to pick
+    (copies placed per channel are paired per placement, see
+    tests/test_driver_split_des.py). That stacks the channels' currents on
+    one node, which is right when they all return there but must not happen
+    silently: it used to pass with ok=True and no warning.
     """
     result = parse_annotations(_multi_channel_des_proj(), enabled_layers=[1])
-    assert not result.ok
+    assert result.ok, result.errors
     assert any(
-        "PDN_N_DES" in e and "multi-channel" in e for e in result.errors
-    ), result.errors
-    assert not [d for d in result.directives if isinstance(d, SourceSpec)]
+        "PDN_N_DES=J3" in w and "placed once" in w for w in result.warnings
+    ), result.warnings
+    sources = [d for d in result.directives if isinstance(d, SourceSpec)]
+    assert len(sources) == 2
+    assert all(
+        {p.component_designator for p in s.n.pins} == {"J3"} for s in sources
+    )
 
 
 def test_indexed_single_net_channel_does_not_inherit_des_template():
@@ -4461,9 +4467,58 @@ def test_format_solve_blockers_lists_errors():
     text = format_solve_blockers(loaded)
     assert "Project is not solveable" in text
     assert "PDN3_PINS" in text
-    assert "PDN2_PIN" in text
-    assert "no SOURCE or REGULATOR" in text
+    assert "There is no SOURCE, REGULATOR or SINK yet." in text
+    # Load notes are counted and pointed at, not listed.
+    assert "PDN2_PIN" not in text
+    assert "1 other note from loading the design" in text
+    assert "Messages tab" in text
     assert "fypa.log" in text
+
+
+def _unfed_regulator_loaded():
+    """U5 makes 3V3 from 12V, J6 loads 3V3 - and nothing supplies 12V."""
+    nets = ["GND", "12V", "3V3"]
+    loaded = _fake_loaded([_two_terminal_sink(2, 0, "J6"), _reg_spec(2, 1, 0)],
+                          nets)
+    loaded.extracted.enabled_copper_layer_ids = lambda: [1]
+    loaded.extracted.pcb_components = []
+    return loaded
+
+
+def test_a_sink_stranded_by_an_unfed_regulator_says_so():
+    """Its rail has a supply - the regulator - so "add a SOURCE on this
+    rail" would be the wrong advice."""
+    from fypa.altium.loader import _analyze_open_loop_rails
+
+    loaded = _unfed_regulator_loaded()
+    _excluded, warnings = _analyze_open_loop_rails(
+        loaded.annotations.directives, loaded.extracted.nets)
+    sink = next(w for w in warnings if w.startswith("Rail '3V3'"))
+    assert "the regulator that supplies it (U5) has no supply" in sink
+    assert "Add a SOURCE" not in sink
+
+
+def test_format_solve_blockers_gives_the_root_cause_first():
+    from fypa.altium.loader import format_solve_blockers
+
+    text = format_solve_blockers(
+        _unfed_regulator_loaded(),
+        editor_warnings=[
+            "R4: P ('A') and N ('B') both resolve to pad(s) 2; Skipped.",
+            "U5: nothing drives the input rail '12V', so the SMPS gain "
+            "can't be derived from Vin; starting from 1/η.",
+        ])
+    lines = [ln.strip() for ln in text.splitlines()]
+    why = lines.index("Why nothing can be solved:")
+    # No SOURCE at all, then the regulator, then the rail it strands.
+    assert lines[why + 1].startswith("• There is no SOURCE anywhere")
+    assert lines[why + 2].startswith("• Regulator U5: nothing supplies")
+    assert lines[why + 3].startswith("• Rail '3V3': has a SINK, but")
+    # The left-out rows have their own section; side notes are not listed.
+    rows = lines.index("Setup rows the solve left out:")
+    assert lines[rows + 1].startswith("• R4:") and lines[rows + 2] == ""
+    assert "SMPS gain" not in text
+    assert "add a SINK on the driven rail" not in text
 
 
 # --- physical-page-map harvesting ---------------------------------------------
@@ -4970,6 +5025,87 @@ def test_duplicate_sch_designator_with_sheet_symbols_not_multiplied():
     sinks = [d for d in result.directives if isinstance(d, SinkSpec)]
     assert len(sinks) == 1
     assert sinks[0].current == pytest.approx(1.5)
+
+
+_DUAL_OPAMP_SINK = {
+    "PDN_ROLE": "SINK", "PDN_I": "2.8mA",
+    "PDN_P_NET": "+5V", "PDN_N_NET": "GND",
+}
+
+
+def _multipart_proj(*part_rows: tuple[str, dict[str, str]]) -> ExtractedProject:
+    """U4 as one schematic row per part (sheet, params), one PCB placement."""
+    return _minimal_proj(
+        nets=(RawNet("GND"), RawNet("+5V")),
+        sch_components=tuple(
+            RawSchComponent(
+                designator="U4", schdoc_name=sheet, parameters=params,
+                pin_designators=("1", "2"),
+            )
+            for sheet, params in part_rows
+        ),
+        pcb_components=(
+            RawPcbComponent(
+                designator="U4", center=Pt2D(0, 0), rotation_deg=0.0,
+                layer_name="TOP", footprint="SOIC8",
+            ),
+        ),
+        pads=(_pad(0, "1", 1), _pad(0, "2", 0, 1)),
+    )
+
+
+def _duplicate_warnings(result) -> list[str]:
+    return [
+        w for w in result.warnings
+        if "appears in multiple schdocs" in w or "multi-part symbol" in w
+    ]
+
+
+def test_multipart_symbol_identical_parts_no_duplicate_warning():
+    """Altium keeps parameters on every part: identical copies are one part."""
+    proj = _multipart_proj(
+        ("TIA.SchDoc", dict(_DUAL_OPAMP_SINK)),
+        ("TIA.SchDoc", {k.lower() + " ": v + " " for k, v in _DUAL_OPAMP_SINK.items()}),
+    )
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert result.ok, result.errors
+    assert _duplicate_warnings(result) == []
+    sinks = [d for d in result.directives if isinstance(d, SinkSpec)]
+    assert len(sinks) == 1
+    assert sinks[0].current == pytest.approx(2.8e-3)
+
+
+def test_multipart_symbol_differing_parts_warns_with_keys():
+    """Parts disagreeing on PDN_* keys: first part used, conflict named."""
+    proj = _multipart_proj(
+        ("TIA.SchDoc", dict(_DUAL_OPAMP_SINK)),
+        ("TIA.SchDoc", {**_DUAL_OPAMP_SINK, "PDN_I": "9mA"}),
+    )
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert result.ok, result.errors
+    warnings = _duplicate_warnings(result)
+    assert len(warnings) == 1
+    assert "multi-part symbol" in warnings[0] and "PDN_I" in warnings[0]
+    assert "appears in multiple schdocs" not in warnings[0]
+    sinks = [d for d in result.directives if isinstance(d, SinkSpec)]
+    assert len(sinks) == 1
+    assert sinks[0].current == pytest.approx(2.8e-3)
+
+
+def test_same_designator_on_two_schdocs_still_warns():
+    """Without sheet symbols, a designator on two sheets is still flagged."""
+    proj = _multipart_proj(
+        ("TIA.SchDoc", dict(_DUAL_OPAMP_SINK)),
+        ("Other.SchDoc", dict(_DUAL_OPAMP_SINK)),
+    )
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert any(
+        "appears in multiple schdocs with PDN_ROLE" in w
+        for w in result.warnings
+    )
+    sinks = [d for d in result.directives if isinstance(d, SinkSpec)]
+    assert len(sinks) == 1
+
 
 def test_hierpath_bound_override_no_orphan_warning():
     """Hierpath-only binding must not emit UniqueID orphan warnings."""
@@ -8494,3 +8630,555 @@ def test_degraded_net_guess_does_not_leak_into_allowlist_error():
     assert "no allowlisted pad on net 'VCC'" in joined
     assert "'3'" in joined       # the pad actually on VCC
     assert "'2'" not in joined   # the pad on the failed guess VCC.4
+
+
+# --- Component-side per-instance keys: PDN[<sheet>]_* ---
+
+def _instance_sink_proj(params, paths, sheet_symbols=(), uids=None):
+    """SINK part J1 placed once per entry of ``paths`` (hierarchical paths,
+    top document ``Main`` first). Nets: 0=GND, 1=+5V; pad 1 on +5V, pad 2
+    on GND for every placement."""
+    comps = tuple(
+        RawPcbComponent(
+            designator=f"J1_{i}", center=Pt2D(10.0 * i, 0), rotation_deg=0.0,
+            layer_name="TOP", footprint="CONN", source_designator="J1",
+            source_unique_id=(uids[i] if uids else ""),
+            source_hierarchical_path=path,
+        )
+        for i, path in enumerate(paths)
+    )
+    pads = tuple(
+        pad for i in range(len(paths))
+        for pad in (_pad(i, "1", 1, 10.0 * i), _pad(i, "2", 0, 10.0 * i + 1))
+    )
+    return _minimal_proj(
+        nets=(RawNet("GND"), RawNet("+5V")),
+        sch_components=(
+            RawSchComponent(
+                designator="J1", schdoc_name="Port.SchDoc",
+                parameters=params, pin_designators=("1", "2"),
+            ),
+        ),
+        sch_sheet_symbols=tuple(sheet_symbols),
+        pcb_components=comps,
+        pads=pads,
+        schdoc_paths={"main.schdoc": "Main.SchDoc", "port.schdoc": "Port.SchDoc"},
+    )
+
+
+_SINK_BASE = {
+    "PDN_ROLE": "SINK", "PDN_I": "100mA",
+    "PDN_P_NET": "+5V", "PDN_N_NET": "GND",
+}
+
+
+def _sink_currents(result):
+    return {
+        d.designator: d.current
+        for d in result.directives if isinstance(d, SinkSpec)
+    }
+
+
+def test_instance_key_sets_value_per_sheet():
+    """``PDN[<sheet>]_I`` on the part gives each placement its own current;
+    a placement no key selects keeps the part's default."""
+    proj = _instance_sink_proj(
+        {**_SINK_BASE, "PDN[CON-A]_I": "1.5A", "PDN[CON-B]_I": "3A"},
+        [r"Main\CON-A", r"Main\CON-B", r"Main\CON-C"],
+    )
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert result.ok, result.errors
+    assert _sink_currents(result) == {
+        "J1_0": pytest.approx(1.5),
+        "J1_1": pytest.approx(3.0),
+        "J1_2": pytest.approx(0.1),
+    }
+    assert not any("PDN[" in w for w in result.warnings), result.warnings
+
+
+def test_instance_key_regulator_voltage_gain_and_net():
+    """One regulator sheet placed once per rail, each copy with its own
+    voltage, gain and output net."""
+    # Nets: 0=GND, 1=+12V, 2=VOUT_1V0D, 3=VOUT_3V3D
+    proj = _minimal_proj(
+        nets=(RawNet("GND"), RawNet("+12V"), RawNet("VOUT_1V0D"),
+              RawNet("VOUT_3V3D")),
+        sch_components=(
+            RawSchComponent(
+                designator="U31", schdoc_name="MPM3630.SchDoc",
+                parameters={
+                    "PDN_ROLE": "REGULATOR",
+                    "PDN_IN_P_NET": "+12V", "PDN_IN_N_NET": "GND",
+                    "PDN_OUT_N_NET": "GND",
+                    "PDN[1V0D]_V": "1.0", "PDN[1V0D]_GAIN": "0.1",
+                    "PDN[1V0D]_OUT_P_NET": "VOUT_1V0D",
+                    "PDN[3V3D]_V": "3.3", "PDN[3V3D]_GAIN": "0.3",
+                    "PDN[3V3D]_OUT_P_NET": "VOUT_3V3D",
+                },
+                pin_designators=("1", "2", "3"),
+            ),
+        ),
+        pcb_components=tuple(
+            RawPcbComponent(
+                designator=f"U31_{s}", center=Pt2D(10.0 * i, 0),
+                rotation_deg=0.0, layer_name="TOP", footprint="QFN",
+                source_designator="U31", source_unique_id="",
+                source_hierarchical_path=rf"Main\PWR\{s}",
+            )
+            for i, s in enumerate(("1V0D", "3V3D"))
+        ),
+        pads=(
+            _pad(0, "1", 1, 0), _pad(0, "2", 2, 1), _pad(0, "3", 0, 2),
+            _pad(1, "1", 1, 10), _pad(1, "2", 3, 11), _pad(1, "3", 0, 12),
+        ),
+        schdoc_paths={"main.schdoc": "Main.SchDoc"},
+    )
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert result.ok, result.errors
+    regs = {
+        d.designator: d for d in result.directives
+        if isinstance(d, RegulatorSpec)
+    }
+    assert set(regs) == {"U31_1V0D", "U31_3V3D"}
+    assert regs["U31_1V0D"].voltage == pytest.approx(1.0)
+    assert regs["U31_1V0D"].gain == pytest.approx(0.1)
+    assert {p.net_index for p in regs["U31_1V0D"].out_p.pins} == {2}
+    assert regs["U31_3V3D"].voltage == pytest.approx(3.3)
+    assert regs["U31_3V3D"].gain == pytest.approx(0.3)
+    assert {p.net_index for p in regs["U31_3V3D"].out_p.pins} == {3}
+
+
+def test_instance_key_role_on_one_placement_only():
+    """A role set only under one sheet models that placement alone."""
+    params = {k: v for k, v in _SINK_BASE.items() if k != "PDN_ROLE"}
+    params["PDN[CON-B]_ROLE"] = "SINK"
+    proj = _instance_sink_proj(params, [r"Main\CON-A", r"Main\CON-B"])
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert result.ok, result.errors
+    assert _sink_currents(result) == {"J1_1": pytest.approx(0.1)}
+
+
+def test_instance_key_indexed_channel():
+    """``PDN1[<sheet>]_I`` overrides channel 1 only, on that sheet only."""
+    proj = _instance_sink_proj(
+        {**_SINK_BASE, "PDN1_I": "10mA", "PDN1_P_NET": "+5V",
+         "PDN1_N_NET": "GND", "PDN1[CON-B]_I": "80mA"},
+        [r"Main\CON-A", r"Main\CON-B"],
+    )
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert result.ok, result.errors
+    got = {
+        (d.designator, d.channel_index): d.current
+        for d in result.directives if isinstance(d, SinkSpec)
+    }
+    assert got == {
+        ("J1_0", None): pytest.approx(0.1), ("J1_0", 1): pytest.approx(0.01),
+        ("J1_1", None): pytest.approx(0.1), ("J1_1", 1): pytest.approx(0.08),
+    }
+
+
+def test_instance_key_path_selector_and_specificity():
+    """A longer path beats a shorter one; between equal lengths the one
+    matching deeper wins. REPEAT channels are selected by their own name."""
+    proj = _instance_sink_proj(
+        {**_SINK_BASE,
+         "PDN[RADC]_I": "1A",            # every module
+         "PDN[SL8M3]_I": "2A",           # module 3, but shallower than RADC
+         "PDN[SL8M3/RADC]_I": "3A",      # module 3 only - most specific
+         "PDN[SL8M5]_I": "5A"},          # only selector reaching module 5's TMON
+        [r"Main\SL8M0\RADC", r"Main\SL8M3\RADC", r"Main\SL8M5\TMON"],
+    )
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert result.ok, result.errors
+    assert _sink_currents(result) == {
+        "J1_0": pytest.approx(1.0),
+        "J1_1": pytest.approx(3.0),
+        "J1_2": pytest.approx(5.0),
+    }
+
+
+def test_instance_key_selector_is_case_insensitive_and_beats_any_case():
+    """Selector and key case don't matter, and a lower-case base key is
+    replaced rather than shadowing the per-instance value."""
+    proj = _instance_sink_proj(
+        {"pdn_role": "SINK", "pdn_i": "100mA", "pdn_p_net": "+5V",
+         "pdn_n_net": "GND", "pdn[con-a]_i": "2A"},
+        [r"Main\CON-A", r"Main\CON-B"],
+    )
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert result.ok, result.errors
+    assert _sink_currents(result) == {
+        "J1_0": pytest.approx(2.0), "J1_1": pytest.approx(0.1),
+    }
+
+
+def test_instance_key_unmatched_selector_warns():
+    """A selector that reaches no placement is ignored, with the sheet paths
+    listed so a typo or a renamed sheet is easy to spot."""
+    proj = _instance_sink_proj(
+        {**_SINK_BASE, "PDN[CON-Z]_I": "9A", "PDN[]_I": "8A"},
+        [r"Main\CON-A", r"Main\CON-B"],
+    )
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert result.ok, result.errors
+    assert _sink_currents(result) == {
+        "J1_0": pytest.approx(0.1), "J1_1": pytest.approx(0.1),
+    }
+    assert any(
+        "'PDN[CON-Z]_I' matches none of its 2 placement(s)" in w
+        and "CON-A, CON-B" in w
+        for w in result.warnings
+    ), result.warnings
+    assert any("'PDN[]_I' has an empty sheet selector" in w
+               for w in result.warnings), result.warnings
+
+
+def test_instance_key_unknown_suffix_reported_on_selected_placement():
+    """A misspelt key inside brackets is still caught by the unknown-key
+    check once it applies to a placement."""
+    proj = _instance_sink_proj(
+        {**_SINK_BASE, "PDN[CON-A]_CURRENT": "2A"},
+        [r"Main\CON-A"],
+    )
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert any("PDN_CURRENT" in w and "unknown" in w
+               for w in result.warnings), result.warnings
+
+
+def test_instance_key_sheet_symbol_override_wins_and_warns():
+    """When the part and its sheet symbol both set a value for one
+    placement, the sheet symbol wins and the clash is reported."""
+    proj = _instance_sink_proj(
+        {**_SINK_BASE, "PDN[CON-A]_I": "1A", "PDN[CON-B]_I": "2A"},
+        [r"Main\CON-A", r"Main\CON-B"],
+        sheet_symbols=(
+            RawSchSheetSymbol(
+                parent_schdoc="Main.SchDoc", sheet_name="CON-A",
+                child_filename="Port.SchDoc", unique_id="SYMA",
+                parameters={"PDN_J1_I": "4A"},
+            ),
+            RawSchSheetSymbol(
+                parent_schdoc="Main.SchDoc", sheet_name="CON-B",
+                child_filename="Port.SchDoc", unique_id="SYMB",
+                parameters={},
+            ),
+        ),
+        uids=[r"\SYMA\J1UID", r"\SYMB\J1UID"],
+    )
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert result.ok, result.errors
+    assert _sink_currents(result) == {
+        "J1_0": pytest.approx(4.0), "J1_1": pytest.approx(2.0),
+    }
+    assert any(
+        "J1_0" in w and "PDN[CON-A]_I" in w and "sheet symbol wins" in w
+        for w in result.warnings
+    ), result.warnings
+
+
+def test_instance_key_without_hierarchical_path_uses_sheet_symbol_names():
+    """Older PCBs with no SOURCEHIERARCHICALPATH still match through the
+    sheet symbols bound by SOURCEUNIQUEID."""
+    proj = _instance_sink_proj(
+        {**_SINK_BASE, "PDN[CON-B]_I": "2A"},
+        ["", ""],
+        sheet_symbols=(
+            RawSchSheetSymbol(
+                parent_schdoc="Main.SchDoc", sheet_name="CON-A",
+                child_filename="Port.SchDoc", unique_id="SYMA",
+            ),
+            RawSchSheetSymbol(
+                parent_schdoc="Main.SchDoc", sheet_name="CON-B",
+                child_filename="Port.SchDoc", unique_id="SYMB",
+            ),
+        ),
+        uids=[r"\SYMA\J1UID", r"\SYMB\J1UID"],
+    )
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert result.ok, result.errors
+    assert _sink_currents(result) == {
+        "J1_0": pytest.approx(0.1), "J1_1": pytest.approx(2.0),
+    }
+
+
+# --- Schematic pins that list several pads ('7,8,9') ---
+
+def _comma_pin_netlist():
+    """MPM3630-style module: OUT is one symbol pin '7,8,9' on VOUT_1V0D
+    (no alias), while +12V - on the IN pin - carries the alias 'VOUT' from
+    the hot-swap sheet's output label."""
+    return _FakeNetlist(nets=[
+        _FakeNet(
+            name="VOUT_1V0D",
+            source_sheets=["MPM3630.SchDoc"],
+            terminals=[_FakeTerminal("U31_1V0D", "7,8,9")],
+        ),
+        _FakeNet(
+            name="+12V",
+            aliases=["VIN", "VOUT"],
+            source_sheets=["HotSwap.SchDoc", "MPM3630.SchDoc"],
+            terminals=[_FakeTerminal("U31_1V0D", "16"),
+                       _FakeTerminal("Q1", "D")],
+        ),
+    ])
+
+
+def test_pin_pad_keys_splits_a_pin_listing_several_pads():
+    from fypa.altium.annotations import _pin_pad_keys
+    assert _pin_pad_keys("7,8,9", None) == ["7", "8", "9"]
+    assert _pin_pad_keys(" 7, 8 ,9 ", {"7", "9"}) == ["7", "9"]
+    assert _pin_pad_keys("16", {"16"}) == ["16"]
+    assert _pin_pad_keys("16", {"7"}) == []
+    # A pad literally named with a comma still matches as itself.
+    assert _pin_pad_keys("A,B", {"A,B"}) == ["A,B"]
+
+
+def test_resolve_local_net_pins_comma_pin_beats_alias_on_another_net():
+    """Local 'VOUT' must land on the output pads, not on pin 16 through the
+    'VOUT' alias +12V picked up on another sheet."""
+    pins, tier = _resolve_local_net_pins(
+        _comma_pin_netlist(), "U31", "MPM3630.SchDoc", "VOUT",
+        routed_pin_keys={"7", "8", "9", "16"},
+        pcb_designator="U31_1V0D",
+        pcb_net_by_pin={"7": "VOUT_1V0D", "8": "VOUT_1V0D",
+                        "9": "VOUT_1V0D", "16": "+12V"},
+    )
+    assert pins == ["7", "8", "9"]
+    assert tier == 0  # PCB-confirmed: VOUT_1V0D is a channel form of VOUT
+
+
+def test_netlist_designator_index_has_a_row_per_listed_pad():
+    from fypa.altium.annotations import _build_netlist_designator_index
+    index = _build_netlist_designator_index(_comma_pin_netlist())
+    keys = [pin for pin, _names, _sheets in index["U31_1V0D"]]
+    assert {"7,8,9", "7", "8", "9", "16"} <= set(keys)
+
+
+def test_regulator_local_vout_resolves_through_comma_pin():
+    """End to end: PDN_OUT_P_NET=VOUT on a module whose OUT pin is '7,8,9'."""
+    # Nets: 0=GND, 1=+12V, 2=VOUT_1V0D
+    proj = _minimal_proj(
+        nets=(RawNet("GND"), RawNet("+12V"), RawNet("VOUT_1V0D")),
+        sch_components=(
+            RawSchComponent(
+                designator="U31", schdoc_name="MPM3630.SchDoc",
+                parameters={
+                    "PDN_ROLE": "REGULATOR", "PDN_V": "1.0",
+                    "PDN_GAIN": "0.1",
+                    "PDN_IN_P_NET": "+12V", "PDN_IN_N_NET": "GND",
+                    "PDN_OUT_P_NET": "VOUT", "PDN_OUT_N_NET": "GND",
+                },
+                pin_designators=("16", "7,8,9", "3"),
+            ),
+        ),
+        pcb_components=(
+            RawPcbComponent(
+                designator="U31_1V0D", center=Pt2D(0, 0), rotation_deg=0.0,
+                layer_name="TOP", footprint="QFN", source_designator="U31",
+                source_unique_id="",
+                source_hierarchical_path=r"Main\PWR\1V0D",
+            ),
+        ),
+        pads=(
+            _pad(0, "16", 1, 0), _pad(0, "7", 2, 1), _pad(0, "8", 2, 2),
+            _pad(0, "9", 2, 3), _pad(0, "3", 0, 4),
+        ),
+        compiled_netlist=_comma_pin_netlist(),
+    )
+    result = parse_annotations(proj, enabled_layers=[1])
+    assert result.ok, result.errors
+    (reg,) = [d for d in result.directives if isinstance(d, RegulatorSpec)]
+    assert sorted(p.pad_designator for p in reg.out_p.pins) == ["7", "8", "9"]
+    assert {p.net_index for p in reg.out_p.pins} == {2}
+    assert [p.pad_designator for p in reg.in_p.pins] == ["16"]
+
+
+# --- Loads left out of a run (the Run chooser: SolveSettings.loads_off) -------
+
+import fypa.altium.loader as _loader  # noqa: E402
+
+
+def _two_rail_board():
+    # +3V3 (net 0) fed by J1 with loads U1, U2; +5V (net 5) fed by J2, load U3.
+    return _fake_loaded([
+        SourceSpec(designator="J1", schdoc_name="s.SchDoc", voltage=3.3,
+                   p=_term(0), n=_term(1)),
+        _two_terminal_sink(0, 1, des="U1"),
+        _two_terminal_sink(0, 1, des="U2"),
+        SourceSpec(designator="J2", schdoc_name="s.SchDoc", voltage=5.0,
+                   p=_term(5), n=_term(1)),
+        _two_terminal_sink(5, 1, des="U3"),
+    ], ["+3V3", "GND", "n2", "n3", "n4", "+5V"])
+
+
+@pytest.fixture
+def _loads_off(monkeypatch):
+    def _set(*labels):
+        monkeypatch.setattr(_loader, "RUN_LOADS_OFF",
+                            frozenset(x.upper() for x in labels))
+    return _set
+
+
+def test_unticked_load_is_left_out_without_a_warning(_loads_off):
+    _loads_off("U1")
+    loaded = _two_rail_board()
+    assert _flag_open_loop_rails(loaded) == []
+    excluded = {d.designator for d in loaded.annotations.directives
+                if d.solve_excluded}
+    assert excluded == {"U1"}
+
+
+def test_rail_with_every_load_unticked_is_left_out_quietly(_loads_off):
+    _loads_off("U3")
+    loaded = _two_rail_board()
+    assert _flag_open_loop_rails(loaded) == []    # no design fault to report
+    excluded = {d.designator for d in loaded.annotations.directives
+                if d.solve_excluded}
+    assert excluded == {"U3", "J2"}               # its source goes too
+
+
+def test_nothing_left_to_solve_says_so(_loads_off):
+    _loads_off("U1", "U2", "U3")
+    with pytest.raises(ValueError, match="nothing to solve"):
+        _flag_open_loop_rails(_two_rail_board())
+
+
+def test_choice_is_reconciled_on_the_next_run(_loads_off):
+    loaded = _two_rail_board()
+    _loads_off("U3")
+    _flag_open_loop_rails(loaded)
+    _loads_off()
+    _flag_open_loop_rails(loaded)
+    assert not any(d.solve_excluded for d in loaded.annotations.directives)
+
+
+def test_solve_settings_carry_the_run_choice():
+    s = _loader.SolveSettings(loads_off=("u1",), copper_sensitivity=False,
+                              sensitivity_loads_off=("U2",),
+                              sensitivity_per_rail=True)
+    try:
+        s.apply_to_modules()
+        assert _loader.RUN_LOADS_OFF == frozenset({"U1"})
+        assert _loader.COPPER_SENSITIVITY is False
+        assert _loader.SENSITIVITY_LOADS_OFF == frozenset({"U2"})
+        assert _loader.SENSITIVITY_PER_RAIL is True
+    finally:
+        _loader.SolveSettings().apply_to_modules()
+    assert _loader.RUN_LOADS_OFF == frozenset()
+    assert _loader.COPPER_SENSITIVITY is True
+
+
+# --- Regulators lumped into a load on their input (SolveSettings.regulators_lumped)
+
+def _lumped_board():
+    # 12V (net 1) fed by J1 with load U4 (0.5 A); U10 12V -> 3V3 (net 2,
+    # gain 0.3, Iq 10 mA) with load U1 (1 A); U11 3V3 -> 1V0 (net 3, gain
+    # 0.5) with load U3 (2 A).
+    import dataclasses
+    u10 = dataclasses.replace(_reg_spec(2, 1, 0, "U10"), gain=0.3,
+                              quiescent_current=0.01)
+    u11 = dataclasses.replace(_reg_spec(3, 2, 0, "U11"), gain=0.5)
+    u4 = dataclasses.replace(_two_terminal_sink(1, 0, des="U4"), current=0.5)
+    u3 = dataclasses.replace(_two_terminal_sink(3, 0, des="U3"), current=2.0)
+    return _fake_loaded([
+        _two_terminal_source(1, 0), u4, u10, _two_terminal_sink(2, 0, des="U1"),
+        u11, u3,
+    ], ["GND", "12V", "3V3", "1V0"])
+
+
+@pytest.fixture
+def _lumped(monkeypatch):
+    def _set(*labels, off=()):
+        monkeypatch.setattr(_loader, "RUN_REGULATORS_LUMPED",
+                            frozenset(x.upper() for x in labels))
+        monkeypatch.setattr(_loader, "RUN_LOADS_OFF",
+                            frozenset(x.upper() for x in off))
+    return _set
+
+
+def _excluded(loaded):
+    return {d.designator for d in loaded.annotations.directives
+            if d.solve_excluded}
+
+
+def test_lumped_regulator_leaves_out_its_output_and_draws_its_loads(_lumped):
+    _lumped("U10")
+    loaded = _lumped_board()
+    assert _flag_open_loop_rails(loaded) == []       # no design fault
+    # U10, and everything beyond it, is left out of the FEM ...
+    assert _excluded(loaded) == {"U10", "U1", "U11", "U3"}
+    # ... and a load on its input stands in for it: 0.3 x (1 A + U11's
+    # 0.5 x 2 A) + 10 mA.
+    ((label, stand_in),) = loaded.lumped_regulators
+    assert label == "U10"
+    assert isinstance(stand_in, SinkSpec)
+    assert stand_in.current == pytest.approx(0.3 * (1.0 + 0.5 * 2.0) + 0.01)
+    assert {p.net_index for p in stand_in.p.pins} == {1}     # its input
+
+
+def test_lumped_current_counts_only_the_ticked_loads(_lumped):
+    _lumped("U10", off=("U3",))
+    loaded = _lumped_board()
+    _flag_open_loop_rails(loaded)
+    ((_label, stand_in),) = loaded.lumped_regulators
+    assert stand_in.current == pytest.approx(0.3 * 1.0 + 0.01)
+
+
+def test_lumping_a_nested_regulator_keeps_the_rails_above(_lumped):
+    _lumped("U11")
+    loaded = _lumped_board()
+    _flag_open_loop_rails(loaded)
+    assert _excluded(loaded) == {"U11", "U3"}
+    ((label, stand_in),) = loaded.lumped_regulators
+    assert label == "U11" and stand_in.current == pytest.approx(1.0)
+    assert {p.net_index for p in stand_in.p.pins} == {2}
+
+
+def test_lumped_regulator_with_no_ticked_load_beyond_is_just_left_out(_lumped):
+    _lumped("U11", off=("U3",))
+    loaded = _lumped_board()
+    _flag_open_loop_rails(loaded)
+    assert loaded.lumped_regulators == []
+    assert _excluded(loaded) == {"U11", "U3"}
+
+
+def test_lumping_is_reconciled_on_the_next_run(_lumped):
+    loaded = _lumped_board()
+    _lumped("U10")
+    _flag_open_loop_rails(loaded)
+    _lumped()
+    _flag_open_loop_rails(loaded)
+    assert _excluded(loaded) == set()
+    assert loaded.lumped_regulators == []
+
+
+def test_lumped_external_fet_stage_draws_from_its_vin_pads():
+    import dataclasses
+    # An external-FET stage's IN_P is its switch node (net 4); its VIN-side
+    # pads are on net 1.
+    reg = dataclasses.replace(_reg_spec(2, 4, 0, "U20"), cut_resistance=0.01,
+                              vin_sense_p=_term(1), vin_sense_n=_term(0))
+    stand_in = _loader._lumped_stand_in(reg, 0.25)
+    assert {p.net_index for p in stand_in.p.pins} == {1}
+    assert stand_in.current == 0.25
+    plain = _loader._lumped_stand_in(_reg_spec(2, 1, 0, "U21"), 0.1)
+    assert {p.net_index for p in plain.p.pins} == {1}
+
+
+def test_solve_settings_carry_the_lumped_regulators():
+    s = _loader.SolveSettings(regulators_lumped=("u10",))
+    try:
+        s.apply_to_modules()
+        assert _loader.RUN_REGULATORS_LUMPED == frozenset({"U10"})
+    finally:
+        _loader.SolveSettings().apply_to_modules()
+    assert _loader.RUN_REGULATORS_LUMPED == frozenset()
+
+
+def test_unused_lumping_leaves_the_solve_cache_key_alone():
+    from fypa.cli import _settings_fingerprint
+    assert "regulators_lumped" not in _settings_fingerprint(
+        _loader.SolveSettings())
+    assert _settings_fingerprint(
+        _loader.SolveSettings(regulators_lumped=("U10",))
+    )["regulators_lumped"] == ("U10",)

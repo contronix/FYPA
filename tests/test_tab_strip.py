@@ -6,7 +6,7 @@
 * the Capacitors tab carries the pending icon until its check has run for
   the loaded design, since its warning count isn't known before then;
 * Messages / Settings / Help follow the results, not pushed to the right;
-* the window's Solve button is pinned at the strip's right-hand end,
+* the window's Run button is pinned at the strip's right-hand end,
   outside the scrolling tabs, and survives a rebuild.
 """
 from __future__ import annotations
@@ -188,7 +188,11 @@ def test_capacitors_unchecked_until_its_rows_are_built(qapp):
     assert _caps_title(v) == "Capacitors"
     assert v._tab_strip.tab_button(v._caps_tab_index).toolTip() == ""
     assert not _caps_pending(v)
-    assert v._tab_strip.tab_button(v._caps_tab_index).icon().isNull()
+    # Completing the check restores the Capacitors icon.
+    from fypa.viewer.viewer_icons import tab_icon
+    icon = v._tab_strip.tab_button(v._caps_tab_index).icon()
+    assert not icon.isNull()
+    assert icon.pixmap(14,14).toImage() == tab_icon("Capacitors").pixmap(14,14).toImage()
 
 
 def test_reloading_the_design_brings_the_pending_icon_back(qapp):
@@ -243,7 +247,9 @@ def test_board_carries_the_results_marks_but_is_never_dimmed(qapp):
     board = lambda v: v._heatmap_tab_index  # noqa: E731
     unsolved = _Viewer(stub=True)
     s = unsolved._tab_strip
-    assert s.tab_pending(board(unsolved))
+    # No pending icon: that says a tab is no use until something is run,
+    # and the Board is in use for setup before any solve.
+    assert not s.tab_pending(board(unsolved))
     assert s.tab_state(board(unsolved)) == ""
     assert "After a solve" in s.tab_button(board(unsolved)).toolTip()
     # Topology draws no results yet, so it doesn't promise any.

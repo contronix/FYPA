@@ -7,8 +7,10 @@ import itertools
 import logging
 import math
 import os
+import sys
 import threading
 import time
+import weakref
 import numpy as np
 import scipy.sparse
 import scipy.sparse.linalg
@@ -24,24 +26,77 @@ from concurrent.futures import (
     CancelledError,
     ProcessPoolExecutor,
     ThreadPoolExecutor,
-    as_completed,
 )
 try:
     from concurrent.futures.process import BrokenProcessPool
 except ImportError:  # pragma: no cover
     BrokenProcessPool = BrokenExecutor  # type: ignore[misc,assignment]
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import cached_property, lru_cache, partial
+from queue import Empty, SimpleQueue
 
 from . import problem, mesh
 
+if os.environ.get("FYPA_DISABLE_NATIVE") == "1":
+    _native = None
+else:
+    try:
+        from . import _native  # optional, built locally by scripts/build_native.py
+    except ImportError:
+        _native = None
+
 log = logging.getLogger(__name__)
+
+
+def _windows_mkl_runtime() -> str | None:
+    """Check the known DLL locations before pypardiso walks the whole venv.
+
+    The Windows MKL wheel puts a versioned mkl_rt DLL in Library/bin.
+    A frozen application may instead collect it in the bundle root. Keep
+    pypardiso's normal PATH lookup ahead of the venv search.
+    """
+    import re
+    from ctypes.util import find_library
+    from pathlib import Path
+
+    frozen = getattr(sys, "_MEIPASS", None)
+    if not frozen and (find_library("mkl_rt") or find_library("mkl_rt.1")):
+        return None
+    root = Path(frozen or sys.prefix)
+    folders = [root / "Library" / "bin"]
+    if frozen:
+        folders.insert(0, root)
+    for folder in folders:
+        for dll in sorted(folder.glob("mkl_rt*.dll"), key=lambda p: len(p.name)):
+            if re.fullmatch(r"mkl_rt(?:\.\d+)*\.dll", dll.name, re.I) and dll.is_file():
+                return str(dll)
+    return None
+
+
+def _import_pardiso():
+    # pypardiso creates its global solver at import, including in freshly
+    # spawned mesh workers. Set its public DLL override *before* that search.
+    if (sys.platform == "win32" and "pypardiso" not in sys.modules
+            and "PYPARDISO_MKL_RT" not in os.environ):
+        dll = _windows_mkl_runtime()
+        if dll:
+            os.environ["PYPARDISO_MKL_RT"] = dll
+            try:
+                import pypardiso
+                return pypardiso
+            except Exception:
+                # An unusable DLL must not hide a working installation.
+                os.environ.pop("PYPARDISO_MKL_RT", None)
+    import pypardiso
+    return pypardiso
+
 
 # Optional fast direct solver. MKL PARDISO (via pypardiso) factorises the
 # 2.5D-PDN MNA matrix several times faster than scipy's SuperLU and is
 # multithreaded. When it isn't installed - or fails to import, e.g. an MKL
 # runtime DLL problem - the solver falls back to SuperLU transparently.
 try:
-    import pypardiso as _pypardiso
+    _pypardiso = _import_pardiso()
     _HAVE_PARDISO = True
 except Exception:  # ImportError, or an MKL runtime load failure
     _pypardiso = None
@@ -79,7 +134,7 @@ def _configure_mkl_threads() -> None:
     _mkl_threads_configured = True  # set first: don't retry on failure
     try:
         # pypardiso already located and loaded mkl_rt; reuse that handle.
-        first = _pypardiso.PyPardisoSolver()
+        first = _pypardiso.ps
         # Later solvers skip pypardiso's library search (see
         # pdnsolver.fem.remember_mkl_path).
         from pdnsolver.fem import remember_mkl_path
@@ -161,6 +216,16 @@ _MINRES_MAX_DOF: int = int(os.environ.get(
     "PDNSOLVER_MINRES_MAX_DOF",
     str(int(4.0 * (_MINRES_MAXITER / math.log(1.0 / _MINRES_RTOL)) ** 2))),
 )
+# DOF ceiling above which SuperLU is not tried after PARDISO has already
+# failed. SuperLU's fill-in is far heavier than PARDISO's nested dissection,
+# so where PARDISO's factor only just fits SuperLU's cannot - and on Windows
+# its out-of-memory path does not raise, it takes the process down with an
+# access violation (seen on a 12.3 M-DOF board with 31 GB of RAM). A retry
+# that cannot succeed must not cost the iterative fallback and the
+# worst-residual diagnostic that follow it. Without PARDISO, SuperLU is the
+# only direct solver and always runs. Override via env.
+_SUPERLU_RETRY_MAX_DOF: int = int(os.environ.get(
+    "PDNSOLVER_SUPERLU_RETRY_MAX_DOF", "2000000"))
 
 
 def default_mesh_max_workers() -> int:
@@ -252,8 +317,11 @@ _PAD_SEED_MAX_POINTS: int = 64
 # Tolerance for "is this mesh vertex under the pad". Pad-outline seed
 # vertices land exactly on the region boundary, where shapely's strict
 # ``contains`` is False - so the membership test runs against the region
-# buffered out by this epsilon. 5 µm is far below any pad/trace dimension.
-_PAD_MEMBERSHIP_EPS_MM: float = 0.005
+# buffered out by this epsilon. 5 µm is far below any PCB pad/trace
+# dimension; Settings > "Micro-scale geometry" lowers it for thin films,
+# where 5 µm past each terminal would short a measurable length of strip.
+PAD_MEMBERSHIP_EPS_MM_DEFAULT: float = 0.005
+_PAD_MEMBERSHIP_EPS_MM: float = PAD_MEMBERSHIP_EPS_MM_DEFAULT
 
 
 # Mesh grading around via-barrel patches. Outside a drill circle of radius r
@@ -272,6 +340,14 @@ _BARREL_GRADING_MAX_RINGS: int = 5
 
 
 _NO_XY: np.ndarray = np.empty((0, 2), dtype=np.float64)
+
+
+@lru_cache(maxsize=16)
+def _barrel_directions(n: int, stagger: bool) -> np.ndarray:
+    """A drill's ring directions depend only on the point count and parity."""
+    off = (math.pi / n) * stagger
+    ang = off + (2.0 * math.pi / n) * np.arange(n)
+    return np.column_stack((np.cos(ang), np.sin(ang)))
 
 
 def _barrel_grading_xy(
@@ -305,11 +381,7 @@ def _barrel_grading_xy(
             break
         # Stagger alternate rings by half a step so the triangles between
         # rings are not right-angled slivers.
-        off = (math.pi / n) * (k % 2)
-        ang = off + (2.0 * math.pi / n) * np.arange(n)
-        xs = cx + rho * np.cos(ang)
-        ys = cy + rho * np.sin(ang)
-        pts.append(np.column_stack((xs, ys)))
+        pts.append((cx, cy) + rho * _barrel_directions(n, bool(k % 2)))
     return np.concatenate(pts) if pts else _NO_XY
 
 
@@ -381,11 +453,13 @@ def _points_within_geoms(
 
     ``accept`` (optional, boolean per tree geometry) drops the candidates of
     unwanted geometries before any polygon is tested.
+    Accept either an (N, 2) coordinate array or an (N,) array of existing
+    Shapely Points, so resolving connections needn't rebuild their points.
     """
     empty = np.empty(0, dtype=np.intp)
     if pts_xy.shape[0] == 0:
         return empty, empty
-    pts = shapely.points(pts_xy[:, 0], pts_xy[:, 1])
+    pts = pts_xy if pts_xy.ndim == 1 else shapely.points(pts_xy[:, 0], pts_xy[:, 1])
     pi, gi = strtree.query(pts)
     if accept is not None and pi.size:
         keep = accept[gi]
@@ -398,10 +472,18 @@ def _points_within_geoms(
     geoms = strtree.geometries
     inside = np.zeros(pi.size, dtype=bool)
     test = shapely.intersects if boundary else shapely.contains
-    for s, e in zip(starts[:-1].tolist(), starts[1:].tolist()):
+    # Many boards have thousands of islands each containing only a via or
+    # two. Test the small groups in one GEOS ufunc call. Leave the large
+    # groups on the prepared path, in the same point order as before.
+    counts = np.diff(starts)
+    small = counts < _PREPARE_MIN_POINTS
+    if small.any():
+        mask = np.repeat(small, counts)
+        inside[mask] = test(geoms[gi[mask]], pts[pi[mask]])
+    for i in np.flatnonzero(~small).tolist():
+        s, e = starts[i], starts[i + 1]
         geom = geoms[gi[s]]
-        prepared_here = (e - s >= _PREPARE_MIN_POINTS
-                         and not shapely.is_prepared(geom))
+        prepared_here = not shapely.is_prepared(geom)
         if prepared_here:
             shapely.prepare(geom)
         inside[s:e] = test(geom, pts[pi[s:e]])
@@ -546,6 +628,7 @@ def _vertices_under_pad(
     point: shapely.geometry.Point,
     claimed: np.ndarray | None,
     sel_local: np.ndarray | None = None,
+    point_xy: tuple[float, float] | None = None,
 ) -> np.ndarray:
     """Global indices of the mesh vertices that lie under ``region`` (a pad
     outline), with the vertex nearest ``point`` placed first as the group's
@@ -600,18 +683,21 @@ def _vertices_under_pad(
         free = ~claimed[sel_globals]
         sel_local = sel_local[free]
         sel_globals = sel_globals[free]
-    if sel_globals.size == 0:
-        return np.empty(0, dtype=np.int64)
+    if sel_globals.size < 2:
+        return sel_globals
 
     # Representative = the vertex nearest the nominal connection point.
-    dx = data[sel_local, 0] - point.x
-    dy = data[sel_local, 1] - point.y
+    x, y = point_xy if point_xy is not None else (point.x, point.y)
+    dx = data[sel_local, 0] - x
+    dy = data[sel_local, 1] - y
     rep_pos = int(np.argmin(dx * dx + dy * dy))
-    order = np.concatenate((
-        [rep_pos],
-        np.delete(np.arange(sel_globals.size), rep_pos),
-    ))
-    return sel_globals[order]
+    if rep_pos:
+        # Advanced indexing already made a private copy. Move the nearest
+        # vertex to the front while retaining the order of every other one.
+        representative = sel_globals[rep_pos]
+        sel_globals[1:rep_pos + 1] = sel_globals[:rep_pos]
+        sel_globals[0] = representative
+    return sel_globals
 
 
 # Pads per :func:`_pad_members_batch` slice. Bounds the flattened
@@ -662,13 +748,40 @@ def _pad_members_batch(
         # quad_segs=16 is what ``region.buffer(eps)`` uses (shapely.buffer's
         # own default is 8).
         members = shapely.buffer(chunk, eps, quad_segs=16)
-        inside = shapely.contains(
-            np.repeat(members, lens),
-            shapely.points(data[flat, 0], data[flat, 1]))
+        inside = shapely.contains_xy(
+            np.repeat(members, lens), data[flat, 0], data[flat, 1])
         ends = np.cumsum(lens)
         for s, e in zip((ends - lens).tolist(), ends.tolist()):
             out.append(flat[s:e][inside[s:e]])
     return out
+
+
+def _pad_members_for_layer(kdtree, layer_i, regions, cache):
+    """Share candidates within a layer when resolving terminal attachments.
+
+    A changed pad membership tolerance requires new selections. Cache only
+    one set of ordered regions per layer.
+    """
+    if cache is None:
+        return _pad_members_batch(kdtree, regions)
+    # WKB omits the GEOS precision grid, which can change a pad buffer.
+    shapes = np.asarray(regions, dtype=object)
+    outlines = list(zip(shapely.to_wkb(shapes), shapely.get_precision(shapes).tolist()))
+    key = (kdtree, _PAD_MEMBERSHIP_EPS_MM, outlines)
+    previous = cache.get(layer_i)
+    if previous is not None and previous[0] == key:
+        return previous[1]
+    # The two halves of a through via share their inner drill patch.
+    index = {}
+    unique = []
+    for outline, region in zip(outlines, regions):
+        if outline not in index:
+            index[outline] = len(unique)
+            unique.append(region)
+    selections = _pad_members_batch(kdtree, unique)
+    result = [selections[index[outline]] for outline in outlines]
+    cache[layer_i] = (key, result)
+    return result
 
 
 def _build_contraction(
@@ -774,28 +887,34 @@ class _SharedMeshPool:
 
     def get(self, max_workers: int) -> ProcessPoolExecutor:
         global _active_mesh_pool, _active_shared_pool
-        if self.pool is None:
-            self.pool = _acquire_pooled_executor(max_workers)
-            self.max_workers = max_workers
-            with _active_mesh_pool_lock:
-                _active_mesh_pool = self.pool
-                _active_shared_pool = self
-        return self.pool
-
-    def release(self) -> None:
-        """Finish with the pool: park it for reuse, or shut it down when
-        persistence is disabled."""
-        global _active_mesh_pool, _active_shared_pool
-        pool, self.pool = self.pool, None
-        workers, self.max_workers = self.max_workers, None
-        if pool is None:
-            return
+        pool = self.pool
+        if pool is not None:
+            return pool
+        pool = _acquire_pooled_executor(max_workers)
         with _active_mesh_pool_lock:
+            if not _mesh_cancel_event.is_set():
+                self.pool = _active_mesh_pool = pool
+                self.max_workers = max_workers
+                _active_shared_pool = self
+                # Cancellation may clear self.pool immediately after unlock.
+                return pool
+        # Cancellation won the race while acquiring this executor.
+        pool.shutdown(cancel_futures=True, wait=False)
+        raise SolveCancelled("meshing cancelled")
+
+    def release(self, *, success: bool = True) -> None:
+        """Park only a healthy pool whose work is complete."""
+        global _active_mesh_pool, _active_shared_pool
+        with _active_mesh_pool_lock:
+            pool, self.pool = self.pool, None
+            workers, self.max_workers = self.max_workers, None
             if _active_mesh_pool is pool:
                 _active_mesh_pool = None
             if _active_shared_pool is self:
                 _active_shared_pool = None
-        if _MESH_POOL_PERSIST and workers is not None:
+        if pool is None:
+            return
+        if success and _MESH_POOL_PERSIST and workers is not None:
             _park_pooled_executor(pool, workers)
         else:
             pool.shutdown(cancel_futures=True, wait=True)
@@ -811,6 +930,13 @@ _idle_pool_workers: int = 0
 _idle_pool_parked_at: float = 0.0
 
 
+def _idle_pool_matches(max_workers: int) -> bool:
+    # A scheduling hint outside the lock. Always rechecked under the lock
+    # before handing a parked executor to a solve.
+    return (_idle_pool is not None and _idle_pool_workers == max_workers
+            and time.monotonic() - _idle_pool_parked_at < _MESH_POOL_IDLE_TIMEOUT_S)
+
+
 def _acquire_pooled_executor(max_workers: int) -> ProcessPoolExecutor:
     """Adopt the parked executor when it matches and is still fresh,
     otherwise spawn a new one."""
@@ -818,8 +944,7 @@ def _acquire_pooled_executor(max_workers: int) -> ProcessPoolExecutor:
     with _active_mesh_pool_lock:
         pool = _idle_pool
         if pool is not None:
-            fresh = (time.monotonic() - _idle_pool_parked_at) < _MESH_POOL_IDLE_TIMEOUT_S
-            if _idle_pool_workers == max_workers and fresh:
+            if _idle_pool_matches(max_workers):
                 _idle_pool = None
                 _idle_pool_workers = 0
                 log.debug("Reusing warm mesh pool (%d workers)", max_workers)
@@ -837,6 +962,9 @@ def _park_pooled_executor(pool: ProcessPoolExecutor, max_workers: int) -> None:
     shut down (only one is ever held)."""
     global _idle_pool, _idle_pool_workers, _idle_pool_parked_at
     with _active_mesh_pool_lock:
+        if _mesh_cancel_event.is_set():
+            pool.shutdown(cancel_futures=True, wait=False)
+            return
         stale, _idle_pool = _idle_pool, pool
         _idle_pool_workers = max_workers
         _idle_pool_parked_at = time.monotonic()
@@ -872,7 +1000,7 @@ def cancel_active_mesh_pool() -> None:
     :class:`SolveCancelled` (rather than an opaque ``CancelledError`` /
     ``RuntimeError``) and any subsequent pass creates a fresh pool.
     """
-    global _active_mesh_pool
+    global _active_mesh_pool, _active_shared_pool
     _mesh_cancel_event.set()
     with _active_mesh_pool_lock:
         pool = _active_mesh_pool
@@ -882,6 +1010,7 @@ def cancel_active_mesh_pool() -> None:
         if _active_shared_pool is not None:
             _active_shared_pool.pool = None
             _active_shared_pool.max_workers = None
+            _active_shared_pool = None
     if pool is not None:
         try:
             pool.shutdown(cancel_futures=True, wait=False)
@@ -927,6 +1056,16 @@ class SolverInfo:
     thermal_iterations: int = 0
     thermal_converged: bool = True
     max_temperature_rise_c: float = 0.0
+    thermal_ambient_c: float | None = None
+    # Why the copper-sensitivity (adjoint) solves were skipped, or "" when
+    # they ran or there were no loads. Defaulted for older pickles.
+    sensitivity_skipped: str = ""
+    # A planned CPU selection can be reused in an experimental session.
+    # A transient worker failure must be retried on the next automatic solve.
+    cudss_skipped: str = ""
+    # The built model can fall back to local cooling on missing board data.
+    thermal_spreading: bool = False
+    thermal_clamped: bool = False
 
 
 @dataclass(frozen=True)
@@ -985,6 +1124,15 @@ class ThermalConfig:
     # Under-relaxation on the temperature update. The coupling is mildly
     # positive-feedback, so damping keeps a hot spot from oscillating.
     relaxation: float = 0.7
+    # Anderson acceleration of the temperature update: the first step is
+    # taken in full and each later one also uses the last
+    # ``acceleration_depth`` iterates to extrapolate toward the fixed point,
+    # so the loop needs fewer electrical solves. It reaches the same fixed
+    # point and stops on the same criterion (the plain relaxed step would
+    # move less than ``tolerance_c``). When the mismatch grows the history is
+    # dropped and that step is the plain relaxed one. 0 turns it off and
+    # leaves the plain relaxed iteration throughout.
+    acceleration_depth: int = 2
     # Safety rail: a near-zero h, or a micro-sliver triangle carrying a
     # numerically enormous gradient, would otherwise drive the conductance
     # to zero and the matrix singular. Rises are clamped here and the clamp
@@ -1001,6 +1149,53 @@ class ThermalConfig:
     # ``board`` from the layout when this is set (the solver itself has no
     # stackup or outline to build it from).
     spreading: bool = True
+
+
+class _Anderson:
+    """Anderson acceleration of a damped fixed-point iteration ``x <- g(x)``.
+
+    :meth:`step` takes the iterate ``x`` and its mismatch ``f = g(x) - x``
+    and returns the next iterate: the full step ``x + f`` corrected by the
+    combination of the last ``depth`` differences that best cancels the
+    mismatch (least squares). The first step has no history and is the full
+    step. When the mismatch grew since the last step the history is
+    misleading: it is dropped and the damped step ``x + beta·f`` returned,
+    which is the plain relaxed iteration.
+    """
+
+    def __init__(self, depth: int, beta: float):
+        self.depth = int(depth)
+        self.beta = float(beta)
+        self._x: np.ndarray | None = None
+        self._f: np.ndarray | None = None
+        self._norm = math.inf
+        self._dx: list[np.ndarray] = []
+        self._df: list[np.ndarray] = []
+        self.restarts = 0
+
+    def step(self, x: np.ndarray, f: np.ndarray) -> np.ndarray:
+        norm = float(np.linalg.norm(f))
+        grew = self._f is not None and not norm < self._norm
+        if grew:
+            self._dx.clear()
+            self._df.clear()
+            self.restarts += 1
+        elif self._f is not None:
+            self._dx.append(x - self._x)
+            self._df.append(f - self._f)
+            del self._dx[:-self.depth], self._df[:-self.depth]
+        self._x, self._f, self._norm = x, f, norm
+        if grew:
+            return x + self.beta * f
+        new = x + f
+        if self._df:
+            dF = np.stack(self._df, axis=1)
+            # Normal equations: a handful of unknowns over every triangle.
+            gamma, *_ = np.linalg.lstsq(dF.T @ dF, dF.T @ f, rcond=1e-12)
+            if np.all(np.isfinite(gamma)):
+                new -= np.stack(self._dx, axis=1) @ gamma
+                new -= dF @ gamma
+        return new
 
 
 @dataclass
@@ -1021,7 +1216,7 @@ class LayerSolution:
     # ``potentials``, stored as float32 deltas from the per-mesh float64
     # offset in ``adjoint_offsets[key][i]`` (see
     # :func:`pdnsolver.sensitivity.mesh_adjoint`).
-    adjoints: dict[str, list[np.ndarray]] = field(default_factory=dict)
+    adjoints: dict[str, list[np.ndarray | None]] = field(default_factory=dict)
     adjoint_offsets: dict[str, list[float]] = field(default_factory=dict)
 
 
@@ -1082,12 +1277,11 @@ def resolve_connection_geoms(
     for layer_i, conns in conns_by_layer.items():
         qi, gi = _points_within_geoms(
             strtrees[layer_i],
-            np.array([(c.point.x, c.point.y) for c in conns],
-                     dtype=np.float64).reshape(-1, 2),
+            np.asarray([c.point for c in conns], dtype=object),
             boundary=True,
         )
-        for k in range(qi.shape[0]):
-            out.setdefault(id(conns[int(qi[k])]), []).append(int(gi[k]))
+        for q, g in zip(qi.tolist(), gi.tolist()):
+            out.setdefault(id(conns[q]), []).append(g)
     return out
 
 
@@ -1217,8 +1411,7 @@ def _half_cotangent(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     dot = a[:, 0] * b[:, 0] + a[:, 1] * b[:, 1]
     crs = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
     out = np.zeros_like(dot)
-    mask = crs != 0
-    out[mask] = dot[mask] / np.abs(crs[mask])
+    np.divide(dot, np.abs(crs), out=out, where=crs != 0)
     # Halve THEN clamp, so _MAX_HALF_COT is a clamp on the half-cotangent (the
     # quantity that enters the stiffness matrix), as its name and the comment
     # above say. Clamping before the * 0.5 would clamp the full cotangent and
@@ -1415,6 +1608,17 @@ def _estimate_mesh_work(polys: list[shapely.geometry.Polygon]) -> int:
         return len(polys) * 64
 
 
+def _parallel_mesh_min_coords(shared_pool) -> int:
+    # Windows spawn + imports cost more than meshing a modest batch. Keep
+    # the lower threshold for a pool already in memory and for users who
+    # explicitly set the threshold.
+    if (sys.platform == "win32" and "PDNSOLVER_MESH_PARALLEL_MIN_COORDS" not in os.environ
+            and (shared_pool is None or (shared_pool.pool is None
+                                         and not _idle_pool_matches(_MESH_MAX_WORKERS)))):
+        return 16_000
+    return _MESH_PARALLEL_MIN_COORDS
+
+
 def _mesh_polygons_in_parallel(
     polys: list[shapely.geometry.Polygon],
     seed_xys: list[np.ndarray | None],
@@ -1423,6 +1627,7 @@ def _mesh_polygons_in_parallel(
     adaptive: tuple | None = None,
     shared_pool: "_SharedMeshPool | None" = None,
     piece_contexts: list[dict] | None = None,
+    adaptive_pieces: "set[int] | None" = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """Mesh a batch of polygons concurrently via a ProcessPoolExecutor.
 
@@ -1447,7 +1652,9 @@ def _mesh_polygons_in_parallel(
 
     ``adaptive`` (when not None) switches every polygon to the
     variable-density two-pass mesher (:func:`mesh._triangulate_adaptive`);
-    ``switches`` is then unused.
+    ``switches`` is then unused. With ``adaptive_pieces`` only those piece
+    indices take it and every other piece is meshed uniformly from its
+    ``switches``.
 
     Returns the per-polygon ``(out_vertices, out_triangles)`` in input
     order. Raises :class:`mesh.MeshingException` (the first one observed)
@@ -1486,10 +1693,14 @@ def _mesh_polygons_in_parallel(
         log.error(enriched.format_user_message())
         return enriched
 
+    def _graded(idx: int) -> bool:
+        return adaptive is not None and (
+            adaptive_pieces is None or idx in adaptive_pieces)
+
     def _mesh_one(idx: int) -> tuple[np.ndarray, np.ndarray]:
         poly, sxy, sw = polys[idx], seed_xys[idx], switches[idx]
         try:
-            if adaptive is not None:
+            if _graded(idx):
                 return mesh._triangulate_adaptive(poly, sxy, adaptive)
             vertices, segments, holes = (
                 mesh._prepare_polygon_for_triangle_arrays(poly, sxy)
@@ -1501,7 +1712,9 @@ def _mesh_polygons_in_parallel(
     # Fall back to serial when the pool wouldn't pay for itself: too few
     # pieces, or too little actual boundary work across them.
     _work = _estimate_mesh_work(polys)
-    if n < _MESH_PARALLEL_THRESHOLD or _work < _MESH_PARALLEL_MIN_COORDS:
+    if _mesh_cancel_event.is_set() and shared_pool is not None:
+        raise SolveCancelled("meshing cancelled")
+    if n < _MESH_PARALLEL_THRESHOLD or _work < _parallel_mesh_min_coords(shared_pool):
         if n >= _MESH_PARALLEL_THRESHOLD:
             log.debug(
                 "%s: %d pieces but only ~%d boundary coords - meshing serially",
@@ -1509,6 +1722,8 @@ def _mesh_polygons_in_parallel(
             )
         results: list[tuple[np.ndarray, np.ndarray]] = []
         for i in range(n):
+            if shared_pool is not None and _mesh_cancel_event.is_set():
+                raise SolveCancelled("meshing cancelled")
             results.append(_mesh_one(i))
             done = i + 1
             if done == 1 or done == n or (done % 8 == 0):
@@ -1517,7 +1732,11 @@ def _mesh_polygons_in_parallel(
 
     workers = min(n, _MESH_MAX_WORKERS)
     log.info(f"{log_label}: meshing {n} pieces across {workers} worker(s)")
-    payloads = [shapely.wkb.dumps(p) for p in polys]
+    payloads = shapely.to_wkb(polys).tolist()
+    # Start the costly pieces first. Results are restored to their input
+    # positions regardless of completion order.
+    order = sorted(range(n), reverse=True, key=lambda i: (
+        len(payloads[i]) + (seed_xys[i].nbytes if seed_xys[i] is not None else 0)))
     results = [None] * n
 
     def _pinpoint_worker_crash(
@@ -1546,10 +1765,12 @@ def _mesh_polygons_in_parallel(
         probe = ProcessPoolExecutor(max_workers=1)
         try:
             for i in unfinished:
+                if _mesh_cancel_event.is_set():
+                    raise SolveCancelled("meshing cancelled")
                 try:
                     fut = probe.submit(
                         mesh.triangulate_worker, payloads[i], seed_xys[i],
-                        switches[i], adaptive,
+                        switches[i], adaptive if _graded(i) else None,
                     )
                     fut.result()
                 except mesh.MeshingException as exc:
@@ -1580,11 +1801,18 @@ def _mesh_polygons_in_parallel(
         own_pool = True
     try:
         try:
-            future_to_idx = {
-                pool.submit(
-                    mesh.triangulate_worker, payloads[i], seed_xys[i],
-                    switches[i], adaptive,
-                ): i for i in range(n)
+            # Many layers have thousands of tiny via islands. Keep the
+            # largest tasks independent, then spread the rest round-robin
+            # across short batches to cut dispatch and pipe overhead.
+            split = min(n, 2 * workers)
+            groups = min(n - split, max(8 * workers, (n - split + 15) // 16))
+            batches = [[i] for i in order[:split]]
+            batches.extend(order[split + i::groups] for i in range(groups))
+            future_to_batch = {
+                pool.submit(mesh.triangulate_batch, [
+                    (i, payloads[i], seed_xys[i], switches[i], _graded(i))
+                    for i in batch
+                ], adaptive): batch for batch in batches
             }
         except RuntimeError as exc:
             # "cannot schedule new futures after shutdown" - the GUI cancelled
@@ -1595,16 +1823,30 @@ def _mesh_polygons_in_parallel(
             raise
         done = 0
         next_log = 1
-        for fut in as_completed(future_to_idx):
-            idx = future_to_idx[fut]
+        # shutdown(cancel_futures=True) can leave queued futures in the
+        # CANCELLED state without waking as_completed on Python 3.12.
+        # Completion callbacks cover that state as well as normal results.
+        completed = SimpleQueue()
+        for future in future_to_batch:
+            future.add_done_callback(completed.put)
+        while future_to_batch:
+            if _mesh_cancel_event.is_set():
+                raise SolveCancelled("meshing cancelled")
             try:
-                results[idx] = fut.result()
+                fut = completed.get(timeout=0.1)
+            except Empty:
+                continue
+            batch = future_to_batch.pop(fut)
+            try:
+                for idx, result in zip(batch, fut.result(), strict=True):
+                    results[idx] = result
             except CancelledError as exc:
                 # A cancel_futures=True shutdown (the GUI cancel path) cancels
                 # the still-pending futures; their result() raises here. Report
                 # a clean cancellation instead of letting it escape solve().
                 raise SolveCancelled("meshing cancelled") from exc
             except mesh.MeshingException as exc:
+                idx = exc.piece_index if exc.piece_index is not None else batch[0]
                 raise _enrich_failure(idx, exc) from exc
             except (BrokenProcessPool, BrokenExecutor) as exc:
                 # A user cancel that tore the pool down can also surface here -
@@ -1618,16 +1860,17 @@ def _mesh_polygons_in_parallel(
                 # culprit. Close the (now unusable) pool and re-probe the
                 # unfinished pieces in isolation to name the real offender.
                 if shared_pool is not None:
-                    shared_pool.close()
-                unfinished = [i for i in range(n) if results[i] is None]
+                    shared_pool.release(success=False)
+                unfinished = [i for i in order if results[i] is None]
                 raise _pinpoint_worker_crash(unfinished) from exc
-            done += 1
+            done += len(batch)
             # Per-piece progress every doubling (1, 2, 4, 8, …) plus the
             # last one - gives a useful pulse without spamming for large
             # batches.
             if done >= next_log or done == n:
                 log.info(f"{log_label}: {done}/{n} pieces meshed")
-                next_log *= 2
+                while next_log <= done:
+                    next_log *= 2
     finally:
         if own_pool:
             with _active_mesh_pool_lock:
@@ -1637,6 +1880,30 @@ def _mesh_polygons_in_parallel(
             # in flight; cancel_futures=True drains the input queue.
             pool.shutdown(cancel_futures=True, wait=True)
     return results  # type: ignore[return-value]
+
+
+def _variable_density_pieces(polys: list, seed_xys: list, adaptive: tuple,
+                             min_saving: int) -> set[int]:
+    """Indices of the pieces worth the two-pass variable-density mesher:
+    those predicted to save at least ``min_saving`` triangles.
+
+    A piece too small to hold that many triangles at the configured size is
+    ruled out from its area alone, so only the few large pours are sampled
+    (:func:`mesh.variable_density_saving`)."""
+    _angle, maximum_size, factor, _lo, _hi = adaptive
+    if not polys or not (factor > 1.0):
+        return set()
+    size = maximum_size if maximum_size > 0 else 0.6
+    # Coarsening every triangle by the full factor saves this share of the
+    # uniform count, so a piece needs at least this area to reach the bar.
+    floor = (min_saving / (1.0 - 1.0 / (factor * factor))
+             * (math.sqrt(3.0) / 4.0) * size * size)
+    areas = shapely.area(np.asarray(polys, dtype=object))
+    chosen: set[int] = set()
+    for i in np.flatnonzero(areas >= floor).tolist():
+        if mesh.variable_density_saving(polys[i], seed_xys[i], adaptive) >= min_saving:
+            chosen.add(i)
+    return chosen
 
 
 def generate_meshes_for_problem(prob: problem.Problem,
@@ -1664,12 +1931,28 @@ def generate_meshes_for_problem(prob: problem.Problem,
         if _cfg.is_variable_density else None
     )
 
+    # Overlap Windows process startup with the main thread's seed work.
+    # At this point the connected set tells us if the pool will be needed.
+    if (shared_pool is not None and sys.platform == "win32"
+            and shared_pool.pool is None and not _idle_pool_matches(_MESH_MAX_WORKERS)
+            and len(connected_layer_mesh_pairs) >= _MESH_PARALLEL_THRESHOLD):
+        work = _estimate_mesh_work([
+            prob.layers[i].geoms[j] for i, j in connected_layer_mesh_pairs])
+        if work >= _parallel_mesh_min_coords(shared_pool):
+            pool = shared_pool.get(_MESH_MAX_WORKERS)
+            try:
+                for _ in range(min(_MESH_MAX_WORKERS, len(connected_layer_mesh_pairs))):
+                    pool.submit(mesh.warm_mesh_worker)
+            except RuntimeError as exc:
+                if _mesh_cancel_event.is_set():
+                    raise SolveCancelled("meshing cancelled") from exc
+                raise
+
     # Pre-build a layer-id → seed-points map in ONE pass over all networks.
     # An earlier version collected seed points per (network, layer) inside the
     # per-layer loop, which made the total cost O(networks × layers). On a board
     # with 10k networks × 21 layers that loop alone took ~60 s. Now we walk the
     # network list exactly once.
-    import shapely.prepared
     # Each entry is (seed_point, add_steiner_ring). A point Connection gets
     # an 8-point Steiner ring to refine the log singularity at its single
     # injection vertex; an equipotential-patch Connection (one carrying a
@@ -1683,84 +1966,52 @@ def generate_meshes_for_problem(prob: problem.Problem,
     graded_sites_by_layer_id: dict[
         int, dict[tuple[float, float], tuple[bool, shapely.geometry.Polygon]]
     ] = collections.defaultdict(dict)
-    for network in prob.networks:
-        for conn in network.connections:
-            if conn.layer is None:
-                continue
-            lid = id(conn.layer)
-            if conn.region is not None:
-                # A drill patch's outline seeds go with its grading rings
-                # (vectorised, and skipped outright for the board's many
-                # vias on nets that are not meshed); a pad's stay here.
-                if not conn.barrel:
-                    for sp in _pad_seed_points(conn.region, conn.point):
-                        seed_points_by_layer_id[lid].append((sp, False))
-                # Every patch is graded below, once per (layer, x, y) - a
-                # through via's inner layers carry two hop connections at
-                # the same point, and a PTH terminal one per layer.
-                key = (round(conn.point.x, 6), round(conn.point.y, 6))
-                graded = graded_sites_by_layer_id[lid]
-                if key not in graded or conn.barrel:
-                    graded[key] = (conn.barrel, conn.region)
-            else:
-                seed_points_by_layer_id[lid].append((
-                    shapely.geometry.Point(conn.point.x, conn.point.y), True,
-                ))
+    active_layers = {id(prob.layers[i]) for i, _ in connected_layer_mesh_pairs}
+    conns = [c for net in prob.networks for c in net.connections
+             if id(c.layer) in active_layers]
+    coords = shapely.get_coordinates([c.point for c in conns])
+    for conn, (x, y) in zip(conns, coords.tolist(), strict=True):
+        lid = id(conn.layer)
+        if conn.region is None:
+            seed_points_by_layer_id[lid].append((conn.point, True))
+            continue
+        # Drill outlines go with their grading rings. Terminal pads seed
+        # directly. Keep Python's round (numpy can differ at ties).
+        if not conn.barrel:
+            for sp in _pad_seed_points(conn.region, conn.point):
+                seed_points_by_layer_id[lid].append((sp, False))
+        key = (round(x, 6), round(y, 6))
+        graded = graded_sites_by_layer_id[lid]
+        if key not in graded or conn.barrel:
+            graded[key] = (conn.barrel, conn.region)
     polys_to_mesh: list[shapely.geometry.Polygon] = []
     seed_xys_to_mesh: list[np.ndarray | None] = []
     layer_indices: list[int] = []
     piece_contexts: list[dict] = []
 
     for layer_i, layer in enumerate(prob.layers):
+        if id(layer) not in active_layers:
+            continue
         seed_points_in_layer = seed_points_by_layer_id.get(id(layer), [])
 
         geom_to_seed_points = collections.defaultdict(list)
 
-        # Lazy-prepare each geometry the first time it gets a candidate
-        # seed point. PreparedGeometry caches an internal edge RTree so
-        # repeated contains/intersects calls drop from O(boundary_vertices)
-        # to O(log n) - the difference is dramatic on large GND copper
-        # (the 8682 mm² piece has 1000s of boundary vertices).
-        #
-        # NB: this pass is left point-at-a-time on purpose. It already uses
-        # prepared geometries (unlike the connectivity / dead-terminal passes,
-        # which resolve_connection_geoms vectorises), and the per-seed order
-        # here feeds Triangle directly - batching it via STRtree.query changed
-        # the seed set/order enough to perturb the mesh, so it is not worth the
-        # small saving.
-        prepared_by_geom_i: dict[int, shapely.prepared.PreparedGeometry] = {}
-
-        for seed_point, add_ring in seed_points_in_layer:
-            candidates = strtrees[layer_i].query(seed_point)
-
-            for geom_i in candidates:
+        # _points_within_geoms returns hits in input point order, including
+        # coincident pads. For each piece append a point's ring immediately
+        # after its centre, only if that centre itself is inside the piece.
+        if seed_points_in_layer:
+            points = np.asarray([p for p, _ in seed_points_in_layer], dtype=object)
+            point_idx, geom_idx = _points_within_geoms(strtrees[layer_i], points)
+            for j, geom_i in zip(point_idx.tolist(), geom_idx.tolist()):
                 if (layer_i, geom_i) not in connected_layer_mesh_pairs:
-                    # This geometry is not even connected to any driven
-                    # network, so we can just skip it.
                     continue
-                prep = prepared_by_geom_i.get(geom_i)
-                if prep is None:
-                    prep = shapely.prepared.prep(layer.geoms[geom_i])
-                    prepared_by_geom_i[geom_i] = prep
-                if not prep.contains(seed_point):
-                    continue
-
-                # This seed point is inside the geometry, so we stick it in
-                geom_to_seed_points[geom_i].append(seed_point)
-
-                # For point Connections, augment with a small ring of
-                # Steiner points around the injection vertex - forces fine
-                # triangles there regardless of the global mesh size (see
-                # _INJECTION_STEINER_RING_* constants for the why). Ring
-                # members that fall outside the geometry are silently
-                # dropped - happens when the Connection sits at the very tip
-                # of a thin track or on its boundary. Equipotential-patch
-                # Connections skip this: their pad-outline samples already
-                # provide perimeter density and there is no singularity.
+                seed_point, add_ring = seed_points_in_layer[j]
+                seeds = geom_to_seed_points[geom_i]
+                seeds.append(seed_point)
                 if add_ring:
-                    for ring_pt in _injection_steiner_ring(seed_point):
-                        if prep.contains(ring_pt):
-                            geom_to_seed_points[geom_i].append(ring_pt)
+                    ring = np.asarray(_injection_steiner_ring(seed_point), dtype=object)
+                    inside = shapely.contains(layer.geoms[geom_i], ring)
+                    seeds.extend(ring[inside].tolist())
 
         geom_to_grading_xy = _add_grading_seeds(
             graded_sites_by_layer_id.get(id(layer)), strtrees[layer_i],
@@ -1788,10 +2039,7 @@ def generate_meshes_for_problem(prob: problem.Problem,
 
             if seed_points_in_geom or grading_xy is not None:
                 # Per-connection seeds first, then the grading rings.
-                seed_xy: np.ndarray | None = np.asarray(
-                    [(p.x, p.y) for p in seed_points_in_geom or ()],
-                    dtype=np.float64,
-                ).reshape(-1, 2)
+                seed_xy: np.ndarray | None = shapely.get_coordinates(seed_points_in_geom or [])
                 if grading_xy is not None:
                     seed_xy = np.concatenate((seed_xy, grading_xy))
                 # Drop exact-duplicate seeds (two Connections at identical
@@ -1827,17 +2075,25 @@ def generate_meshes_for_problem(prob: problem.Problem,
     # converge to the continuum solution.
     switches = [
         mesher._build_triangle_switches(
-            max_size_override=mesh.Mesher.polygon_adaptive_max_size(
-                poly, mesher.config.maximum_size,
-            ),
+            max_size_override=mesher.config.polygon_size(poly),
         )
         for poly in polys_to_mesh
     ]
+    adaptive_pieces = None
+    if _adaptive is not None and _cfg.variable_density_min_saving > 0:
+        _t_pick = time.monotonic()
+        adaptive_pieces = _variable_density_pieces(
+            polys_to_mesh, seed_xys_to_mesh, _adaptive,
+            _cfg.variable_density_min_saving)
+        log.info("Variable density on %d of %d copper piece(s), chosen in %.2fs",
+                 len(adaptive_pieces), len(polys_to_mesh),
+                 time.monotonic() - _t_pick)
     arrays = _mesh_polygons_in_parallel(
         polys_to_mesh, seed_xys_to_mesh, switches,
         log_label="connected meshes", adaptive=_adaptive,
         shared_pool=shared_pool,
         piece_contexts=piece_contexts,
+        adaptive_pieces=adaptive_pieces,
     )
 
     meshes: list[mesh.Mesh] = []
@@ -1901,6 +2157,24 @@ def generate_disconnected_meshes(prob: problem.Problem,
     return disconnected_meshes_by_layer
 
 
+_ATTACHMENT_CACHE_BYTES = 48 << 20
+
+
+@dataclass
+class _Attachments:
+    """Geometry-only results in the original connection order.
+
+    The owning mesh fingerprint fixes layer geometry, network boundaries,
+    live network indices and all ordered seeds, including pad priority.
+    Keep node identities and electrical properties out of this cache.
+    """
+    key: tuple
+    vertices: tuple[int, ...]
+    groups: tuple[np.ndarray, ...]
+    size: int
+    remap: tuple[np.ndarray, int] | None = None
+
+
 @dataclass
 class NodeIndexer:
     node_to_global_index: dict[problem.NodeID, int] = field(default_factory=dict)
@@ -1911,6 +2185,27 @@ class NodeIndexer:
     # each group into a single variable so the pad behaves as an ideal
     # conductor. Empty when no Connection carries a pad region.
     vertex_groups: list[np.ndarray] = field(default_factory=list)
+    _attachments: _Attachments | None = field(default=None, repr=False)
+
+    def _contraction(self, n: int) -> tuple[np.ndarray, int] | None:
+        # All groups are mesh vertices. Recompute if the current topology
+        # changed the total number of internal nodes or constraints.
+        plan = self._attachments
+        cached = plan.remap if plan is not None else None
+        if cached is not None and len(cached[0]) == n:
+            return cached
+        result = _build_contraction(n, self.vertex_groups)
+        if plan is not None and result is not None:
+            inverse, m = result
+            if (plan.size + inverse.nbytes <= _ATTACHMENT_CACHE_BYTES
+                    and _available_memory() >= 2 << 30):
+                try:
+                    frozen = np.frombuffer(inverse.tobytes(), dtype=inverse.dtype)
+                except MemoryError:
+                    return result
+                result = frozen, m
+                plan.remap = result
+        return result
 
     @classmethod
     def _construct_kdtrees(cls,
@@ -2016,7 +2311,9 @@ class NodeIndexer:
                filtered_networks: list[problem.Network],
                layer_to_index: dict[int, int] | None = None,
                off_copper_threshold_mm: float | None = None,
-               prebuilt_kdtrees: "tuple[dict, dict] | None" = None
+               prebuilt_kdtrees: "tuple[dict, dict] | None" = None,
+               pad_members_cache: dict | None = None,
+               assembly: "_MeshAssembly | None" = None,
                ) -> "NodeIndexer":
 
         # The KDTrees are a pure function of the meshes; on a value-only
@@ -2049,22 +2346,9 @@ class NodeIndexer:
         # any mesh vertex) falls back to the single nearest vertex - the
         # original point-coupling behaviour.
         vertex_groups: list[np.ndarray] = []
-        # Global vertex indices already assigned to a pad group. Keeping
-        # groups disjoint guarantees the contraction in solve() is a clean
-        # partition (no vertex pulled into two pads).
-        # Boolean occupancy mask over global vertex indices (see
-        # _vertices_under_pad) - replaces a Python set so membership and
-        # marking are both vectorised.
-        claimed = np.zeros(vindex.n_vertices, dtype=bool)
         connections = [
             conn for network in filtered_networks for conn in network.connections
         ]
-        # Pad patches claim their vertices before via-barrel patches (stable
-        # sort keeps every other order intact): a via inside a terminal pad
-        # then finds its drill vertices already claimed, falls back to the
-        # nearest vertex, and so joins the pad's group - one node, as the
-        # copper really is - instead of carving a separate patch out of it.
-        connections.sort(key=lambda c: c.barrel)
 
         def _assign(node, vertex_global_idx: int) -> None:
             # Guard against overwriting a node with a different vertex - should
@@ -2075,6 +2359,33 @@ class NodeIndexer:
                     "Duplicate connection vertices found, this should not happen.")
             node_to_global_index[node] = vertex_global_idx
 
+        key = (_PAD_MEMBERSHIP_EPS_MM, off_copper_threshold_mm)
+        reusable = assembly is not None and bool(connections)
+        if assembly is not None:
+            plan = assembly.attachments
+            if plan is not None and plan.key == key and len(plan.vertices) == len(connections):
+                if _available_memory() < 2 << 30:
+                    assembly.attachments = None
+                for conn, vertex in zip(connections, plan.vertices, strict=True):
+                    _assign(conn.node_id, vertex)
+                return cls._finish(vindex, filtered_networks, node_to_global_index,
+                                   list(plan.groups), plan)
+            assembly.attachments = None
+
+        # Global vertex indices already assigned to a pad group. Keeping
+        # groups disjoint guarantees the contraction in solve() is a clean
+        # partition (no vertex pulled into two pads).
+        # Boolean occupancy mask over global vertex indices (see
+        # _vertices_under_pad) - replaces a Python set so membership and
+        # marking are both vectorised.
+        claimed = np.zeros(vindex.n_vertices, dtype=bool)
+        # Pad patches claim their vertices before via-barrel patches (stable
+        # sort keeps every other order intact): a via inside a terminal pad
+        # then finds its drill vertices already claimed, falls back to the
+        # nearest vertex, and so joins the pad's group - one node, as the
+        # copper really is - instead of carving a separate patch out of it.
+        connections.sort(key=lambda c: c.barrel)
+
         # Most connections are plain points that just attach to their nearest
         # mesh vertex (only pad-region directives become equipotential patches).
         # Doing one cKDTree.query per connection was tens of thousands of Python
@@ -2082,7 +2393,7 @@ class NodeIndexer:
         # here and DEFER the point lookups, then batch them per layer below.
         # Same result as the per-connection loop: identical nearest vertices,
         # ``claimed`` mask, and ``vertex_groups``.
-        deferred: list = []  # (conn, globals_arr, kdtree)
+        deferred: list = []  # (conn, globals_arr, kdtree, xy)
         # Which vertices lie under each pad does not depend on the visiting
         # order, so find that for every pad up front, a layer at a time
         # (see _pad_members_batch); only the order-sensitive part - the
@@ -2092,15 +2403,17 @@ class NodeIndexer:
         for conn in connections:
             if conn.region is None or conn.layer is None:
                 continue
-            _tree = layer_to_kdtree.get(layer_to_index.get(id(conn.layer)))
+            _layer_i = layer_to_index[id(conn.layer)]
+            _tree = layer_to_kdtree.get(_layer_i)
             if _tree is None or _tree.data.size == 0:
                 continue
-            _pads_by_tree.setdefault(id(_tree), (_tree, []))[1].append(conn)
-        for _tree, _conns in _pads_by_tree.values():
-            for _conn, _sel in zip(_conns, _pad_members_batch(
-                    _tree, [c.region for c in _conns])):
+            _pads_by_tree.setdefault(_layer_i, (_tree, []))[1].append(conn)
+        for _layer_i, (_tree, _conns) in _pads_by_tree.items():
+            for _conn, _sel in zip(_conns, _pad_members_for_layer(
+                    _tree, _layer_i, [c.region for c in _conns], pad_members_cache)):
                 pad_members[id(_conn)] = _sel
-        for conn in connections:
+        coords = shapely.get_coordinates([c.point for c in connections])
+        for conn, xy in zip(connections, coords.tolist(), strict=True):
             # A connection's layer may have no meshed copper at all - e.g. a
             # directive pin on a plane with no copper reachable from a driven
             # source. _construct_kdtrees only builds a tree for layers that
@@ -2112,6 +2425,7 @@ class NodeIndexer:
                        if conn.layer is not None else None)
             kdtree = layer_to_kdtree.get(layer_i) if layer_i is not None else None
             if kdtree is None:
+                reusable = False
                 warnings.warn(
                     f"Connection node {conn.node_id} is on a layer with no "
                     f"meshed copper near ({conn.point.x:.4g}, "
@@ -2128,7 +2442,7 @@ class NodeIndexer:
             if conn.region is not None:
                 group = _vertices_under_pad(
                     kdtree, globals_arr, conn.region, conn.point, claimed,
-                    sel_local=pad_members.get(id(conn)),
+                    sel_local=pad_members.get(id(conn)), point_xy=xy,
                 )
                 if group.size:
                     claimed[group] = True
@@ -2138,13 +2452,13 @@ class NodeIndexer:
                     continue
             # Point fallback (region-less, or a pad that caught no vertices):
             # defer the nearest-vertex query for batching.
-            deferred.append((conn, globals_arr, kdtree))
+            deferred.append((conn, globals_arr, kdtree, xy))
 
         # Batch the deferred point lookups, one cKDTree.query per layer (grouped
         # by tree identity - one tree per layer). Results indexed by position in
         # ``deferred``.
         by_tree: dict[int, tuple] = {}
-        for di, (conn, _ga, kdtree) in enumerate(deferred):
+        for di, (conn, _ga, kdtree, _xy) in enumerate(deferred):
             entry = by_tree.get(id(kdtree))
             if entry is None:
                 entry = by_tree[id(kdtree)] = (kdtree, [])
@@ -2152,10 +2466,7 @@ class NodeIndexer:
         q_dist = [0.0] * len(deferred)
         q_idx = [0] * len(deferred)
         for kdtree, idxs in by_tree.values():
-            pts = np.array(
-                [(deferred[di][0].point.x, deferred[di][0].point.y) for di in idxs],
-                dtype=np.float64,
-            )
+            pts = np.asarray([deferred[di][3] for di in idxs], dtype=np.float64)
             dists, vidxs = kdtree.query(pts, k=1)
             dists = np.atleast_1d(dists)
             vidxs = np.atleast_1d(vidxs)
@@ -2164,7 +2475,7 @@ class NodeIndexer:
                 q_idx[di] = int(vidxs[j])
 
         # Assign the deferred point connections in their original order.
-        for di, (conn, globals_arr, _kdtree) in enumerate(deferred):
+        for di, (conn, globals_arr, _kdtree, _xy) in enumerate(deferred):
             vertex_global_idx = int(globals_arr[q_idx[di]])
             # If the nearest copper vertex is far from where the terminal was
             # placed, the pin isn't really on this net's copper - its current
@@ -2173,6 +2484,7 @@ class NodeIndexer:
             # the threshold is a few mesh cells, so normal pins never trip it.
             if (off_copper_threshold_mm is not None
                     and q_dist[di] > off_copper_threshold_mm):
+                reusable = False
                 warnings.warn(
                     f"Connection node {conn.node_id} at "
                     f"({conn.point.x:.4g}, {conn.point.y:.4g}) is "
@@ -2184,6 +2496,29 @@ class NodeIndexer:
                 )
             _assign(conn.node_id, vertex_global_idx)
 
+        # Never suppress warnings on subsequent solves. Rebind every
+        # current NodeID, including duplicate-assignment checks, on a hit.
+        plan = None
+        if reusable and assembly is not None:
+            size = 512 + 48 * len(connections) + sum(256 + g.nbytes for g in vertex_groups)
+            if size <= _ATTACHMENT_CACHE_BYTES and _available_memory() >= 2 << 30:
+                try:
+                    vertices = tuple(node_to_global_index[c.node_id]
+                                     for net in filtered_networks for c in net.connections)
+                    groups = tuple(np.frombuffer(g.tobytes(), dtype=g.dtype)
+                                   for g in vertex_groups)
+                    plan = _Attachments(key, vertices, groups, size)
+                except MemoryError:
+                    pass
+                else:
+                    assembly.attachments = plan
+                    assembly.pad_members.clear()
+        return cls._finish(vindex, filtered_networks, node_to_global_index, vertex_groups, plan)
+
+    @classmethod
+    def _finish(cls, vindex: VertexIndexer, filtered_networks: list[problem.Network],
+                node_to_global_index: dict[problem.NodeID, int],
+                vertex_groups: list[np.ndarray], plan: _Attachments | None) -> "NodeIndexer":
         # Next, we allocate new indices for all the yet-to-be-allocated nodes.
         # Dedupe across networks: a NodeID shared by two filtered networks would
         # otherwise be listed twice and get two indices, the first structurally
@@ -2223,6 +2558,7 @@ class NodeIndexer:
             extra_source_to_global_index=extra_source_to_global_index,
             internal_node_count=internal_node_count,
             vertex_groups=vertex_groups,
+            _attachments=plan,
         )
 
 
@@ -2231,10 +2567,22 @@ def stamp_network_into_system(network: problem.Network,
                               rows: list,
                               cols: list,
                               vals: list,
-                              r: np.ndarray) -> None:
+                              r: np.ndarray,
+                              low_rank: list | None = None) -> None:
     """Append each network element's MNA stamp to the global COO row/col/val
     accumulators (in-place ``extend`` on the lists; ``r`` is a numpy array
     and is mutated directly).
+
+    With ``low_rank`` (a list), only the *symmetric* part of each stamp goes
+    into the accumulators and every unsymmetric entry is appended to the
+    list as one rank-one term ``u·wᵀ`` instead (see :class:`_LowRank`):
+
+    * a regulator's input draw and switch legs - the column of its current
+      variable ``i_v`` in the KCL rows of the input and leg nodes;
+    * a remote-sensed source's constraint row - the symmetric part reads the
+      output pins, the term moves the reading to the sense nodes.
+
+    The full system is the symmetric matrix plus the sum of those terms.
 
     Switched from ``scipy.sparse.lil_matrix.__setitem__`` per element to flat
     COO accumulation: every ``L[i, j] += v`` / ``L[i, j] = v`` in the
@@ -2272,6 +2620,9 @@ def stamp_network_into_system(network: problem.Network,
                 # row reads the sense nodes instead (the current still
                 # enters at p / n).
                 c_p, c_n = _sense_rows(node_indexer, i_p, i_n, sense_p, sense_n)
+                if low_rank is not None:
+                    _sense_term(low_rank, i_v, i_p, i_n, c_p, c_n)
+                    c_p, c_n = i_p, i_n
                 rows.extend((i_v, i_v, i_p, i_n))
                 cols.extend((c_p, c_n, i_v, i_v))
                 vals.extend((1.0, -1.0, 1.0, -1.0))
@@ -2282,6 +2633,7 @@ def stamp_network_into_system(network: problem.Network,
                                           gain=gain,
                                           input_gain=input_gain,
                                           switch_legs=switch_legs,
+                                          share=share,
                                           sense_p=sense_p, sense_n=sense_n):
                 i_v_p = node_indexer.node_to_global_index[v_p]
                 i_v_n = node_indexer.node_to_global_index[v_n]
@@ -2292,9 +2644,18 @@ def stamp_network_into_system(network: problem.Network,
                 # remote sense included).
                 c_p, c_n = _sense_rows(node_indexer, i_v_p, i_v_n,
                                        sense_p, sense_n)
+                # The element delivers its ``share`` of i_v at v_p (1 but
+                # for a multi-phase stage, whose other phases are legs).
+                delivered = share
+                if low_rank is not None:
+                    _sense_term(low_rank, i_v, i_v_p, i_v_n, c_p, c_n)
+                    c_p, c_n = i_v_p, i_v_n
+                    # The symmetric part delivers all of i_v. The rest of
+                    # the share joins this column's rank-one term below.
+                    delivered = 1.0
                 rows.extend((i_v, i_v, i_v_p, i_v_n))
                 cols.extend((c_p, c_n, i_v, i_v))
-                vals.extend((1.0, -1.0, 1.0, -1.0))
+                vals.extend((1.0, -1.0, delivered, -delivered))
                 r[i_v] += voltage
                 # Mirror the output current at the input pair with gain: the
                 # input side must DRAW gain·i_v from s_f and return it at s_t.
@@ -2307,10 +2668,17 @@ def stamp_network_into_system(network: problem.Network,
                 # An external-FET stage cuts at the part carrying i_v, so
                 # the element is a conductor there and draws i_v, not gain·i_v;
                 # the conversion ratio is carried by the switch legs below.
-                draw = gain if input_gain is None else input_gain
-                rows.extend((i_s_f, i_s_t))
-                cols.extend((i_v, i_v))
-                vals.extend((-draw, draw))
+                draw = (gain if input_gain is None else input_gain) * share
+                # One column of i_v: each (from, to) pair below with its
+                # coefficient. As a rank-one term its pairs are fixed by the
+                # circuit and only their coefficients move with the gain.
+                draws = [(-draw, ((i_s_f, 1.0), (i_s_t, -1.0)))]
+                if share != delivered:
+                    draws.append((share - delivered, ((i_v_p, 1.0), (i_v_n, -1.0))))
+                if low_rank is None:
+                    rows.extend((i_s_f, i_s_t))
+                    cols.extend((i_v, i_v))
+                    vals.extend((-draw, draw))
                 # External-FET switch legs: coeff·i_v flows f→t, so f loses it
                 # and t receives it. The pair must sum to zero over i_v - two
                 # entries at the same (row, col) would cancel under the COO
@@ -2322,9 +2690,13 @@ def stamp_network_into_system(network: problem.Network,
                     i_t = node_indexer.node_to_global_index[leg_t]
                     if i_f == i_t:
                         continue
-                    rows.extend((i_f, i_t))
-                    cols.extend((i_v, i_v))
-                    vals.extend((-coeff, coeff))
+                    draws.append((-coeff, ((i_f, 1.0), (i_t, -1.0))))
+                    if low_rank is None:
+                        rows.extend((i_f, i_t))
+                        cols.extend((i_v, i_v))
+                        vals.extend((-coeff, coeff))
+                if low_rank is not None:
+                    low_rank.append((draws, [(1.0, ((i_v, 1.0),))]))
             case _:
                 raise NotImplementedError(f"Unsupported node type {element}")
 
@@ -2378,13 +2750,29 @@ def _lumped_heat_sources(networks, node_indexer, v, layer_index_of, pl_map):
                 i_v = extra.get(e)
                 if i_v is None:
                     continue
-                i_out = float(v[i_v])
+                # The element's own part of the output current (a
+                # multi-phase stage's other phases are switch legs).
+                i_out = float(v[i_v]) * e.share
                 draw = e.gain if e.input_gain is None else e.input_gain
                 p_out = (_v(e.v_p) - _v(e.v_n)) * i_out
                 p_in = (_v(e.s_f) - _v(e.s_t)) * draw * i_out
-                _spread(net.connections, abs(p_in - p_out))
+                # A multi-phase stage's phases share the current equally, so
+                # the whole stage loses 1/share times the element's own loss;
+                # its connections include every phase's pads.
+                _spread(net.connections, abs(p_in - p_out) / e.share)
     return (np.asarray(out_l, dtype=np.int64), np.asarray(out_x),
             np.asarray(out_y), np.asarray(out_w))
+
+
+def _sense_term(low_rank: list, i_v: int, i_p: int, i_n: int,
+                c_p: int, c_n: int) -> None:
+    """Record a remote-sensed constraint row as a rank-one term: the row of
+    ``i_v`` reads ``V(c_p) - V(c_n)`` where the symmetric stamp reads
+    ``V(i_p) - V(i_n)``."""
+    if (c_p, c_n) != (i_p, i_n):
+        low_rank.append(([(1.0, ((i_v, 1.0),))],
+                         [(1.0, ((c_p, 1.0), (c_n, -1.0),
+                                 (i_p, -1.0), (i_n, 1.0)))]))
 
 
 def _sense_rows(node_indexer, i_p: int, i_n: int, sense_p, sense_n
@@ -2449,8 +2837,8 @@ def process_mesh_laplace_operators(
     Batched: all meshes' retained triangle-soup arrays are concatenated into
     one global vertex array and one global triangle array (each mesh's
     triangles offset into its ``vindex`` global-index range), then the whole
-    board's half-cotangent weights are computed in ONE vectorised
-    :func:`_half_cotangent` pass. This replaces the previous per-mesh
+    board's half-cotangent weights are computed in one batch by
+    :func:`_laplace_weights`. This replaces the previous per-mesh
     ``ThreadPoolExecutor.map(laplace_operator, meshes)`` - on a board with tens
     of thousands of small meshes the per-mesh Python overhead (task dispatch, a
     ``scipy.coo_matrix`` object built and torn down per mesh, GIL-bound small
@@ -2480,24 +2868,107 @@ def process_mesh_laplace_operators(
     per-triangle path accumulates the diagonal from the already-scaled
     off-diagonals.
     """
+    inputs = _laplace_inputs(meshes, conductances, vindex)
+    assemble = getattr(_native, "dc_laplacian", None)
+    if assemble is not None and tri_conductance is None and len(inputs[1]):
+        triples = assemble(*inputs, _MAX_HALF_COT)
+        if triples is not NotImplemented:
+            return triples
+    geom = _unscaled_laplace(*inputs)
+    del inputs
+    rows, cols = _laplace_indices(geom)
+    return rows, cols, _laplace_values(geom, tri_conductance)
+
+
+@dataclass
+class _LaplaceGeometry:
+    """The conductance-independent half of the board Laplacian: what
+    :func:`process_mesh_laplace_operators` works out from the triangles alone.
+
+    Split out so the electro-thermal loop, which re-assembles the same board
+    with a new per-triangle conductance on every iteration, computes the
+    cotangent weights and entry positions once (:func:`_laplace_indices`) and
+    per iteration only rescales them (:func:`_laplace_values`)."""
+    n_total: int
+    idx_dtype: type
+    # Off-diagonal entries, six per triangle in the blocks
+    # [w12, w12, w20, w20, w01, w01]: positions and UNSCALED half-cotangent
+    # weights. None when the board has no triangles.
+    rows_off: np.ndarray | None
+    cols_off: np.ndarray | None
+    w_off: np.ndarray | None
+    # Each triangle's mesh (layer) conductance, for the scalar path.
+    tri_cond: np.ndarray | None
+    # Each vertex's mesh conductance.
+    vert_cond: np.ndarray
+    # Vertices in no triangle, pinned to keep the matrix non-singular.
+    orphans: np.ndarray
+
+
+def _laplace_weights(xys: np.ndarray, tris: np.ndarray) -> np.ndarray:
+    """Half-cotangents in COO order. Bound the temporary arrays on large pours."""
+    cotangents = getattr(_native, "cotangents", None)
+    if cotangents is not None:
+        weights = cotangents(xys, tris, _MAX_HALF_COT)
+        if weights is not NotImplemented:
+            return weights
+
+    n = len(tris)
+    weights = np.empty((6, n), dtype=DTYPE)
+    block = 1 << 15
+    for start in range(0, n, block):
+        sl = slice(start, start + block)
+        p0, p1, p2 = (xys[v] for v in tris[sl].T)
+        weights[0:2, sl] = _half_cotangent(p1 - p0, p2 - p0)  # edge (v1, v2)
+        weights[2:4, sl] = _half_cotangent(p2 - p1, p0 - p1)  # edge (v2, v0)
+        weights[4:6, sl] = _half_cotangent(p0 - p2, p1 - p2)  # edge (v0, v1)
+    return weights.ravel()
+
+
+def _laplace_geometry(
+    assembly: "_MeshAssembly",
+    xy: np.ndarray,
+    triangles: np.ndarray,
+    tri_cond: np.ndarray,
+    mesh_cond: np.ndarray,
+) -> _LaplaceGeometry:
+    """Use the exact positions already assigned to the ambient Laplacian.
+
+    Both assemblers emit six directed edge blocks, the vertex diagonal,
+    then one extra entry per orphan. Only the unscaled weights are new.
+    The ambient matrix cannot recover them by division without rounding.
+    """
+    n_off = 6 * len(triangles)
+    n = len(xy)
+    rows = assembly.mesh_rows
+    return _LaplaceGeometry(
+        n_total=n, idx_dtype=rows.dtype.type, rows_off=rows[:n_off],
+        cols_off=assembly.mesh_cols[:n_off], w_off=_laplace_weights(xy, triangles),
+        tri_cond=tri_cond,
+        vert_cond=np.repeat(mesh_cond, np.diff(assembly.vindex.mesh_vertex_offsets)),
+        orphans=rows[n_off + n:],
+    )
+
+
+def _laplace_inputs(
+    meshes: list[mesh.Mesh],
+    conductances: list[float],
+    vindex: VertexIndexer,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Gather global vertices, triangles, conductances and orphan indices."""
     # int32 indices halve the transient COO row/col memory (there are 6·T of
     # them). Safe because a FEM matrix never has anywhere near 2³¹ rows; the
     # index dtype doesn't affect the assembled matrix, so this is bit-identical.
     idx_dtype = (np.int32 if len(vindex.mesh_vertex_offsets)
                  and int(vindex.mesh_vertex_offsets[-1]) <= _MATRIX_INDEX_MAX
                  else np.int64)
-    if not meshes:
-        return (np.empty(0, dtype=idx_dtype),
-                np.empty(0, dtype=idx_dtype),
-                np.empty(0, dtype=DTYPE))
-
     # vindex assigns global vertex indices in mesh-iteration order, so mesh m
     # owns [offsets[m], offsets[m+1]). Gather each mesh's (xys, tris), offset
     # its triangles into the global index range, and tag every triangle /
     # vertex with its mesh's conductance. Gathering is cheap (no compute); the
     # heavy cotangent math happens once, below.
     offsets = vindex.mesh_vertex_offsets
-    n_total = int(offsets[-1])
+    n_total = int(offsets[-1]) if meshes else 0
     xys_list: list[np.ndarray] = []
     tris_list: list[np.ndarray] = []
     tri_cond_list: list[np.ndarray] = []
@@ -2513,97 +2984,155 @@ def process_mesh_laplace_operators(
             tris_list.append(tris + base)  # local → global vertex indices
             tri_cond_list.append(np.full(tris.shape[0], cond, dtype=DTYPE))
 
-    per_triangle = tri_conductance is not None
-
     xys_all = (np.concatenate(xys_list, axis=0) if xys_list
                else np.empty((0, 2), dtype=DTYPE))
 
-    row_chunks: list[np.ndarray] = []
-    col_chunks: list[np.ndarray] = []
-    val_chunks: list[np.ndarray] = []
+    if not tris_list:
+        return (xys_all, np.empty((0, 3), dtype=idx_dtype), np.empty(0, dtype=DTYPE),
+                vert_cond, np.arange(n_total, dtype=idx_dtype))
+    tris_all = np.concatenate(tris_list, axis=0).astype(idx_dtype, copy=False)
+    used = np.zeros(n_total, dtype=bool)
+    used[tris_all.ravel()] = True
+    return (xys_all, tris_all, np.concatenate(tri_cond_list), vert_cond,
+            np.flatnonzero(~used).astype(idx_dtype))
 
-    if tris_list:
-        tris_all = np.concatenate(tris_list, axis=0).astype(idx_dtype, copy=False)
-        if per_triangle:
-            tri_cond = np.asarray(tri_conductance, dtype=DTYPE)
-            if tri_cond.shape[0] != tris_all.shape[0]:
-                raise ValueError(
-                    f"tri_conductance has {tri_cond.shape[0]} entries but the "
-                    f"board has {tris_all.shape[0]} triangles"
-                )
-        else:
-            tri_cond = np.concatenate(tri_cond_list)
-        v0 = tris_all[:, 0]
-        v1 = tris_all[:, 1]
-        v2 = tris_all[:, 2]
-        p0 = xys_all[v0]
-        p1 = xys_all[v1]
-        p2 = xys_all[v2]
 
-        w12 = _half_cotangent(p1 - p0, p2 - p0)  # apex 0 ↔ edge (v1, v2)
-        w20 = _half_cotangent(p2 - p1, p0 - p1)  # apex 1 ↔ edge (v2, v0)
-        w01 = _half_cotangent(p0 - p2, p1 - p2)  # apex 2 ↔ edge (v0, v1)
-
+def _unscaled_laplace(xys_all, tris_all, tri_cond, vert_cond, orphans) -> _LaplaceGeometry:
+    rows_off = cols_off = w_off = None
+    if len(tris_all):
+        v0, v1, v2 = tris_all.T
         rows_off = np.concatenate([v1, v2, v2, v0, v0, v1])
         cols_off = np.concatenate([v2, v1, v0, v2, v1, v0])
-        vals_off = np.concatenate([w12, w12, w20, w20, w01, w01])
+        w_off = _laplace_weights(xys_all, tris_all)
+    return _LaplaceGeometry(
+        n_total=len(vert_cond), idx_dtype=tris_all.dtype.type, rows_off=rows_off,
+        cols_off=cols_off, w_off=w_off, tri_cond=tri_cond,
+        vert_cond=vert_cond, orphans=orphans)
 
-        n_tri = tri_cond.shape[0]
-        if per_triangle:
-            # Scale first, then accumulate: with a conductance that varies
-            # triangle-to-triangle the diagonal must be Σ(w_ij·cond_ij) for
-            # the row to sum to zero.
-            for _b in range(6):
-                vals_off[_b * n_tri:(_b + 1) * n_tri] *= tri_cond
-            diag = (-np.bincount(
-                rows_off, weights=vals_off, minlength=n_total,
-            )).astype(DTYPE, copy=False)
-        else:
-            # Diagonal (UNSCALED): L[i, i] = -Σ outgoing weights from i. Done
-            # before conductance scaling so a vertex's diagonal is
-            # (Σ weights)·cond, matching the per-mesh path exactly rather than
-            # Σ(weight·cond). bincount is the vectorised weighted scatter-add
-            # (far faster than np.add.at's unbuffered element-by-element
-            # loop); minlength keeps orphan vertices in range.
-            diag = (-np.bincount(
-                rows_off, weights=vals_off, minlength=n_total,
-            )).astype(DTYPE, copy=False)
 
-            # Scale: each off-diagonal entry by its triangle's conductance (the
-            # 6 edge sub-blocks all index the same triangle set), each diagonal
-            # by its vertex's conductance. Scale the 6 T-sized blocks in place
-            # rather than building `np.concatenate([tri_cond] * 6)` - that
-            # temporary is 6·T entries (~200 MB on a multi-million-triangle
-            # board).
-            for _b in range(6):
-                vals_off[_b * n_tri:(_b + 1) * n_tri] *= tri_cond
-            diag = diag * vert_cond
-
-        diag_idx = np.arange(n_total, dtype=idx_dtype)
-        row_chunks += [rows_off, diag_idx]
-        col_chunks += [cols_off, diag_idx]
-        val_chunks += [vals_off, diag]
-
-        used = np.zeros(n_total, dtype=bool)
-        used[tris_all.ravel()] = True
-    else:
-        used = np.zeros(n_total, dtype=bool)
-
-    # Pin orphan vertices (in no triangle) to keep the matrix non-singular -
-    # value 1.0·conductance, matching the per-mesh path.
-    orphans = np.where(~used)[0].astype(idx_dtype)
-    if orphans.size > 0:
-        row_chunks.append(orphans)
-        col_chunks.append(orphans)
-        val_chunks.append(vert_cond[orphans])
-
+def _laplace_indices(geom: _LaplaceGeometry) -> tuple[np.ndarray, np.ndarray]:
+    """The ``(rows, cols)`` of the Laplacian triple: the six off-diagonal
+    blocks, then every vertex's diagonal, then the pinned orphans - the
+    order :func:`_laplace_values` returns their values in."""
+    row_chunks: list[np.ndarray] = []
+    col_chunks: list[np.ndarray] = []
+    if geom.w_off is not None:
+        diag_idx = np.arange(geom.n_total, dtype=geom.idx_dtype)
+        row_chunks += [geom.rows_off, diag_idx]
+        col_chunks += [geom.cols_off, diag_idx]
+    if geom.orphans.size > 0:
+        row_chunks.append(geom.orphans)
+        col_chunks.append(geom.orphans)
     if row_chunks:
-        return (np.concatenate(row_chunks),
-                np.concatenate(col_chunks),
-                np.concatenate(val_chunks))
-    return (np.empty(0, dtype=idx_dtype),
-            np.empty(0, dtype=idx_dtype),
-            np.empty(0, dtype=DTYPE))
+        return np.concatenate(row_chunks), np.concatenate(col_chunks)
+    return (np.empty(0, dtype=geom.idx_dtype),
+            np.empty(0, dtype=geom.idx_dtype))
+
+
+def _laplace_values(
+    geom: _LaplaceGeometry,
+    tri_conductance: np.ndarray | None = None,
+) -> np.ndarray:
+    """The Laplacian triple's values for :func:`_laplace_indices`' positions,
+    with each mesh's own conductance or, given ``tri_conductance``, one per
+    global triangle. ``geom`` is left unchanged, so it can be reused."""
+    if geom.w_off is None:
+        return geom.vert_cond[geom.orphans]
+    n_off = geom.w_off.size
+    n_tri = n_off // 6
+    tri_cond = geom.tri_cond if tri_conductance is None else np.asarray(tri_conductance, dtype=DTYPE)
+    if tri_cond.shape[0] != n_tri:
+        raise ValueError(
+            f"tri_conductance has {tri_cond.shape[0]} entries but the "
+            f"board has {n_tri} triangles"
+        )
+
+    # Write directly into the final COO values. Avoid copying six weights per
+    # triangle twice and keep the unscaled geometry reusable by the thermal loop.
+    vals = np.empty(n_off + geom.n_total + geom.orphans.size, dtype=DTYPE)
+    off = vals[:n_off]
+    diag = vals[n_off:n_off + geom.n_total]
+    np.multiply(geom.w_off.reshape(6, n_tri), tri_cond, out=off.reshape(6, n_tri))
+    # A constant sheet conductance scales the diagonal *after* summation.
+    # Variable conductances need the sum of the already scaled weights.
+    weights = geom.w_off if tri_conductance is None else off
+    np.negative(np.bincount(geom.rows_off, weights=weights, minlength=geom.n_total), out=diag)
+    if tri_conductance is None:
+        diag *= geom.vert_cond
+    if geom.orphans.size:
+        vals[n_off + geom.n_total:] = geom.vert_cond[geom.orphans]
+    return vals
+
+
+class _CscRefill:
+    """Assembles CSC matrices from COO triples whose positions never change.
+
+    ``coo_matrix(...).tocsc()`` sorts every entry and sums the duplicates on
+    each call. The electro-thermal loop re-assembles the same positions with
+    new values every iteration, so here the sort happens once: each entry's
+    slot in the CSC ``data`` array is recorded, and :meth:`matrix` is one
+    ``bincount``. Duplicates are summed in input order, which can differ from
+    SciPy's order in the last bit where several entries share a position (a
+    contracted pad's diagonal). Every matrix shares one sparsity pattern, so
+    the symmetric PARDISO cache refactorises it numerically only."""
+
+    def __init__(self, rows: np.ndarray, cols: np.ndarray, n: int, template=None):
+        slots = getattr(_native, "thermal_slots", None)
+        if (template is not None and template.shape == (n, n) and slots is not None
+                and isinstance(template, scipy.sparse.csc_matrix)):
+            result = slots(rows, cols, template.indices, template.indptr)
+            if result is not NotImplemented:
+                self._slot = result
+                self._n = int(n)
+                self._nnz = int(template.nnz)
+                self.indices = template.indices.copy()
+                self.indptr = template.indptr.copy()
+                return
+        # Column-major keys: sorted, they are the CSC order.
+        key = cols.astype(np.int64) * n + rows.astype(np.int64)
+        order = np.argsort(key, kind="stable")
+        key = key[order]
+        new = np.empty(key.size, dtype=bool)
+        if key.size:
+            new[0] = True
+            np.not_equal(key[1:], key[:-1], out=new[1:])
+        uniq = key[new]
+        del key
+        self._n = int(n)
+        self._nnz = int(uniq.size)
+        idx_dtype = (np.int32 if max(self._n, self._nnz, rows.size)
+                     <= _MATRIX_INDEX_MAX else np.int64)
+        self._slot = np.empty(order.size, dtype=idx_dtype)
+        self._slot[order] = np.cumsum(new) - 1
+        del order, new
+        self.indices = (uniq % n).astype(idx_dtype)
+        self.indptr = np.zeros(self._n + 1, dtype=idx_dtype)
+        np.cumsum(np.bincount(uniq // n, minlength=self._n),
+                  out=self.indptr[1:])
+
+    def matrix(self, vals: np.ndarray) -> "scipy.sparse.csc_matrix":
+        """The CSC matrix with ``vals`` (one per input entry) in place."""
+        return self._wrap(np.bincount(self._slot, weights=vals, minlength=self._nnz))
+
+    def thermal_matrix(self, geom: _LaplaceGeometry, sigma: np.ndarray,
+                       net_vals: np.ndarray) -> "scipy.sparse.csc_matrix":
+        """Scatter scaled weights without materializing full COO values."""
+        refill = getattr(_native, "thermal_refill", None)
+        if refill is not None and geom.w_off is not None:
+            data = refill(self._slot, geom.rows_off, geom.w_off, sigma,
+                          geom.vert_cond[geom.orphans], net_vals, int(geom.n_total), self._nnz)
+            if data is not NotImplemented:
+                return self._wrap(data)
+        return self.matrix(np.concatenate([
+            _laplace_values(geom, tri_conductance=sigma), net_vals]))
+
+    def _wrap(self, data: np.ndarray) -> "scipy.sparse.csc_matrix":
+        m = scipy.sparse.csc_matrix(
+            (data, self.indices, self.indptr), shape=(self._n, self._n))
+        # Sorted and duplicate-free by construction; saves SciPy a scan.
+        m.has_sorted_indices = True
+        m.has_canonical_format = True
+        return m
 
 
 def global_triangle_arrays(
@@ -2650,17 +3179,21 @@ def triangle_power_density(
 ) -> np.ndarray:
     """Areal power density (W/mm²) per global triangle: ``σ_sheet·|∇V|²``.
 
-    The P1 gradient of a linear triangle is constant over the element and
-    has the closed form used by :func:`compute_power_density`; this is the
-    same expression evaluated for the whole board in one vectorised pass,
-    so the electro-thermal loop never materialises per-mesh TwoForms just
-    to decide whether it has converged.
+    The electrothermal loop evaluates the whole board in one pass. Keep
+    the original three-product gradient here and in native thermal_power
+    to preserve the heat updates. Only the final reported fields use
+    voltage differences (see :func:`compute_power_density`).
 
     Degenerate (zero-area) triangles yield 0 rather than a division blow-up,
     matching :func:`compute_power_density`.
     """
     if tris_all.shape[0] == 0:
         return np.empty(0, dtype=DTYPE)
+    kernel = getattr(_native, "thermal_power", None)
+    if (kernel is not None and isinstance(tri_cond, np.ndarray) and isinstance(v, np.ndarray)):
+        result = kernel(xys_all, tris_all, v, tri_cond)
+        if result is not NotImplemented:
+            return result
     p0 = xys_all[tris_all[:, 0]]
     p1 = xys_all[tris_all[:, 1]]
     p2 = xys_all[tris_all[:, 2]]
@@ -2668,8 +3201,6 @@ def triangle_power_density(
     f1 = v[tris_all[:, 1]]
     f2 = v[tris_all[:, 2]]
 
-    # Identical closed form to :func:`compute_power_density` so the two never
-    # disagree on the same triangle.
     y23 = p1[:, 1] - p2[:, 1]
     x32 = p2[:, 0] - p1[:, 0]
     y31 = p2[:, 1] - p0[:, 1]
@@ -2696,7 +3227,7 @@ def produce_layer_solutions(layers: list[problem.Layer],
                             disconnected_meshes_by_layer: list[list[mesh.Mesh]],
                             tri_temperature_rise: np.ndarray | None = None,
                             tri_conductance: np.ndarray | None = None,
-                            adjoints: dict[str, tuple[np.ndarray, np.ndarray]]
+                            adjoints: dict[str, tuple[list[np.ndarray | None], np.ndarray]]
                             | None = None,
                             ) -> list[LayerSolution]:
     """Pack the flat solution vector ``v`` back into per-layer LayerSolution
@@ -2716,8 +3247,10 @@ def produce_layer_solutions(layers: list[problem.Layer],
     viewer can render it exactly like the power density it parallels.
     ``tri_conductance`` (same order) is sliced the same way into
     ``LayerSolution.tri_conductances``, and each ``adjoints`` entry - a
-    (float32 per-vertex delta in global vertex order, float64 per-mesh
-    offset) pair - into ``LayerSolution.adjoints`` / ``adjoint_offsets``.
+    (per-mesh float32 deltas in global mesh order, ``None`` for a flat mesh;
+    float64 per-mesh offsets) pair, see :func:`_split_adjoint` - into
+    ``LayerSolution.adjoints`` / ``adjoint_offsets``. Loads that share a
+    field share its arrays here too.
     """
     # Bucket mesh indices by layer once - replaces the O(L × M) inner
     # filter ``if mesh_index_to_layer_index[mesh_i] != layer_i``.
@@ -2752,7 +3285,7 @@ def produce_layer_solutions(layers: list[problem.Layer],
         layer_power_densities: list[mesh.TwoForm] = []
         layer_temperature_rises: list[mesh.TwoForm] = []
         layer_tri_conductances: list[np.ndarray] = []
-        layer_adjoints: dict[str, list[np.ndarray]] = {
+        layer_adjoints: dict[str, list[np.ndarray | None]] = {
             key: [] for key in (adjoints or {})
         }
         layer_adjoint_offsets: dict[str, list[float]] = {
@@ -2789,15 +3322,15 @@ def produce_layer_solutions(layers: list[problem.Layer],
                     np.asarray(tri_conductance[span[0]:span[1]], dtype=DTYPE)
                     if span is not None else np.zeros(0, dtype=DTYPE))
 
-            for key, (delta, means) in (adjoints or {}).items():
-                layer_adjoints[key].append(delta[base:base + n_v].copy())
+            for key, (per_mesh, means) in (adjoints or {}).items():
+                layer_adjoints[key].append(per_mesh[mesh_i])
                 layer_adjoint_offsets[key].append(float(means[mesh_i]))
 
         layer_solutions.append(LayerSolution(
             meshes=layer_meshes,
             potentials=layer_values,
             power_densities=layer_power_densities,
-            disconnected_meshes=disconnected_meshes_by_layer[layer_i],
+            disconnected_meshes=list(disconnected_meshes_by_layer[layer_i]),
             temperature_rises=layer_temperature_rises,
             tri_conductances=layer_tri_conductances,
             adjoints=layer_adjoints,
@@ -2826,6 +3359,8 @@ def network_has_a_dead_terminal(network: problem.Network,
     if layer_to_index is None:
         layer_to_index = {id(layer): i for i, layer in enumerate(prob.layers)}
     for conn in network.connections:
+        if conn.layer is None:
+            continue  # unattached, as in ConnectivityGraph.create_from_problem
         layer_i = layer_to_index[id(conn.layer)]
 
         if conn_geoms is not None:
@@ -3009,35 +3544,15 @@ def compute_triangle_gradient(vertices: list[mesh.Vertex],
     """
     if len(vertices) != 3 or len(values) != 3:
         raise ValueError("Vertices and values must be of length 3 for a triangle")
-    # Ugh. This is all veeeeery adhoc.
-    # The magical keywords here are
-    # * Finite Element Exterior Calculus
-    # * Whitney Forms
-    # * Nedelec elements
-    # So, ultimately, this should all be implemented in mesh.py and we would just
-    # like take the exterior derivative and have the interpolant etc.
-    # However, for now, I want to get a simple solution and get the more
-    # complicated stuff going later.
-    v1, v2, v3 = vertices
-    x1, y1 = v1.p.x, v1.p.y
-    x2, y2 = v2.p.x, v2.p.y
-    x3, y3 = v3.p.x, v3.p.y
-    f1, f2, f3 = values
-
-    def interpolate(x, y) -> float:
-        # Barycentric coordinates
-        D = (y2 - y3) * (x1 - x3) + (x3 - x2) * (y1 - y3)
-        l1 = ((y2 - y3) * (x - x3) + (x3 - x2) * (y - y3)) / D
-        l2 = ((y3 - y1) * (x - x3) + (x1 - x3) * (y - y3)) / D
-        l3 = 1 - l1 - l2
-        return l1 * f1 + l2 * f2 + l3 * f3
-
-    # Since this is a linear interpolation, the gradient is just equal to the
-    # difference quotient
-    partial_x = interpolate(x1 + 1, y1) - f1
-    partial_y = interpolate(x1, y1 + 1) - f1
-    # TODO: mesh.Vector is semantically not quite the right type here
-    return mesh.Vector(partial_x, partial_y)
+    a, b, c = (vertex.p for vertex in vertices)
+    ax, ay = a.x - c.x, a.y - c.y
+    bx, by = b.x - c.x, b.y - c.y
+    det = ax * by - bx * ay
+    if det == 0:
+        return mesh.Vector(0.0, 0.0)
+    da, db = values[0] - values[2], values[1] - values[2]
+    inv = 1.0 / det
+    return mesh.Vector((by * da - ay * db) * inv, (ax * db - bx * da) * inv)
 
 
 def compute_power_density(voltage: mesh.ZeroForm, conductivity: float) -> mesh.TwoForm:
@@ -3102,25 +3617,18 @@ def _power_density_block(x, y, tris, vals, conductivity, out) -> None:
     i0 = tris[:, 0]
     i1 = tris[:, 1]
     i2 = tris[:, 2]
-    x0, x1, x2 = x[i0], x[i1], x[i2]
-    y0, y1, y2 = y[i0], y[i1], y[i2]
-    f0, f1, f2 = vals[i0], vals[i1], vals[i2]
-    # Barycentric gradient: signed double-area D = (y2−y3)(x1−x3) + (x3−x2)(y1−y3)
-    y23 = y1 - y2
-    x32 = x2 - x1
-    y31 = y2 - y0
-    x13 = x0 - x2
-    y12 = y0 - y1
-    x21 = x1 - x0
-    D = y23 * x13 + x32 * (y0 - y2)
-    # Linear-element gradient - closed form from the affine map:
-    #   ∂V/∂x = (y23·f0 + y31·f1 + y12·f2) / D
-    #   ∂V/∂y = (x32·f0 + x13·f1 + x21·f2) / D
+    # Solve the two edge equations relative to the third vertex. Subtract
+    # voltages before multiplying so even tiny equipotential faces give zero.
+    x2, y2, f2 = x[i2], y[i2], vals[i2]
+    ax, ay = x[i0] - x2, y[i0] - y2
+    bx, by = x[i1] - x2, y[i1] - y2
+    da, db = vals[i0] - f2, vals[i1] - f2
+    D = ax * by - bx * ay
     nz = D != 0
     invD = np.zeros_like(D)
     np.divide(1.0, D, out=invD, where=nz)
-    Ex = (y23 * f0 + y31 * f1 + y12 * f2) * invD
-    Ey = (x32 * f0 + x13 * f1 + x21 * f2) * invD
+    Ex = (by * da - ay * db) * invD
+    Ey = (ax * db - bx * da) * invD
     # p = J · E = σ |E|².
     np.multiply(conductivity, Ex * Ex + Ey * Ey, out=out)
     # On degenerate triangles (D == 0) ∇V is undefined - p = 0 there (the
@@ -3134,12 +3642,15 @@ def _power_density_kernel(
 ) -> np.ndarray:
     """Areal power density σ·|∇V|² (W/mm²) of every triangle of one mesh.
 
-    The arithmetic is the one :func:`triangle_power_density` documents,
-    evaluated without its boolean-mask gathers (a degenerate triangle is
-    zeroed afterwards instead of being masked out of every term) and in
-    blocks, which large meshes spread over threads. Each triangle's value is
-    computed by the same operations in the same order either way, so the
-    result does not depend on the blocking."""
+    The reported gradient uses voltage differences in both the native and
+    blocked NumPy paths. Thermal feedback uses :func:`triangle_power_density`.
+    """
+    # Older extensions only expose power_density, which used absolute voltages.
+    power_density = getattr(_native, "field_power_density", None)
+    if power_density is not None:
+        out = power_density(xys, tris, vals, conductivity)
+        if out is not NotImplemented:
+            return out
     n_tri = tris.shape[0]
     out = np.empty(n_tri, dtype=DTYPE)
     x = np.ascontiguousarray(xys[:, 0])
@@ -3210,51 +3721,100 @@ _sym_fingerprint: str | None = None
 # factorised.
 _sym_M: "scipy.sparse.csr_matrix | None" = None
 _sym_solver_lock = threading.Lock()
+# At most one native factorisation stays cached, of either type. Unsymmetric
+# solves take exclusive ownership while working. A cache clear during that
+# time must prevent the old solver from being put back.
+_unsym_cache: "_HeldUnsymFactor | None" = None
+_pardiso_generation = 0
+_UNSYM_SMALL_BYTES = 1 << 30
+_UNSYM_CACHE_BYTES = 2 << 30
+# A load's adjoint depends on its terminals and matrix. Per-rail fields
+# also depend on the relative currents. Retain one verified batch and never a
+# multi-batch or very large solve. Keep the exact fields that feed the
+# solution object, never a writable reference exposed by a previous result.
+_ADJOINT_SMALL_BYTES = 64 << 20
+_ADJOINT_CACHE_BYTES = 128 << 20
+_AdjointRhs = tuple[tuple[int, float], ...]
+_AdjointField = tuple[list[np.ndarray | None], np.ndarray]
+_AdjointFields = tuple[_AdjointField, ...]
+# Allow for the array object and its list slot even when a mesh is trimmed.
+_ADJOINT_MESH_OVERHEAD = 128
+_adjoint_cache: tuple[tuple, _AdjointFields] | None = None
 
 
-# Number of strided value/index samples the matrix fingerprint hashes instead
-# of the whole (~0.5 GB at 40M nnz) data + indices buffers. See _csr_fingerprint.
-_FINGERPRINT_SAMPLE: int = 1 << 16
+class _MatrixStorage(bytes):
+    """Immutable compact backing for one private DC matrix buffer.
+
+    Both factorisation and sensitivity lookup need the entire matrix key.
+    A read-only *view* alone would not be enough to reuse a digest, since
+    another view could still change its underlying storage.
+    """
+
+    @cached_property
+    def digest(self) -> bytes:
+        return hashlib.sha256(self).digest()
 
 
-def _csr_fingerprint(m: "scipy.sparse.csr_matrix") -> str:
-    """Fast content fingerprint of a CSR matrix, used solely to decide whether
-    the cached PARDISO factorisation still matches this matrix.
+def _csr_fingerprint(m: "scipy.sparse.csr_matrix | scipy.sparse.csc_matrix") -> str:
+    """Key a CSR or CSC factorisation on every entry of the actual matrix.
 
-    The previous implementation ran three full SHA-1 passes over indptr +
-    indices + data - ~0.3-0.6 s per solve at 40M nnz, paid even on cache-miss
-    solves. This hashes the shape, nnz, the full ``indptr`` (cheap: N+1 entries)
-    and a strided sample of ``indices`` / ``data`` instead. A value-only
-    re-solve produces a bit-identical matrix (guaranteed hit); a genuine change
-    almost always alters the structure sampled here. In the rare event a change
-    slips past the sample, the reused factorisation yields a large residual that
-    :func:`_solve_robust`'s residual check rejects (it then re-factorises), so
-    trading full cryptographic strength for speed is safe here."""
-    def _sample(a: np.ndarray) -> np.ndarray:
-        a = np.ascontiguousarray(a)
-        if a.size <= _FINGERPRINT_SAMPLE:
-            return a
-        return np.ascontiguousarray(a[:: a.size // _FINGERPRINT_SAMPLE])
-
-    h = hashlib.blake2b(digest_size=16)
+    A strided sample can miss a single changed resistor. A small residual for
+    one right-hand side then says nothing about the next load's adjoint.
+    Hash contiguous buffers in place, without building a second matrix.
+    """
+    h = hashlib.sha256()
+    h.update(m.format.encode("ascii"))
     h.update(np.asarray((*m.shape, m.nnz), dtype=np.int64).tobytes())
-    h.update(np.ascontiguousarray(m.indptr))
-    h.update(_sample(m.indices))
-    h.update(_sample(m.data))
+    for buf in (m.indptr, m.indices, m.data):
+        h.update(buf.dtype.str.encode("ascii"))
+        storage = buf.base
+        if (isinstance(storage, _MatrixStorage) and buf.flags.c_contiguous
+                and buf.nbytes == len(storage)):
+            h.update(storage.digest)
+        else:
+            h.update(hashlib.sha256(np.ascontiguousarray(buf)).digest())
     return h.hexdigest()
 
 
+def _drop_gpu_cache(*, force: bool = False) -> None:
+    # Do not import anything CUDA-related for the default CPU solver.
+    gpu = sys.modules.get("fypa._cudss")
+    if gpu is not None:
+        try:
+            gpu.close(force=force)
+        except Exception as exc:
+            log.warning("Could not release optional CUDA resources (%s)", exc)
+
+
 def free_pardiso_cache() -> None:
-    """Release the cached symmetric factorisation and its solver.
+    """Release the cached factorisation, solver and adjoints, and the board
+    thermal model kept between electro-thermal solves.
 
     Bounds resident memory (a large factorisation can be gigabytes) and, called
     on solve-cancel, guarantees a solve that was hard-killed mid-factorisation
     can't leave an inconsistent factorisation for the next solve to reuse. The
     next solve simply re-factorises from scratch."""
-    global _sym_solver, _sym_fingerprint, _sym_M
+    _drop_gpu_cache()
+    _free_cpu_factors()
+    _low_rank_failed.clear()
+    # Not imported for a solve that never ran the board thermal model.
+    board_model = sys.modules.get("pdnsolver.thermal")
+    if board_model is not None:
+        board_model.free_board_cache()
+
+
+def _free_cpu_factors():
+    global _sym_solver, _sym_fingerprint, _sym_M, _adjoint_cache
+    global _unsym_cache, _pardiso_generation, _low_rank_cache
     with _sym_solver_lock:
+        _pardiso_generation += 1
+        _adjoint_cache = None
+        _low_rank_cache = None
+        unsym, _unsym_cache = _unsym_cache, None
         solver, _sym_solver, _sym_fingerprint, _sym_M = (
             _sym_solver, None, None, None)
+    if unsym is not None:
+        unsym.free()
     if solver is not None:
         try:
             solver.free_memory(everything=True)
@@ -3263,25 +3823,23 @@ def free_pardiso_cache() -> None:
 
 
 # --- Cached mesh + Laplacian assembly ---------------------------------------
-# Meshing and the per-mesh cotangent-Laplacian assembly are the dominant solve
-# cost (tens of seconds on a large board) and are a pure function of the board
-# geometry, per-layer conductance, connection seed geometry, and the mesher
-# config - never of source/sink magnitudes. The GUI editor loop re-solves the
-# same board with only current/voltage values changed (an RHS-only edit), so
-# caching these outputs lets that re-solve skip re-meshing and re-assembling
-# the Laplacian; only the RHS and the fast solve phase remain (the latter also
-# reuses the cached PARDISO factorisation, keyed on the unchanged matrix).
+# A current edit can reuse both the mesh and its Laplacian. Temperature
+# or copper thickness can change the sheet conductances without moving
+# any boundaries or terminals. Then reuse only the geometry and rebuild
+# the numeric entries from the original triangles.
 #
-# Everything downstream of the mesh/Laplacian - vertex→matrix indexing carries
-# over with the meshes, but node indexing, network stamping, and the matrix
-# build - is ALWAYS redone fresh. NodeID is ``eq=False`` (identity equality)
-# and a Network's node order comes from a ``set``, so node index assignment is
-# non-deterministic across Problem rebuilds; nothing that depends on it is ever
-# reused. Only the geometry-derived meshes and their Laplacian triples (whose
-# indices are the deterministic mesh-vertex range [0, n_vertices)) are cached.
+# Always bind the current circuit to its vertices and compute its stamps
+# and RHS. Reusing the final sparse matrix requires a separate check of
+# every stamp and the vertex remap, below.
+@dataclass(frozen=True)
+class _MeshKey:
+    topology: bytes
+    conductances: bytes
+
+
 @dataclass
 class _MeshAssembly:
-    fingerprint: str
+    fingerprint: _MeshKey
     meshes: list
     mesh_index_to_layer_index: list
     disconnected_meshes_by_layer: list
@@ -3296,10 +3854,54 @@ class _MeshAssembly:
     # every vertex on every layer (1-3 s on a multi-million-vertex board).
     layer_to_kdtree: "dict[int, scipy.spatial.KDTree]"
     layer_to_globals: "dict[int, np.ndarray]"
+    live_network_indices: tuple[int, ...]
+    pad_members: dict = field(default_factory=dict)
+    dc_matrix: tuple[tuple, scipy.sparse.csc_matrix] | None = None
+    attachments: _Attachments | None = None
 
 
 _mesh_assembly_cache: "_MeshAssembly | None" = None
 _mesh_assembly_lock = threading.Lock()
+
+
+def _lookup_mesh_assembly(fingerprint: _MeshKey) -> _MeshAssembly | None:
+    """Return a compatible mesh. Check the full key before using its values."""
+    global _mesh_assembly_cache
+    with _mesh_assembly_lock:
+        previous = _mesh_assembly_cache
+    if previous is not None and previous.fingerprint == fingerprint:
+        return previous  # A warm solve can still use its last low-memory hit.
+
+    # Match the large LU's 8 GiB headroom. Unknown availability reports zero.
+    # Keep the previous board on roomy hosts in case the remesh fails.
+    if _available_memory() >= 8 << 30:
+        if previous is not None and previous.fingerprint.topology == fingerprint.topology:
+            return previous
+        return None
+    with _mesh_assembly_lock:
+        if _mesh_assembly_cache is not previous:
+            return None  # A reset or replacement won the race with the probe.
+        _mesh_assembly_cache = None
+
+    # Drop the old CSC, mesh and trees outside the lock, then use the normal
+    # CPU/GPU cleanup. Factors may remain even after a mesh-only cache clear.
+    del previous
+    free_pardiso_cache()
+    return None
+
+
+def _rebuild_laplacian(previous: _MeshAssembly, layers, fingerprint: _MeshKey) -> _MeshAssembly:
+    """Reassemble in the same order as a new mesh. Never rescale rounded data."""
+    global _mesh_assembly_cache
+    conductances = [layers[i].conductance for i in previous.mesh_index_to_layer_index]
+    rows, cols, values = process_mesh_laplace_operators(
+        previous.meshes, conductances, previous.vindex)
+    current = replace(previous, fingerprint=fingerprint, mesh_rows=rows,
+                      mesh_cols=cols, mesh_vals=values, dc_matrix=None)
+    with _mesh_assembly_lock:
+        if _mesh_assembly_cache is previous:
+            _mesh_assembly_cache = current
+    return current
 
 
 def free_mesh_assembly_cache() -> None:
@@ -3310,9 +3912,10 @@ def free_mesh_assembly_cache() -> None:
     hard-killed mid-meshing can't leave a stale assembly for the next solve to
     reuse. It's pure data, so unlike the PARDISO factorisation there's no
     native resource to release; the next solve simply re-meshes."""
-    global _mesh_assembly_cache
+    global _mesh_assembly_cache, _layer_prefix
     with _mesh_assembly_lock:
         _mesh_assembly_cache = None
+        _layer_prefix = None
 
 
 def force_reset_caches_after_terminate() -> None:
@@ -3336,80 +3939,211 @@ def force_reset_caches_after_terminate() -> None:
 
     Only safe once the worker is confirmed dead - no live thread may be inside a
     solve - which is exactly the post-``terminate()`` cancel path."""
-    global _sym_solver, _sym_fingerprint, _sym_M, _sym_solver_lock
-    global _mesh_assembly_cache, _mesh_assembly_lock
+    global _sym_solver, _sym_fingerprint, _sym_M, _sym_solver_lock, _adjoint_cache
+    global _unsym_cache, _pardiso_generation, _low_rank_cache
+    global _mesh_assembly_cache, _mesh_assembly_lock, _layer_prefix
+    _layer_prefix = None
+    _drop_gpu_cache(force=True)
+    board_model = sys.modules.get("pdnsolver.thermal")
+    if board_model is not None:
+        board_model.forget_board_cache()
+    _pardiso_generation += 1
+    _unsym_cache = None
+    _low_rank_cache = None
+    _low_rank_failed.clear()
     _sym_solver = None
     _sym_fingerprint = None
     _sym_M = None
+    _adjoint_cache = None
     _mesh_assembly_cache = None
     _sym_solver_lock = threading.Lock()
     _mesh_assembly_lock = threading.Lock()
 
 
+# A digest state only, not the layers or their outlines. A warm GUI solve
+# can hold the same immutable Shapely shapes across new Layer instances.
+_layer_prefix: tuple | None = None
+
+
+def _mesh_layer_prefix(layers, mesher_config, mesh_disconnected):
+    """Copy the exact hash state after the layers, before any connections."""
+    global _layer_prefix
+    mode = b"D" if mesh_disconnected else b"C"
+    config = repr(mesher_config).encode("utf-8")
+    key = (mode, config, len(layers))
+    saved = _layer_prefix
+    if saved is not None and saved[0] == key and all(
+            layer.shape is not None and ref() is layer.shape
+            for ref, layer in zip(saved[1], layers, strict=True)):
+        return saved[2].copy()
+
+    h = hashlib.sha1()
+    h.update(mode)
+    h.update(config)
+    h.update(len(layers).to_bytes(8, "little"))
+    for layer in layers:
+        h.update(b"\x00L")
+        h.update(np.float64(shapely.get_precision(layer.shape)).tobytes())
+        h.update(shapely.to_wkb(layer.shape))
+    if len(layers) <= 4096 and len(config) <= 4096:
+        refs = tuple(weakref.ref(layer.shape) for layer in layers)
+        _layer_prefix = key, refs, h.copy()
+    return h
+
+
 def _mesh_assembly_fingerprint(
     prob: "problem.Problem",
     mesher_config,
-    connected_layer_mesh_pairs: "set[tuple[int, int]]",
-) -> str:
-    """Content hash of everything that determines the meshes and their
-    Laplacian: the mesher config, each layer's geometry + conductance, every
+    connected_layer_mesh_pairs: "set[tuple[int, int]] | None" = None,
+    *,
+    mesh_disconnected: bool = False,
+) -> _MeshKey:
+    """Separate the ordered sheet conductances from the mesh inputs.
+    The topology digest covers the mesher config, layer geometry, every
     connection's seed geometry (layer, point, pad region) in the exact order
-    the mesher consumes them (seed order perturbs Triangle's output, so the
-    hash is order-sensitive, not a set), and the set of (layer, geom) pairs
-    that are actually meshed. Source/sink magnitudes and node identity are
-    excluded - they never change the mesh or the Laplacian - so a value-only
-    re-solve hashes identically and reuses the cache.
+    the mesher consumes them, and the grouping and roots of the connectivity
+    graph. Source/sink magnitudes and node identity are excluded.
 
-    ``connected_layer_mesh_pairs`` matters because it selects *which* polygons
-    get meshed at all, and it depends on network connectivity (e.g. whether a
-    network has a source), not just on geometry / connection points. Folding it
-    in means a "swap a VoltageSource for a Resistor" edit - which leaves every
-    connection point untouched but changes the connected set - invalidates the
-    cache instead of silently reusing meshes for the old connectivity.
+    Each network connects all copper polygons touched by its connections.
+    A source makes all of them roots. Network boundaries and source flags
+    plus ordered seed geometry therefore determine both the connected set
+    and the live network indices before doing any point-in-polygon work.
+    Callers with an explicit selection can also hash that selection.
 
-    WKB is exact, so a false hit would need a SHA-1 collision; a false miss (a
-    rebuilt-but-identical geometry that happens to hash differently) only costs
-    a re-mesh, never a wrong answer."""
-    h = hashlib.sha1()
-    h.update(repr(mesher_config).encode("utf-8"))
+    Record the precision grid separately because WKB only records the
+    coordinates. A precision change can affect intersection and buffer
+    results even when every coordinate has stayed the same."""
+    h = _mesh_layer_prefix(prob.layers, mesher_config, mesh_disconnected)
     layer_to_index = {id(layer): i for i, layer in enumerate(prob.layers)}
-    for layer in prob.layers:
-        h.update(b"\x00L")
-        h.update(np.float64(layer.conductance).tobytes())
-        h.update(shapely.to_wkb(layer.shape))
     # Connections in mesher-consumption order (networks, then each network's
     # connections) - the same order generate_meshes_for_problem collects seed
     # points in, so the hash tracks exactly what perturbs the mesh.
-    for network in prob.networks:
-        for conn in network.connections:
-            h.update(b"\x00C")
-            layer_index = layer_to_index.get(id(conn.layer), -1)
-            if layer_index < 0:
-                # A connection whose layer isn't one of prob.layers by identity
-                # collapses to -1, losing which-layer information from the hash
-                # (two such connections on different layers would collide). This
-                # shouldn't happen - connections reuse the same Layer objects -
-                # so surface it rather than hashing a lossy sentinel silently.
-                log.warning(
-                    "Connection layer not found in prob.layers by identity; "
-                    "mesh-assembly fingerprint is using a lossy -1 sentinel "
-                    "and may collide across layers")
-            h.update(np.int64(layer_index).tobytes())
-            h.update(np.float64([conn.point.x, conn.point.y]).tobytes())
-            if conn.region is not None:
-                h.update(shapely.to_wkb(conn.region))
-                # A barrel patch adds grading seeds and is claimed after the
-                # pads, so the same region meshes differently with the flag.
-                h.update(b"B" if conn.barrel else b"P")
+    h.update(len(prob.networks).to_bytes(8, "little"))
+    h.update(np.fromiter(
+        (2 * len(net.connections) + net.has_source for net in prob.networks),
+        dtype=np.int64, count=len(prob.networks)))
+    conns = [c for net in prob.networks for c in net.connections]
+    h.update(b"\x00C")
+    h.update(len(conns).to_bytes(8, "little"))
+    # Batch the scalar GEOS calls. A via through many layers can contribute
+    # dozens of references to one immutable drill patch. Serialise each
+    # distinct object once in this call, but hash its *content* in every
+    # position, even if a later rebuild no longer shares objects.
+    h.update(np.fromiter(
+        (layer_to_index[id(c.layer)] if c.layer is not None else -1 for c in conns),
+        dtype=np.int64, count=len(conns)))
+    locations = np.asarray([c.point for c in conns], dtype=object)
+    points = shapely.get_coordinates(locations)
+    if len(points) != len(conns):
+        raise ValueError("Every connection requires a non-empty point")
+    h.update(points)
+    h.update(shapely.get_precision(locations))
+    h.update(bytes(0 if c.region is None else 2 if c.barrel else 1 for c in conns))
+    patches = {id(c.region): c.region for c in conns if c.region is not None}
+    if patches:
+        shapes = np.asarray(list(patches.values()), dtype=object)
+        digests = {
+            key: hashlib.sha1(wkb).digest() + grid.tobytes()
+            for key, wkb, grid in zip(patches, shapely.to_wkb(shapes), shapely.get_precision(shapes))
+        }
+        for c in conns:
+            if c.region is not None:
+                h.update(digests[id(c.region)])
     # Which (layer, geom) pairs are meshed - sorted for order-independence.
-    h.update(b"\x00M")
-    for pair in sorted(connected_layer_mesh_pairs):
-        h.update(np.int64(pair).tobytes())
-    return h.hexdigest()
+    if connected_layer_mesh_pairs is not None:
+        h.update(b"\x00M")
+        h.update(np.asarray(sorted(connected_layer_mesh_pairs), dtype=np.int64))
+    sheets = np.fromiter((layer.conductance for layer in prob.layers),
+                         dtype=np.float64, count=len(prob.layers))
+    return _MeshKey(h.digest(), sheets.tobytes())
+
+
+def _same_sparsity(a: "scipy.sparse.csr_matrix",
+                   b: "scipy.sparse.csr_matrix") -> bool:
+    """True when two canonical (sorted, no duplicates) CSR matrices store
+    exactly the same positions, whatever their values. Exact, not sampled:
+    a numeric refactorisation on a mismatched pattern would factorise the
+    wrong matrix."""
+    return (a.shape == b.shape and a.nnz == b.nnz
+            and np.array_equal(a.indptr, b.indptr)
+            and np.array_equal(a.indices, b.indices))
+
+
+def _pardiso_refactor_numeric(solver, M: "scipy.sparse.csr_matrix") -> None:
+    """Refactorise ``M`` numerically (PARDISO phase 22), reusing the
+    ordering and symbolic analysis ``solver`` already holds for a matrix
+    with ``M``'s sparsity pattern.
+
+    The analysis is most of a factorisation's cost, and for the
+    symmetric-indefinite type it depends only on the pattern (MKL's defaults
+    leave scaling and weighted matching off for ``mtype=-2``), so the factor
+    is the same as a fresh ``factorize(M)`` would give. The caller tracks
+    the exact matrix and runs phase 33 directly after the refactorisation."""
+    solver._check_A(M)  # sorts indices, sets the CSR/CSC transpose flag
+    solver.set_phase(22)
+    solver._call_pardiso(M, np.zeros((M.shape[0], 1)))
+    solver.remove_stored_factorization()
+
+
+# MKL solves one right-hand side with its parallel algorithm, and a block of
+# several by giving each thread whole columns to solve serially. A block
+# therefore costs two to four single solves before its first column is done.
+# Measured on 520,000 and 747,000 unknowns with eight threads: symmetric
+# 0.09 to 0.11 s for one and 0.23 to 0.29 s for two; unsymmetric 0.12 s for
+# one, 0.54 to 0.64 s for two and 1.0 to 1.3 s for twelve. Up to these many
+# columns are solved one call each.
+_SINGLE_SOLVE_MAX_SYM: int = 3
+_SINGLE_SOLVE_MAX_UNSYM: int = 6
+
+
+def _solve_factored(solver, A: "scipy.sparse.csr_matrix", r: np.ndarray,
+                    *, transpose: bool = False) -> np.ndarray:
+    """Run phase 33 on the same checked CSR matrix used in phase 12 or 13.
+
+    pypardiso.solve would hash the matrix again and its _check_A resets
+    iparm[11] for CSR. Set the transpose *after* factorisation, when MKL has
+    initialised its defaults. pypardiso numbers iparms from one.
+    """
+    b = solver._check_b(A, r)
+    solver.set_phase(33)
+    solver.set_iparm(12, 2 if transpose else 0)
+    try:
+        if b.ndim == 2 and 1 < b.shape[1] <= (
+                _SINGLE_SOLVE_MAX_SYM if solver.mtype in (-2, 2)
+                else _SINGLE_SOLVE_MAX_UNSYM):
+            out = np.empty_like(b)
+            for j in range(b.shape[1]):
+                out[:, j] = solver._call_pardiso(A, b[:, j])
+            return out
+        return solver._call_pardiso(A, b)
+    finally:
+        solver.set_iparm(12, 0)
+        solver.set_phase(13)
+
+
+def _pardiso_upper(L_csc: "scipy.sparse.csc_matrix") -> "scipy.sparse.csr_matrix":
+    """Extract a sorted upper CSR with a structural diagonal in every row."""
+    # An older optional extension can still accelerate the FEM kernels.
+    upper = getattr(_native, "upper_csr", None)
+    if upper is not None and L_csc.format == "csc" and L_csc.shape[0] == L_csc.shape[1]:
+        arrays = upper(L_csc.indptr, L_csc.indices, L_csc.data)
+        if arrays is not NotImplemented:
+            return scipy.sparse.csr_matrix(arrays, shape=L_csc.shape, copy=False)
+    M = scipy.sparse.triu(L_csc, format="csr")
+    M.setdiag(M.diagonal())
+    M.sort_indices()
+    return M
+
+
+def _check_pardiso_size(matrix) -> None:
+    """The Python wrapper passes one-based signed 32-bit indices to MKL."""
+    limit = 2**31 - 1
+    if matrix.shape[0] > limit or matrix.nnz >= limit:
+        raise OverflowError("Matrix is too large for 32-bit PARDISO indices")
 
 
 def _pardiso_solve_sym(
-    L_csc: "scipy.sparse.csc_matrix", r: np.ndarray,
+    L_csc: "scipy.sparse.csc_matrix", r: np.ndarray, fp: str | None = None,
 ) -> np.ndarray:
     """Symmetric-indefinite PARDISO solve (mtype -2), reusing the factorisation
     across identical-matrix re-solves.
@@ -3424,20 +4158,29 @@ def _pardiso_solve_sym(
 
     A module-level solver is kept alive and re-factorised only when the matrix
     fingerprint changes; when it hasn't (a value-only re-solve), pypardiso runs
-    the solve phase alone. On any error the cache is dropped and the exception
-    re-raised so :func:`_solve_robust` falls back - and a stale/garbage result
-    from a reused factorisation is caught anyway by that function's residual
-    check. ``size_limit_storage=0`` makes pypardiso store only a hash of the
-    factorised matrix (not a full copy), keeping resident memory down."""
+    the solve phase alone. When the values changed but the upper triangle's
+    sparsity pattern is exactly the one already analysed - every
+    electro-thermal iteration, or an edit to a lumped element's value - only
+    the numeric factorisation is redone (:func:`_pardiso_refactor_numeric`),
+    reusing the fill-reducing ordering and symbolic analysis. On any error the
+    cache is dropped and the exception re-raised so :func:`_solve_robust`
+    falls back - and a stale/garbage result from a reused factorisation is
+    caught anyway by that function's residual check. ``size_limit_storage=0``
+    makes pypardiso store only a hash of the factorised matrix (not a full
+    copy), keeping resident memory down."""
     # Fingerprint L_csc directly rather than the derived triu matrix. L_csc is
     # already canonical (coo→tocsc sorts indices and sums duplicates), so its
     # hash changes iff the matrix does - and on a value-only re-solve (identical
     # matrix) this lets us skip rebuilding triu(L)+setdiag+sort_indices entirely
     # (hundreds of MB of extraction + a full index sort on a ~40M-nnz board) and
     # reuse the cached upper-triangular input instead.
-    global _sym_solver, _sym_fingerprint, _sym_M
-    fp = _csr_fingerprint(L_csc)
+    global _sym_solver, _sym_fingerprint, _sym_M, _unsym_cache, _low_rank_cache
+    if fp is None:
+        fp = _csr_fingerprint(L_csc)
     with _sym_solver_lock:
+        if _unsym_cache is not None:
+            _unsym_cache.free()
+            _unsym_cache = None
         if _sym_solver is None:
             _sym_solver = _pypardiso.PyPardisoSolver(
                 mtype=-2, size_limit_storage=0)
@@ -3445,21 +4188,28 @@ def _pardiso_solve_sym(
             _sym_M = None
         try:
             if fp != _sym_fingerprint or _sym_M is None:
+                # Solutions kept for the previous factor's matrix are stale.
+                _low_rank_cache = None
                 # First solve, or the matrix changed: build the upper-triangular
                 # PARDISO input (the full matrix crashes MKL; the diagonal must
                 # be structurally complete - missing Lagrange-row entries become
                 # explicit zeros) and analyse + factorise once.
-                M = scipy.sparse.triu(L_csc, format="csr")
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")  # scipy setdiag notice
-                    M.setdiag(M.diagonal())
-                M.sort_indices()  # canonical form PARDISO requires
-                _sym_solver.factorize(M)
+                M = _pardiso_upper(L_csc)
+                _check_pardiso_size(M)
+                if _sym_M is not None and _same_sparsity(M, _sym_M):
+                    # Same pattern, new values: the held ordering and
+                    # symbolic analysis still apply, so refactorise only.
+                    try:
+                        _pardiso_refactor_numeric(_sym_solver, M)
+                    except Exception as e:
+                        log.debug("PARDISO numeric refactorisation failed "
+                                  "(%s) - analysing afresh.", e)
+                        _sym_solver.factorize(M)
+                else:
+                    _sym_solver.factorize(M)
                 _sym_fingerprint = fp
                 _sym_M = M
-            # solve() sees the stored factorisation and runs the solve phase
-            # only - the cheap path that makes an identical re-solve fast.
-            return _sym_solver.solve(_sym_M, r)
+            return _solve_factored(_sym_solver, _sym_M, r)
         except BaseException:
             try:
                 _sym_solver.free_memory(everything=True)
@@ -3468,7 +4218,271 @@ def _pardiso_solve_sym(
             _sym_solver = None
             _sym_fingerprint = None
             _sym_M = None
+            _low_rank_cache = None
             raise
+
+
+# --- One symmetric factor for an unsymmetric system -------------------------
+# A regulator's input draw and a remote-sensed source's constraint row are
+# the only unsymmetric stamps. Each is one rank-one term u·wᵀ, so the system
+# is L = S + U·Wᵀ with S the symmetric circuit (no input draw, every source
+# sensing its own output pins) and k = the number of terms. The Woodbury
+# identity then needs only S's factor:
+#
+#     L⁻¹ b = y - Z_u·C⁻¹·(Wᵀ y),   y = S⁻¹ b,  Z_u = S⁻¹ U,  C = I + Wᵀ Z_u
+#     L⁻ᵀ g = y - Z_w·C⁻ᵀ·(Uᵀ y),   y = S⁻¹ g,  Z_w = S⁻¹ W,  Cᵀ = I + Uᵀ Z_w
+#
+# The symmetric factor has half the entries of the LU, keeps its analysis
+# across value edits and thermal iterations, and serves forward and
+# transposed solves alike. U and W are combinations of a few fixed sparse
+# vectors ("atoms": a node pair e_a - e_b, or one unknown e_i) whose
+# coefficients carry the gains, so S⁻¹ of the atoms is solved once per
+# factor and a gain edit costs no sparse solve at all.
+#
+# 0 turns the reformulation off (PDNSOLVER_LOW_RANK_MAX): the system then
+# takes the unsymmetric LU as before. Above the limit the extra solves per
+# factor cost more than the symmetric factor saves.
+try:
+    _LOW_RANK_MAX: int = max(0, int(os.environ.get("PDNSOLVER_LOW_RANK_MAX", 8)))
+except (TypeError, ValueError):
+    _LOW_RANK_MAX = 8
+_LOW_RANK_METHOD = "pardiso-sym+lr"
+_LOW_RANK_CACHE_BYTES = 256 << 20
+# Systems the symmetric route failed for, so a repeat solve of the same
+# near-singular board goes straight to the unsymmetric factorisation instead
+# of factorising and correcting again first. Keyed by the symmetric part and
+# the terms; a few recent ones only.
+_low_rank_failed: "collections.OrderedDict[tuple[str, bytes], None]" = collections.OrderedDict()
+_LOW_RANK_FAILED_MAX = 8
+# Solutions for the matrix the symmetric solver holds, cleared with it:
+# {"fp": fingerprint of S, "u" / "w": (atoms, S⁻¹·atoms),
+#  "rhs": (digest of one right-hand side, S⁻¹·rhs)}.
+_low_rank_cache: dict | None = None
+
+
+def _atom_matrix(atoms: tuple, m: int) -> "scipy.sparse.csc_matrix":
+    """Sparse vectors as the columns of an ``m`` × ``len(atoms)`` matrix."""
+    rows = [i for atom in atoms for i, _ in atom]
+    vals = [w for atom in atoms for _, w in atom]
+    ptr = np.cumsum([0] + [len(atom) for atom in atoms])
+    return scipy.sparse.csc_matrix(
+        (np.asarray(vals, dtype=DTYPE), np.asarray(rows, dtype=np.int64), ptr),
+        shape=(m, len(atoms)))
+
+
+class _LowRank:
+    """The unsymmetric part of an MNA system: ``L = S + U·Wᵀ``.
+
+    Atoms are sparse vectors on the solved (contracted) system as sorted
+    ``(row, weight)`` tuples. ``cu`` (U atoms × k) and ``cw`` (W atoms × k)
+    give U and W as combinations of them. Build with :meth:`build` from the
+    terms :func:`stamp_network_into_system` records.
+    """
+
+    def __init__(self, u_atoms: tuple, w_atoms: tuple, cu: np.ndarray,
+                 cw: np.ndarray, m: int):
+        self.atoms = {"u": u_atoms, "w": w_atoms}
+        self.cu = cu
+        self.cw = cw
+        self.m = int(m)
+        self.Au = _atom_matrix(u_atoms, self.m)
+        self.Aw = _atom_matrix(w_atoms, self.m)
+
+    @property
+    def rank(self) -> int:
+        return self.cu.shape[1]
+
+    @cached_property
+    def digest(self) -> bytes:
+        h = hashlib.sha256(repr(self.atoms).encode("ascii"))
+        h.update(np.ascontiguousarray(self.cu))
+        h.update(np.ascontiguousarray(self.cw))
+        return h.digest()
+
+    @classmethod
+    def build(cls, terms: list, inverse: np.ndarray | None, m: int) -> "_LowRank | None":
+        """Map the recorded terms onto the contracted system. A term whose
+        u or w vanishes there (both ends of a draw on one pad) is dropped.
+        Returns ``None`` when nothing is left: the system is symmetric."""
+        def reduce(atom) -> tuple:
+            acc: dict[int, float] = {}
+            for i, weight in atom:
+                j = int(inverse[i]) if inverse is not None else int(i)
+                acc[j] = acc.get(j, 0.0) + weight
+            return tuple(sorted((j, w) for j, w in acc.items() if w != 0.0))
+
+        def side(parts) -> dict[tuple, float]:
+            out: dict[tuple, float] = {}
+            for coeff, atom in parts:
+                key = reduce(atom)
+                if key and coeff != 0.0:
+                    out[key] = out.get(key, 0.0) + float(coeff)
+            return {key: c for key, c in out.items() if c != 0.0}
+
+        kept = [(u, w) for u, w in ((side(u), side(w)) for u, w in terms) if u and w]
+        if not kept:
+            return None
+        index_u: dict[tuple, int] = {}
+        index_w: dict[tuple, int] = {}
+        for u, w in kept:
+            for key in u:
+                index_u.setdefault(key, len(index_u))
+            for key in w:
+                index_w.setdefault(key, len(index_w))
+        cu = np.zeros((len(index_u), len(kept)), dtype=DTYPE)
+        cw = np.zeros((len(index_w), len(kept)), dtype=DTYPE)
+        for k, (u, w) in enumerate(kept):
+            for key, c in u.items():
+                cu[index_u[key], k] = c
+            for key, c in w.items():
+                cw[index_w[key], k] = c
+        return cls(tuple(index_u), tuple(index_w), cu, cw, m)
+
+    def full_matrix(self, S: "scipy.sparse.csc_matrix") -> "scipy.sparse.csc_matrix":
+        """The assembled unsymmetric system, for the fallbacks that need it."""
+        core = scipy.sparse.csr_matrix(self.cu @ self.cw.T)
+        full = (S + self.Au @ core @ self.Aw.T).tocsc()
+        full.sum_duplicates()
+        full.sort_indices()
+        return full
+
+    def apply(self, S, X: np.ndarray, *, transpose: bool = False) -> np.ndarray:
+        """``L @ X`` (or ``Lᵀ @ X``) without assembling L."""
+        if transpose:
+            out = S.T @ X
+            out += self.Aw @ (self.cw @ (self.cu.T @ (self.Au.T @ X)))
+        else:
+            out = S @ X
+            out += self.Au @ (self.cu @ (self.cw.T @ (self.Aw.T @ X)))
+        return out
+
+    def _base(self, S, B: np.ndarray, fp: str, digest: bytes | None, side: str,
+              ) -> tuple[np.ndarray, np.ndarray]:
+        """``S⁻¹·atoms`` for one side and ``S⁻¹·B``, cached where it holds.
+
+        A forward solve needs the U atoms, a transposed one the W atoms.
+        ``digest`` names a single right-hand side worth keeping (a gain or
+        diode iteration solves the same one again). ``None`` keeps nothing.
+        """
+        global _low_rank_cache
+        atoms = self.atoms[side]
+        with _sym_solver_lock:
+            entry = _low_rank_cache
+            generation = _pardiso_generation
+        if entry is not None and entry["fp"] != fp:
+            entry = None
+        Z = Y = None
+        if entry is not None:
+            hit = entry.get(side)
+            if hit is not None and hit[0] == atoms:
+                Z = hit[1]
+            hit = entry.get("rhs")
+            if digest is not None and hit is not None and hit[0] == digest:
+                Y = hit[1]
+        if Z is not None and Y is not None:
+            return Z, Y
+        fresh = Z is None
+        block = B.reshape(self.m, -1)
+        dense = (self.Au if side == "u" else self.Aw).toarray(order="F")
+        if Y is not None:
+            rhs = dense
+        elif fresh:
+            rhs = np.asfortranarray(np.hstack((block, dense)))
+        else:
+            rhs = block  # PARDISO takes a column-major block as it is.
+        out = np.asarray(_pardiso_solve_sym(S, rhs, fp=fp),
+                         dtype=DTYPE).reshape(rhs.shape)
+        if fresh:
+            n_b = rhs.shape[1] - len(atoms)
+            # Column-major and private: each atom's solution is contiguous
+            # and the right-hand sides' block is not kept alive with it.
+            Z = np.asfortranarray(out[:, n_b:])
+            Z.flags.writeable = False
+            out = np.ascontiguousarray(out[:, :n_b])
+        new = Y is None
+        if new:
+            Y = out.reshape(B.shape)
+        update = dict(entry) if entry is not None else {"fp": fp}
+        if fresh:
+            update[side] = atoms, Z
+        if new and digest is not None:
+            Y.flags.writeable = False
+            update["rhs"] = digest, Y
+        elif not fresh:
+            return Z, Y  # Nothing new to keep.
+        size = sum(update[key][1].nbytes for key in ("u", "w", "rhs") if key in update)
+        if size <= _LOW_RANK_CACHE_BYTES and _available_memory() >= 2 << 30:
+            with _sym_solver_lock:
+                if _pardiso_generation == generation and _sym_fingerprint == fp:
+                    _low_rank_cache = update
+        return Z, Y
+
+    @staticmethod
+    def _factor(cap: np.ndarray) -> tuple:
+        cap[np.diag_indices_from(cap)] += 1.0
+        if not np.all(np.isfinite(cap)):
+            raise np.linalg.LinAlgError("non-finite capacitance matrix")
+        return scipy.linalg.lu_factor(cap, check_finite=False)
+
+    def solve(self, S, r: np.ndarray, fp: str, *, remember: bool = True) -> np.ndarray:
+        """``x`` with ``(S + U·Wᵀ)·x = r`` for one right-hand side."""
+        digest = hashlib.sha256(np.ascontiguousarray(r)).digest() if remember else None
+        Z, y = self._base(S, r, fp, digest, "u")
+        zu = Z @ self.cu
+        lu = self._factor(self.cw.T @ (self.Aw.T @ zu))  # C = I + Wᵀ·Z_u
+        t = scipy.linalg.lu_solve(lu, self.cw.T @ (self.Aw.T @ y), check_finite=False)
+        return y - zu @ t
+
+    def solve_transposed(self, S, G: np.ndarray, fp: str) -> np.ndarray:
+        """``Λ`` with ``(S + U·Wᵀ)ᵀ·Λ = G``, every column of ``G`` at once."""
+        Z, Y = self._base(S, G, fp, None, "w")
+        zw = Z @ self.cw
+        lu = self._factor(self.cu.T @ (self.Au.T @ zw))  # Cᵀ = I + Uᵀ·Z_w
+        t = scipy.linalg.lu_solve(lu, self.cu.T @ (self.Au.T @ Y), check_finite=False)
+        Y -= zw @ t
+        return Y
+
+
+def _solve_low_rank(S: "scipy.sparse.csc_matrix", r: np.ndarray, low_rank: _LowRank,
+                    ) -> tuple[np.ndarray, float] | None:
+    """Solve the unsymmetric system through its symmetric part, or ``None``.
+
+    The answer is checked against the original equations like every other
+    direct solve. One refinement step recovers digits the correction can
+    lose to cancellation. Still above tolerance (or a singular symmetric
+    part or correction) hands the system back for the unsymmetric LU, and
+    the same system later goes there directly (``_low_rank_failed``).
+    """
+    tol = max(_DIRECT_SOLVE_ABS_TOL_FLOOR,
+              _DIRECT_SOLVE_REL_TOL * float(np.linalg.norm(r)))
+    fp = _csr_fingerprint(S)
+    failed_key = (fp, low_rank.digest)
+    if failed_key in _low_rank_failed:
+        log.info("Symmetric factor with rank-%d correction failed for this system "
+                 "before - using the unsymmetric factorisation.", low_rank.rank)
+        return None
+    try:
+        _configure_mkl_threads()
+        x = low_rank.solve(S, r, fp)
+        defect = r - low_rank.apply(S, x)
+        norm = float(np.linalg.norm(defect))
+        if not norm <= tol:
+            x = x + low_rank.solve(S, defect, fp, remember=False)
+            norm = float(np.linalg.norm(r - low_rank.apply(S, x)))
+        if norm <= tol:
+            log.debug("Symmetric factor with rank-%d correction: residual=%.4g "
+                      "(<= tol=%.4g) - good.", low_rank.rank, norm, tol)
+            return x, norm
+        log.warning("Symmetric factor with rank-%d correction returned "
+                    "residual=%.4g (> tol=%.4g) - using the unsymmetric "
+                    "factorisation.", low_rank.rank, norm, tol)
+    except Exception as e:
+        log.warning("Symmetric factor with rank-%d correction raised (%s) - "
+                    "using the unsymmetric factorisation.", low_rank.rank, e)
+    _low_rank_failed[failed_key] = None
+    while len(_low_rank_failed) > _LOW_RANK_FAILED_MAX:
+        _low_rank_failed.popitem(last=False)
+    return None
 
 
 def _pardiso_solve_unsym(
@@ -3477,22 +4491,158 @@ def _pardiso_solve_unsym(
     """Unsymmetric PARDISO solve (full pivoting), freeing the factorisation
     immediately.
 
-    This is the fallback path - reached only when the matrix is asymmetric (a
-    `VoltageRegulator`) or the symmetric solve was rejected - so it's rarely hit
-    and not worth keeping resident (unlike the symmetric primary path, which is
-    cached). Replaces the convenience ``_pypardiso.spsolve``, whose module-global
-    solver held the multi-GB LU for the process lifetime."""
+    Use for thermal iterations, standalone adjoints and direct-solve retries.
+    Avoid the convenience ``_pypardiso.spsolve``, whose module-global solver
+    held the multi-GB LU for the process lifetime."""
     solver = _pypardiso.PyPardisoSolver()  # mtype 11: real unsymmetric
     try:
         # Feed CSR: pypardiso.spsolve does the same `A.tocsr()`, and passing a
         # CSC directly takes pypardiso's transposed-solve path, which returns
         # the wrong answer here.
+        _check_pardiso_size(L_csc)
         return solver.solve(L_csc.tocsr(), r)
     finally:
         try:
             solver.free_memory(everything=True)
         except Exception:  # pragma: no cover - best effort
             pass
+
+
+class _HeldUnsymFactor:
+    """Hold a forward LU through its adjoint batches and eligible RHS edits.
+
+    The first solve uses the regular phase 13. Each later batch uses phase
+    33 on that LU, optionally transposed. New values on the same sparsity
+    pattern (a resistance edit, a thermal iteration) are refactorised
+    numerically on the analysis already held, see :meth:`refactor`.
+    """
+
+    def __init__(self, A_csr: "scipy.sparse.csr_matrix"):
+        self.A = A_csr
+        self._solver = None
+        self.fingerprint: str | None = None
+        self.generation = _pardiso_generation
+        # True while the factor rests on an analysis made for other values.
+        self.refactored = False
+
+    def refactor(self, A_csr: "scipy.sparse.csr_matrix") -> bool:
+        """Refactorise numerically for new values on the analysed pattern.
+
+        The analysis is most of an unsymmetric factorisation. Unlike the
+        symmetric type, MKL's unsymmetric defaults compute a scaling and a
+        weighted matching from the *values* during analysis, so a factor
+        refreshed here can be less accurate than a fresh one. The caller's
+        residual check decides, and retries with a fresh analysis.
+        """
+        if self._solver is None or not _same_sparsity(A_csr, self.A):
+            return False
+        try:
+            _pardiso_refactor_numeric(self._solver, A_csr)
+        except Exception as e:
+            log.debug("PARDISO numeric refactorisation failed (%s) - "
+                      "analysing afresh.", e)
+            return False
+        self.A = A_csr
+        self.refactored = True
+        return True
+
+    def solve(self, B: np.ndarray, *, transpose: bool = False) -> np.ndarray:
+        if self._solver is None:
+            if transpose:
+                raise RuntimeError("The forward factorisation was released")
+            _check_pardiso_size(self.A)
+            self._solver = _pypardiso.PyPardisoSolver()
+            return self._solver.solve(self.A, B)
+        return _solve_factored(self._solver, self.A, B, transpose=transpose)
+
+    def free(self) -> None:
+        solver, self._solver = self._solver, None
+        self.refactored = False
+        if solver is None:
+            return
+        try:
+            solver.free_memory(everything=True)
+        except Exception:  # pragma: no cover - best effort
+            pass
+
+
+def _available_memory() -> int:
+    """Conservative headroom for retaining an optional LU. Fail closed."""
+    try:
+        if sys.platform == "win32":
+            # GlobalMemoryStatusEx reports both physical and commit limits.
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [
+                    ("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                    ("total_phys", ctypes.c_uint64), ("avail_phys", ctypes.c_uint64),
+                    ("total_page", ctypes.c_uint64), ("avail_page", ctypes.c_uint64),
+                    ("total_virt", ctypes.c_uint64), ("avail_virt", ctypes.c_uint64),
+                    ("avail_ext", ctypes.c_uint64),
+                ]
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return min(status.avail_phys, status.avail_page, status.avail_virt)
+            return 0
+        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return 0
+
+
+def _take_forward_factor(L_csc: "scipy.sparse.csc_matrix") -> _HeldUnsymFactor:
+    """Borrow a matching LU exclusively. New values on the same pattern
+    refactorise numerically. A changed pattern gets a fresh LU."""
+    global _unsym_cache
+    fp = _csr_fingerprint(L_csc)
+    with _sym_solver_lock:
+        held, _unsym_cache = _unsym_cache, None
+        generation = _pardiso_generation
+    if held is not None:
+        if held.fingerprint == fp:
+            log.info("Reusing unsymmetric PARDISO factors for an identical matrix")
+            return held
+        if held.refactor(L_csc.tocsr()):
+            log.info("Reusing the unsymmetric PARDISO analysis for new values")
+            held.fingerprint = fp
+            held.generation = generation
+            return held
+        held.free()
+    held = _HeldUnsymFactor(L_csc.tocsr())
+    held.fingerprint = fp
+    held.generation = generation
+    return held
+
+
+def _cache_forward_factor(held: _HeldUnsymFactor) -> bool:
+    """Keep one successful LU when there is ample free RAM.
+
+    oneMKL reports permanent symbolic and factor memory in KiB in zero-based
+    iparm[15:17]. Include the CSR input, and leave at least four times that
+    estimate and at least 2 GiB available. Above 1 GiB require 8 GiB free.
+    Recheck when returning a borrowed factor, so a low-memory hit uses the
+    existing factor once and then releases it without a second allocation.
+    """
+    global _unsym_cache
+    if held._solver is None or held.fingerprint is None:
+        return False
+    try:
+        symbolic, numeric = map(int, held._solver.iparm[15:17])
+        if symbolic <= 0 or numeric <= 0:
+            return False
+        A = held.A
+        size = ((symbolic + numeric) * 1024 + A.indptr.nbytes
+                + A.indices.nbytes + A.data.nbytes)
+        required = max(2 << 30, 4 * size) if size <= _UNSYM_SMALL_BYTES else 8 << 30
+        if size > _UNSYM_CACHE_BYTES or _available_memory() < required:
+            return False
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False  # No reliable size estimate from this runtime.
+    with _sym_solver_lock:
+        if (_pardiso_generation != held.generation
+                or _sym_solver is not None or _unsym_cache is not None):
+            return False
+        _unsym_cache = held
+        return True
 
 
 def _log_singular_diagnostic(
@@ -3535,6 +4685,7 @@ def _solve_robust(
     r: np.ndarray,
     symmetric: bool = False,
     row_describer: Callable[[int], str] | None = None,
+    forward_factor: _HeldUnsymFactor | None = None,
 ) -> tuple[np.ndarray, str, int, float]:
     """Solve ``L_csc @ v = r`` with staged automatic fallback when the direct
     solve fails.
@@ -3573,7 +4724,8 @@ def _solve_robust(
       1. PARDISO symmetric-indefinite (Bunch-Kaufman pivoting) - primary,
          when the matrix is symmetric and PARDISO is installed.
       2. PARDISO unsymmetric (full MKL pivoting) - stronger pivoting.
-      3. SuperLU (partial pivoting).
+      3. SuperLU (partial pivoting) - skipped after PARDISO above
+         ``_SUPERLU_RETRY_MAX_DOF``, where it cannot fit in memory.
       4. Jacobi-preconditioned MINRES, warm-started from the best direct
          solve and bounded by a wall-clock budget.
       5. MINRES with a Tikhonov ridge as a last resort.
@@ -3605,19 +4757,35 @@ def _solve_robust(
         if symmetric:
             attempts.append(
                 ("pardiso-sym", lambda: _pardiso_solve_sym(L_csc, r)))
-        attempts.append(("pardiso", lambda: _pardiso_solve_unsym(L_csc, r)))
-    attempts.append(
-        ("superlu", lambda: scipy.sparse.linalg.spsolve(L_csc, r)))
+        if forward_factor is not None:
+            attempts.append(("pardiso", lambda: forward_factor.solve(r)))
+            if getattr(forward_factor, "refactored", False):
+                # The first attempt rests on scaling and matching computed
+                # for earlier values. A miss frees it, so this one analyses
+                # the present matrix afresh.
+                attempts.append(("pardiso", lambda: forward_factor.solve(r)))
+        else:
+            attempts.append(("pardiso", lambda: _pardiso_solve_unsym(L_csc, r)))
+    if not _HAVE_PARDISO or L_csc.shape[0] <= _SUPERLU_RETRY_MAX_DOF:
+        attempts.append(
+            ("superlu", lambda: scipy.sparse.linalg.spsolve(L_csc, r)))
+    else:
+        log.debug(
+            "SuperLU retry disabled for this %d-DOF system (> %d, "
+            "PDNSOLVER_SUPERLU_RETRY_MAX_DOF): its factorisation would not "
+            "fit in memory.", L_csc.shape[0], _SUPERLU_RETRY_MAX_DOF)
 
     best_v: np.ndarray | None = None
     best_res = math.inf
     best_method = "none"
     for label, run in attempts:
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")  # singular-matrix notices
-                v = run()
+            # catch_warnings changes process-wide filters on Python 3.12.
+            # Leave the caller's warning policy intact during native solves.
+            v = run()
         except Exception as e:
+            if label == "pardiso" and forward_factor is not None:
+                forward_factor.free()
             log.warning("Direct solve (%s) raised (%s) - trying next method.",
                         label, e)
             continue
@@ -3628,6 +4796,9 @@ def _solve_robust(
                 "- good.", label, residual_norm, abs_tol, r_norm,
             )
             return v, label, 1, residual_norm
+        if label == "pardiso" and forward_factor is not None:
+            # A failed LU can be several GB. Release it before SuperLU tries.
+            forward_factor.free()
         log.warning(
             "Direct solve (%s) returned residual=%.4g (> tol=%.4g, "
             "||r||=%.4g) - near-singular, trying a more robust method.",
@@ -3830,29 +5001,47 @@ def _solve_transposed_multi(
     G: np.ndarray,
     symmetric: bool,
     row_describer: Callable[[int], str] | None = None,
-) -> np.ndarray:
+    factor: _HeldUnsymFactor | None = None,
+    *,
+    transpose_factor: bool = False,
+    low_rank: _LowRank | None = None,
+) -> tuple[np.ndarray, bool]:
     """Solve ``Lᵀ·Λ = G`` for every column of ``G`` - the adjoint systems.
 
     A symmetric ``L`` is its own transpose, so the symmetric PARDISO path
     finds the factorisation the forward solve just cached and runs only the
     solve phase, all columns in one call. An unsymmetric ``L`` (regulators)
-    costs one factorisation of ``Lᵀ``, shared by every column. Columns whose
-    residual misses the forward solve's tolerance are re-solved one at a
-    time through :func:`_solve_robust`'s fallback ladder.
+    solves against the held forward factor with its transpose flag set.
+    Without a forward factor, callers may still hold Lᵀ across batches.
+    The second return value is true only if all columns passed the residual
+    check directly. Columns missing the tolerance are re-solved one at a
+    time through :func:`_solve_robust`'s fallback ladder. (The caller runs
+    none of this when the forward solve itself missed tolerance.)
+
+    With ``low_rank``, ``L_csc`` is the symmetric part ``S`` of the system
+    ``L = S + U·Wᵀ`` and the columns are solved through S's factor (see
+    :class:`_LowRank`). They are still checked against ``Lᵀ``.
     """
-    A = L_csc if symmetric else L_csc.T.tocsc()
+    # Always check the original equations, independent of which factor was
+    # supplied. L_csc.T is a CSR view, without an extra transposed copy.
+    # Even a symmetric stencil can have small roundoff differences
+    # between triangles after duplicate sparse entries are summed.
+    A = L_csc.T
     tol = np.maximum(_DIRECT_SOLVE_ABS_TOL_FLOOR,
                      _DIRECT_SOLVE_REL_TOL * np.linalg.norm(G, axis=0))
     lam: np.ndarray | None = None
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # singular-matrix notices
-            if _HAVE_PARDISO:
-                _configure_mkl_threads()
-                lam = (_pardiso_solve_sym(A, G) if symmetric
-                       else _pardiso_solve_unsym(A, G))
-            else:
-                lam = scipy.sparse.linalg.splu(A).solve(G)
+        if low_rank is not None:
+            _configure_mkl_threads()
+            lam = low_rank.solve_transposed(L_csc, G, _csr_fingerprint(L_csc))
+        elif factor is not None and not symmetric:
+            lam = factor.solve(G, transpose=transpose_factor)
+        elif _HAVE_PARDISO:
+            _configure_mkl_threads()
+            lam = (_pardiso_solve_sym(L_csc, G) if symmetric
+                   else _pardiso_solve_unsym(A, G))
+        else:
+            lam = scipy.sparse.linalg.splu(A.tocsc()).solve(G)
     except Exception as e:
         log.warning("Batched adjoint solve raised (%s) - solving each "
                     "target separately.", e)
@@ -3861,24 +5050,344 @@ def _solve_transposed_multi(
         bad = np.arange(G.shape[1])
     else:
         lam = np.asarray(lam, dtype=DTYPE).reshape(G.shape)
-        resid = np.linalg.norm(A @ lam - G, axis=0)
-        bad = np.flatnonzero(resid > tol)
+        # Same real L2 reductions as numpy.linalg.norm. Reuse the
+        # matrix product instead of allocating two more dense blocks.
+        err = (A @ lam if low_rank is None
+               else low_rank.apply(L_csc, lam, transpose=True))
+        err -= G
+        np.multiply(err, err, out=err)
+        resid = np.sqrt(np.add.reduce(err, axis=0))
+        del err
+        bad = np.flatnonzero(~np.isfinite(resid) | (resid > tol))
+    if len(bad) and factor is not None:
+        factor.free()
+    if len(bad) and low_rank is not None:
+        A = low_rank.full_matrix(L_csc).T
+    if len(bad) and A.format != "csc":
+        A = A.tocsc()  # _solve_robust's ladder is written for CSC
     for j in bad:
         lam[:, j], *_ = _solve_robust(
             A, np.ascontiguousarray(G[:, j]), symmetric=symmetric,
             row_describer=row_describer,
         )
-    return lam
+    return lam, not len(bad)
+
+
+def _adjoint_fields(
+    L_csc: "scipy.sparse.csc_matrix",
+    columns: tuple[_AdjointRhs, ...],
+    symmetric: bool,
+    inverse: np.ndarray | None,
+    offsets: np.ndarray,
+    *,
+    row_describer: Callable[[int], str] | None = None,
+    factor: _HeldUnsymFactor | None = None,
+    transpose_factor: bool = False,
+    cache: bool = False,
+    trim: bool = False,
+    gpu_result=None,
+    low_rank: _LowRank | None = None,
+) -> _AdjointFields:
+    """Return the verified per-mesh fields in target order.
+
+    Each column contains the contracted rows and weights of one objective.
+    The inverse and offsets specify how to expand and group each column.
+    Hash these arrays by value because both can change between solves.
+    """
+    global _adjoint_cache
+    n_vert = int(offsets[-1])
+    n_bytes = len(columns) * (
+        4 * n_vert + (8 + _ADJOINT_MESH_OVERHEAD) * (len(offsets) - 1))
+    generation = _pardiso_generation
+    key = None
+    entry = _adjoint_cache
+    if cache and n_bytes <= _ADJOINT_CACHE_BYTES:
+        def digest(a: np.ndarray) -> tuple:
+            return a.shape, a.dtype.str, hashlib.sha256(np.ascontiguousarray(a)).digest()
+
+        key = (_csr_fingerprint(L_csc), symmetric, transpose_factor, columns,
+               _ADJOINT_TRIM_REL if trim else None,
+               digest(inverse) if inverse is not None else None, digest(offsets),
+               gpu_result is not None,
+               low_rank.digest if low_rank is not None else None)
+    if entry is not None:
+        hit = entry[0] == key
+        if not hit or (n_bytes > _ADJOINT_SMALL_BYTES and _available_memory() < 2 << 30):
+            # Release obsolete fields before a new dense solve. Under memory
+            # pressure a matching large entry still serves this last hit.
+            with _sym_solver_lock:
+                if _adjoint_cache is entry:
+                    _adjoint_cache = None
+        if hit:
+            log.info("Reusing verified adjoints for identical matrix and sensitivity weights")
+            return entry[1]
+        del entry
+
+    # PARDISO expects column-major RHS blocks. Avoid its full-size copy.
+    G = np.zeros((L_csc.shape[0], len(columns)), dtype=DTYPE, order="F")
+    for j, rhs in enumerate(columns):
+        for row, weight in rhs:
+            G[row, j] += weight
+    lam = None
+    if gpu_result is not None:
+        matrix_key = key[0] if key is not None else _csr_fingerprint(L_csc)
+        lam = gpu_result.adjoint(L_csc, G, matrix_key, _available_memory)
+        if lam is None:
+            key = None  # Keep CPU retries outside the GPU cache.
+    if lam is None:
+        lam, verified = _solve_transposed_multi(
+            L_csc, G, symmetric, row_describer=row_describer,
+            factor=factor, transpose_factor=transpose_factor,
+            low_rank=low_rank,
+        )
+    else:
+        verified = True
+    del G
+    counts = np.diff(offsets)
+    fields = []
+    for col in lam.T:
+        full = (col[inverse] if inverse is not None else col)[:n_vert]
+        fields.append(_split_adjoint(full, offsets, counts, trim))
+    result = tuple(fields)
+    if not cache:
+        # This batch belongs exclusively to this solve. Hand off its mesh
+        # arrays directly so a large multi-batch solve needs no second copy.
+        return result
+    # Keep private arrays read-only even if this entry exceeds the budget
+    # or a concurrent cancellation keeps it out of the cache.
+    for per_mesh, means in result:
+        means.flags.writeable = False
+        for delta in per_mesh:
+            if delta is not None:
+                delta.flags.writeable = False
+    # Check headroom after allocating the fields. Leave at least 16 times
+    # the maximum large entry free.
+    if (verified and key is not None
+            and (n_bytes <= _ADJOINT_SMALL_BYTES or _available_memory() >= 2 << 30)):
+        with _sym_solver_lock:
+            if _pardiso_generation == generation:
+                _adjoint_cache = key, result
+    return result
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
 
 
 # Adjoint right-hand sides solved per batch. Bounds the dense (DOF × batch)
-# float64 work arrays: 16 columns of a 2M-DOF board is ~256 MB.
-_ADJOINT_BATCH: int = 16
+# float64 work arrays: 16 columns of a 2M-DOF board is ~256 MB, of a 12M-DOF
+# board ~1.5 GB (twice: the right-hand sides and the answers). Larger batches
+# let PARDISO's solve phase work on more columns per pass over the factor.
+# The GUI's Settings > Copper sensitivity sets it (PDNSOLVER_ADJOINT_BATCH).
+_ADJOINT_BATCH: int = _env_int("PDNSOLVER_ADJOINT_BATCH", 16)
+
+# Loads whose terminals land on the same rows of the solved (contracted)
+# system have the same adjoint field: solve it once and share it. Exact - the
+# right-hand sides are identical. PDNSOLVER_ADJOINT_SHARE=0 turns it off.
+_ADJOINT_SHARE_TERMINALS: bool = _env_flag("PDNSOLVER_ADJOINT_SHARE", True)
+
+# Keep a load's adjoint field only on the meshes where it varies. Where it
+# doesn't (copper the load's current never reaches - other rails) only the
+# mesh's constant is kept, which is all the copper ROI reads there: its
+# gradient is zero. A mesh counts as flat when its largest deviation from
+# its own mean is below _ADJOINT_TRIM_REL of the field's largest anywhere.
+# PDNSOLVER_ADJOINT_TRIM=0 keeps every mesh, as before.
+_ADJOINT_TRIM_FIELDS: bool = _env_flag("PDNSOLVER_ADJOINT_TRIM", True)
+_ADJOINT_TRIM_REL: float = 1e-6
+
+
+def set_adjoint_options(batch=None, share=None, trim=None) -> None:
+    """Override the copper-sensitivity knobs above for subsequent solves (the
+    GUI's Settings mirror the PDNSOLVER_ADJOINT_* env vars for the
+    in-process path). ``None`` leaves a knob as it is."""
+    global _ADJOINT_BATCH, _ADJOINT_SHARE_TERMINALS, _ADJOINT_TRIM_FIELDS
+    if batch is not None:
+        try:
+            if int(batch) >= 1:
+                _ADJOINT_BATCH = int(batch)
+        except (TypeError, ValueError):
+            pass
+    if share is not None:
+        _ADJOINT_SHARE_TERMINALS = bool(share)
+    if trim is not None:
+        _ADJOINT_TRIM_FIELDS = bool(trim)
+
+
+def _adjoint_units(targets, inverse, groups=(), share: bool = True,
+                   ) -> list[tuple[_AdjointRhs, list[str]]]:
+    """The adjoint systems to solve for ``targets`` (``(key, elem, i_f,
+    i_t)``): ``[(rhs, member keys)]``, ``rhs`` the right-hand side as
+    sorted ``(row, weight)`` pairs on the solved (contracted) system.
+
+    A load in one of ``groups`` (``(name, keys)``) shares its group's single
+    system, whose objective is the group's current-weighted mean load
+    voltage Σ wₖ·(V(fₖ) - V(tₖ)), wₖ = |Iₖ| / Σ|I|. Any other load gets its
+    own e_f - e_t. With ``share``, systems with the same right-hand side are
+    solved once for all their members."""
+    def row(i: int) -> int:
+        return int(inverse[i]) if inverse is not None else int(i)
+
+    group_of: dict[str, str] = {}
+    for name, keys in groups or ():
+        for k in keys:
+            group_of.setdefault(k, name)
+    units: list[tuple[dict[int, float], list[str]]] = []
+    grouped: dict[str, list[tuple[str, int, int, float]]] = {}
+    for key, elem, i_f, i_t in targets:
+        rf, rt = row(i_f), row(i_t)
+        g = group_of.get(key)
+        if g is None:
+            rhs: dict[int, float] = {}
+            rhs[rf] = rhs.get(rf, 0.0) + 1.0
+            rhs[rt] = rhs.get(rt, 0.0) - 1.0
+            units.append((rhs, [key]))
+        else:
+            grouped.setdefault(g, []).append(
+                (key, rf, rt, abs(float(getattr(elem, "current", 0.0)))))
+    for members in grouped.values():
+        total = sum(m[3] for m in members)
+        rhs = {}
+        for _key, rf, rt, amps in members:
+            w = amps / total if total > 0 else 1.0 / len(members)
+            rhs[rf] = rhs.get(rf, 0.0) + w
+            rhs[rt] = rhs.get(rt, 0.0) - w
+        units.append((rhs, [m[0] for m in members]))
+    out: list[tuple[_AdjointRhs, list[str]]] = []
+    seen: dict[tuple, int] = {}
+    for rhs, keys in units:
+        sig = tuple(sorted(rhs.items()))
+        if share and sig in seen:
+            out[seen[sig]][1].extend(keys)
+            continue
+        seen[sig] = len(out)
+        out.append((sig, list(keys)))
+    return out
+
+
+def _split_adjoint(full: np.ndarray, offs: np.ndarray, counts: np.ndarray,
+                   trim: bool) -> _AdjointField:
+    """One adjoint field (float64, global vertex order) as per-mesh float32
+    deltas from a float64 per-mesh mean - the ROI reads differences between
+    neighbouring vertices, which a plain float32 of a large absolute λ would
+    round away. With ``trim``, a mesh where the field is flat keeps only its
+    mean (its delta is ``None``)."""
+    sums = np.zeros(len(counts), dtype=DTYPE)
+    nz = counts > 0
+    if full.size:
+        sums[nz] = np.add.reduceat(full, offs[:-1][nz])
+    means = np.divide(sums, np.maximum(counts, 1))
+    delta = full - np.repeat(means, counts)
+    peak = float(np.max(np.abs(delta))) if delta.size else 0.0
+    floor = _ADJOINT_TRIM_REL * peak
+    per_mesh: list[np.ndarray | None] = []
+    for m in range(len(counts)):
+        seg = delta[offs[m]:offs[m + 1]]
+        if trim and (seg.size == 0 or float(np.max(np.abs(seg))) <= floor):
+            per_mesh.append(None)
+        else:
+            per_mesh.append(seg.astype(np.float32))
+    return per_mesh, means
+
+
+_DC_MATRIX_CACHE_BYTES = 256 << 20
+
+
+def _retain_dc_matrix(assembly: _MeshAssembly, key: tuple, matrix) -> None:
+    """Limit the one cached system, including its backing storage and key."""
+    size = (matrix.indptr.nbytes + matrix.indices.nbytes + matrix.data.nbytes
+            + sum(len(part) for part in key[2:]))
+    if size > _DC_MATRIX_CACHE_BYTES or _available_memory() < 2 << 30:
+        return
+    # After sum_duplicates, SciPy can keep views of arrays nearly twice
+    # the final size. Compact each one directly into immutable storage so
+    # later lookups need not read hundreds of MB to rehash the same bytes.
+    try:
+        for name in ("data", "indices", "indptr"):
+            values = getattr(matrix, name)
+            setattr(matrix, name, np.frombuffer(_MatrixStorage(values), dtype=values.dtype))
+    except MemoryError:
+        return  # The matrix itself is complete and usable without a cache.
+    assembly.dc_matrix = key, matrix
+
+
+def _assemble_dc_matrix(assembly: _MeshAssembly, net_rows, net_cols, net_vals,
+                        n: int, m: int, inverse: np.ndarray | None,
+                        timings: list) -> scipy.sparse.csc_matrix:
+    """Build the isothermal system, or reuse it for an RHS-only edit.
+
+    The mesh triples are fixed for the lifetime of this assembly. Compare
+    the remaining inputs byte for byte, including ground stamps, their
+    order, and the *actual* contraction map. Identity-based node objects
+    and the right-hand side are deliberately absent. Thermal iterations
+    have their own temperature-dependent values and never use this entry.
+    """
+    t0 = time.monotonic()
+    dtype = assembly.mesh_rows.dtype
+    rows = np.asarray(net_rows, dtype=dtype)
+    cols = np.asarray(net_cols, dtype=dtype)
+    vals = np.asarray(net_vals, dtype=DTYPE)
+    # Share a complete immutable remap with the attachment cache.
+    remap = b""
+    if inverse is not None:
+        backing = inverse.base
+        remap = (backing if type(backing) is bytes and inverse.flags.c_contiguous
+                 and inverse.nbytes == len(backing) else inverse.tobytes())
+    key = (n, m, rows.tobytes(), cols.tobytes(), vals.tobytes(), remap)
+    cached = assembly.dc_matrix
+    if cached is not None and cached[0] == key:
+        if _available_memory() < 2 << 30:
+            # The present solve still needs this matrix. Let it go as soon
+            # as that solve finishes if the viewer now needs the memory.
+            assembly.dc_matrix = None
+        _record_stage(timings, "Matrix assembly (cached reuse)", t0)
+        return cached[1]
+    # Drop the previous matrix before allocating the new COO arrays.
+    assembly.dc_matrix = None
+    del cached
+    assemble = getattr(_native, "assemble_csc", None)
+    columns = NotImplemented
+    if assemble is not None:
+        columns = assemble(assembly.mesh_rows, assembly.mesh_cols, assembly.mesh_vals,
+                           rows, cols, vals, inverse, n, m)
+    if columns is not NotImplemented:
+        # The native scatter writes in COO encounter order, including
+        # duplicates. Leave their sorting and summation to the same SciPy
+        # implementation used by coo_matrix.tocsc().
+        matrix = scipy.sparse.csc_matrix(columns, shape=(m, m), dtype=DTYPE)
+        del columns
+        matrix.sum_duplicates()
+        stage = "Matrix assembly (direct CSC)"
+    else:
+        rows = np.concatenate((assembly.mesh_rows, rows))
+        cols = np.concatenate((assembly.mesh_cols, cols))
+        vals = np.concatenate((assembly.mesh_vals, vals))
+        if inverse is not None:
+            rows = inverse[rows]
+            cols = inverse[cols]
+        _record_stage(timings, "COO assembly", t0, f" ({len(vals)} entries)")
+        t0 = time.monotonic()
+        matrix = scipy.sparse.coo_matrix((vals, (rows, cols)), shape=(m, m), dtype=DTYPE).tocsc()
+        del rows, cols, vals
+        stage = "Matrix assembly (COO→CSC)"
+    _retain_dc_matrix(assembly, key, matrix)
+    _record_stage(timings, stage, t0, f" ({matrix.nnz} nonzeros)")
+    return matrix
 
 
 def solve(prob: problem.Problem,
           mesher_config: mesh.Mesher.Config | None = None,
-          thermal: "ThermalConfig | None" = None) -> Solution:
+          thermal: "ThermalConfig | None" = None, *,
+          mesh_disconnected: bool = False) -> Solution:
     """
     Solve the given PCB problem to find voltage and current distribution.
 
@@ -3890,6 +5399,8 @@ def solve(prob: problem.Problem,
             fixed-point loop (self-heating raises copper resistivity, which
             raises the drop, which raises the heating). Omitted or disabled
             leaves the solve bit-identical to before.
+        mesh_disconnected: Also triangulate unpowered copper for the standalone
+            pdnsolver viewer. FYPA draws it from its own geometry records.
 
     Returns:
         A Solution object with the computed results
@@ -3916,54 +5427,56 @@ def solve(prob: problem.Problem,
     _total_t0 = time.monotonic()
     timings: list[tuple[str, float]] = []
 
-    # As a first step, we flatten the Layer-Mesh tree to get a flat list of meshes.
-    # We also keep track of which layer each mesh belongs to.
-    # This will be needed later when we construct the final solution object.
+    # Reachable copper and the network filter depend only on the same
+    # ordered geometry, connection groups and source flags as the mesh.
+    # Check their fingerprint before building any spatial indices.
     _t0 = time.monotonic()
-    log.info("Constructing connectivity graph and finding connected layers")
-    strtrees = construct_strtrees_from_layers(prob.layers)
-    # Cache id(layer)→index so the O(L) prob.layers.index(...) call sites
-    # (connectivity graph, dead-terminal filter, node indexer) all share
-    # one O(1) dict lookup instead of doing a linear search per connection.
     layer_to_index = {id(layer): i for i, layer in enumerate(prob.layers)}
-    # Resolve every connection point → layer.geoms indices ONCE (one vectorised
-    # STRtree query per layer); the connectivity graph and the dead-terminal
-    # filter both consume this instead of each re-testing point-in-polygon.
-    conn_geoms = resolve_connection_geoms(prob, strtrees, layer_to_index)
-    connectivity_graph = ConnectivityGraph.create_from_problem(
-        prob, strtrees, conn_geoms)
-    connected_layer_mesh_pairs = find_connected_layer_geom_indices(connectivity_graph)
-    _record_stage(timings, "Connectivity graph", _t0)
-
-    # Mesh + Laplacian assembly - the dominant solve cost, and a pure function
-    # of geometry / conductance / connection seeds / mesher config. Reuse the
-    # cached result when those are unchanged (a value-only re-solve: only the
-    # source/sink magnitudes differ, which touch the RHS alone). Everything
-    # after this block is rebuilt fresh regardless - see _MeshAssembly.
     _fp = _mesh_assembly_fingerprint(
-        prob, mesher.config, connected_layer_mesh_pairs)
-    _cached = None
-    with _mesh_assembly_lock:
-        if (_mesh_assembly_cache is not None
-                and _mesh_assembly_cache.fingerprint == _fp):
-            _cached = _mesh_assembly_cache
+        prob, mesher.config, mesh_disconnected=mesh_disconnected)
+    _cached = _lookup_mesh_assembly(_fp)
+    _record_stage(timings, "Mesh fingerprint", _t0)
 
     if _cached is not None:
         _t0 = time.monotonic()
-        log.info("Reusing cached mesh + Laplacian assembly (value-only re-solve)")
+        if _cached.fingerprint != _fp:
+            log.info("Reusing mesh, rebuilding Laplacian for changed sheet conductances")
+            _cached = _rebuild_laplacian(_cached, prob.layers, _fp)
+            _record_stage(timings, "Laplace operator construction", _t0)
+            _t0 = time.monotonic()
+        else:
+            log.info("Reusing cached mesh + Laplacian assembly (value-only re-solve)")
         meshes = _cached.meshes
         mesh_index_to_layer_index = _cached.mesh_index_to_layer_index
         disconnected_meshes_by_layer = _cached.disconnected_meshes_by_layer
         vindex = _cached.vindex
-        mesh_rows = _cached.mesh_rows
-        mesh_cols = _cached.mesh_cols
-        mesh_vals = _cached.mesh_vals
+        assembly = _cached
         _prebuilt_kdtrees = (_cached.layer_to_kdtree, _cached.layer_to_globals)
+        _pad_members = _cached.pad_members
         _record_stage(timings, "Mesh + Laplacian (cached reuse)", _t0,
-                      f" ({len(meshes)} mesh(es), {len(mesh_vals)} entries)")
+                      f" ({len(meshes)} mesh(es), {len(assembly.mesh_vals)} entries)")
     else:
+        _t0 = time.monotonic()
+        log.info("Constructing connectivity graph and finding connected layers")
+        strtrees = construct_strtrees_from_layers(prob.layers)
+        conn_geoms = resolve_connection_geoms(prob, strtrees, layer_to_index)
+        connected_layer_mesh_pairs = find_connected_layer_geom_indices(
+            ConnectivityGraph.create_from_problem(prob, strtrees, conn_geoms))
+        _record_stage(timings, "Connectivity graph", _t0)
+
+        _t0 = time.monotonic()
+        live_network_indices = tuple(
+            i for i, net in enumerate(prob.networks)
+            if not network_has_a_dead_terminal(
+                net, prob, connected_layer_mesh_pairs, strtrees, layer_to_index, conn_geoms)
+        )
+        del conn_geoms
+        _record_stage(timings, "Network filtering", _t0,
+                      f" ({len(live_network_indices)}/{len(prob.networks)} kept)")
+
         # One worker pool for BOTH meshing passes - spawns/re-imports at most once.
         _mesh_pool = _SharedMeshPool()
+        meshed = False
         try:
             _t0 = time.monotonic()
             log.info("Meshing the connected components")
@@ -3972,15 +5485,19 @@ def solve(prob: problem.Problem,
                                             strtrees, shared_pool=_mesh_pool)
             _record_stage(timings, "Connected meshing", _t0, f" ({len(meshes)} mesh(es))")
 
-            _t0 = time.monotonic()
-            log.info("Meshing the disconnected components")
-            disconnected_meshes_by_layer = \
-                generate_disconnected_meshes(prob, connected_layer_mesh_pairs,
-                                             shared_pool=_mesh_pool)
-            _n_disc = sum(len(m) for m in disconnected_meshes_by_layer)
-            _record_stage(timings, "Disconnected meshing", _t0, f" ({_n_disc} mesh(es))")
+            if mesh_disconnected:
+                _t0 = time.monotonic()
+                log.info("Meshing the disconnected components")
+                disconnected_meshes_by_layer = generate_disconnected_meshes(
+                    prob, connected_layer_mesh_pairs, shared_pool=_mesh_pool)
+                _n_disc = sum(len(m) for m in disconnected_meshes_by_layer)
+                _record_stage(timings, "Disconnected meshing", _t0, f" ({_n_disc} mesh(es))")
+            else:
+                disconnected_meshes_by_layer = [[] for _ in prob.layers]
+            meshed = True
         finally:
-            _mesh_pool.close()
+            _mesh_pool.release(success=meshed)
+        del strtrees
 
         # In the next step, we assign a global index to each vertex in every mesh.
         # This is needed since we need to somehow map the vertex indices to the
@@ -3988,6 +5505,14 @@ def solve(prob: problem.Problem,
         _t0 = time.monotonic()
         log.info("Indexing vertices and connections")
         vindex = VertexIndexer.create(meshes)
+        if (os.getenv("FYPA_CUDSS") == "1"
+                and not (thermal is not None and thermal.enabled)):
+            try:
+                from fypa._cudss import prepare
+            except ImportError:
+                pass  # Selection below will report a missing backend.
+            else:
+                prepare(vindex.n_vertices, _available_memory)
         _record_stage(timings, "Vertex indexing", _t0,
                       f" ({vindex.n_vertices} vertices)")
 
@@ -4018,42 +5543,39 @@ def solve(prob: problem.Problem,
         _record_stage(timings, "KDTree construction", _t0)
         _prebuilt_kdtrees = (layer_to_kdtree, layer_to_globals)
 
-        _store = _MeshAssembly(
+        assembly = _MeshAssembly(
             _fp, meshes, mesh_index_to_layer_index,
             disconnected_meshes_by_layer, vindex,
             mesh_rows, mesh_cols, mesh_vals,
-            layer_to_kdtree, layer_to_globals,
+            layer_to_kdtree, layer_to_globals, live_network_indices,
         )
         with _mesh_assembly_lock:
-            _mesh_assembly_cache = _store
+            _mesh_assembly_cache = assembly
+        _pad_members = assembly.pad_members
 
-    _t0 = time.monotonic()
     log.info("Processing lumped element networks")
-    # Now we need to filter out the lumped element networks that are not connected
-    # to any of the meshes that we are driving with a source.
-    filtered_networks = [
-        net
-        for net in prob.networks
-        if not network_has_a_dead_terminal(
-            net, prob, connected_layer_mesh_pairs, strtrees, layer_to_index,
-            conn_geoms,
-        )
-    ]
-    _record_stage(timings, "Network filtering", _t0,
-                  f" ({len(filtered_networks)}/{len(prob.networks)} kept)")
+    # Retain indices only. Read every node and element from this solve.
+    filtered_networks = [prob.networks[i] for i in assembly.live_network_indices]
     _log_network_breakdown(filtered_networks, prob.networks)
     # Next, we construct the _internal_ system of equations for each of the
     # network.
     _t0 = time.monotonic()
     log.info("Constructing node index for networks")
+    # Coarsening broad pours must not allow a Draft solve to silently
+    # attach a misplaced terminal farther from copper than Standard would.
+    warning_size = mesher.config.maximum_size
+    if 0 < mesher.config.small_polygon_maximum_size < warning_size:
+        warning_size = mesher.config.small_polygon_maximum_size
     node_indexer = NodeIndexer.create(
         prob, meshes, mesh_index_to_layer_index, vindex, filtered_networks,
         layer_to_index=layer_to_index,
         # A pin more than a few mesh cells from any copper vertex on its net
         # isn't really on that copper - flag it rather than silently snapping.
-        off_copper_threshold_mm=_OFF_COPPER_WARN_FACTOR * mesher.config.maximum_size,
+        off_copper_threshold_mm=_OFF_COPPER_WARN_FACTOR * warning_size,
         # Reuse the cached (or freshly-built) per-layer KDTrees.
         prebuilt_kdtrees=_prebuilt_kdtrees,
+        pad_members_cache=_pad_members,
+        assembly=assembly,
     )
     _record_stage(timings, "Node indexing", _t0)
 
@@ -4094,9 +5616,24 @@ def solve(prob: problem.Problem,
 
     _t0 = time.monotonic()
     log.info("Processing networks")
+    run_thermal = thermal is not None and thermal.enabled and bool(meshes)
+    requested_gpu = os.getenv("FYPA_CUDSS") == "1"
+    # A few unsymmetric stamps (regulators, remote sense) are kept out of the
+    # matrix as rank-one terms so the symmetric factorisation still applies
+    # (see _LowRank). cuDSS factorises the unsymmetric system itself.
+    n_unsym = sum(
+        isinstance(e, problem.VoltageRegulator)
+        + (isinstance(e, (problem.VoltageSource, problem.VoltageRegulator))
+           and e.has_remote_sense)
+        for net in filtered_networks for e in net.elements)
+    terms: list | None = None
+    if (_HAVE_PARDISO and 0 < n_unsym <= _LOW_RANK_MAX
+            and not (requested_gpu and not run_thermal)):
+        terms = []
     for network in filtered_networks:
         stamp_network_into_system(
             network, node_indexer, net_rows, net_cols, net_vals, r,
+            low_rank=terms,
         )
     _record_stage(timings, "Network stamping", _t0)
 
@@ -4118,25 +5655,6 @@ def solve(prob: problem.Problem,
             log.debug(f"  ground reference at internal node {i_gnd}")
     setup_ground_nodes(ground_indices, N, net_rows, net_cols, net_vals, r)
 
-    # --- COO assembly: stitch mesh + network stamps into one triple -------
-    _t0 = time.monotonic()
-    log.info("Assembling COO triples")
-    # Match the network stamps to the mesh triples' index dtype (int32 for any
-    # real board) so the concatenation doesn't promote everything back to int64.
-    _idx_dtype = mesh_rows.dtype
-    all_rows = np.concatenate([
-        mesh_rows,
-        np.asarray(net_rows, dtype=_idx_dtype),
-    ])
-    all_cols = np.concatenate([
-        mesh_cols,
-        np.asarray(net_cols, dtype=_idx_dtype),
-    ])
-    all_vals = np.concatenate([
-        mesh_vals,
-        np.asarray(net_vals, dtype=DTYPE),
-    ])
-    _record_stage(timings, "COO assembly", _t0, f" ({len(all_vals)} entries)")
 
     # Equipotential-patch contraction. Each directive terminal couples into
     # its pad as an equipotential patch: node_indexer.vertex_groups lists,
@@ -4149,11 +5667,9 @@ def solve(prob: problem.Problem,
     # duplicate (i, j) entries, which is exactly the row/column merge a node
     # contraction needs; the RHS is summed the same way with bincount.
     _t0 = time.monotonic()
-    contraction = _build_contraction(N, node_indexer.vertex_groups)
+    contraction = node_indexer._contraction(N)
     if contraction is not None:
         inverse, M = contraction
-        solve_rows = inverse[all_rows]
-        solve_cols = inverse[all_cols]
         # Sum each original RHS entry into its reduced slot. bincount is the
         # vectorised form of this scatter-add - far faster than np.add.at,
         # which falls back to an unbuffered element-by-element loop.
@@ -4167,20 +5683,20 @@ def solve(prob: problem.Problem,
         )
     else:
         inverse, M = None, N
-        solve_rows, solve_cols, r_solve = all_rows, all_cols, r
+        r_solve = r
         _record_stage(timings, "Equipotential-patch contraction", _t0,
                       " (none)")
 
-    # --- Sparse matrix build: COO → CSC -----------------------------------
-    # The single COO→CSC pass sums duplicate (i, j) entries - this is what
-    # makes assembly dramatically faster than the previous lil_matrix path.
-    _t0 = time.monotonic()
-    log.info("Building sparse matrix (COO → CSC)")
-    L_csc = scipy.sparse.coo_matrix(
-        (all_vals, (solve_rows, solve_cols)), shape=(M, M), dtype=DTYPE,
-    ).tocsc()
-    _record_stage(timings, "Matrix assembly (COO→CSC)", _t0,
-                  f" ({L_csc.nnz} nonzeros)")
+    # With rank-one terms this is the symmetric part S of the system, and
+    # ``low_rank`` carries the rest. If the symmetric route is abandoned
+    # ``L_csc`` becomes the assembled unsymmetric system and ``low_rank``
+    # is cleared; ``unsym_terms`` keeps the terms for later reassembly.
+    L_csc = _assemble_dc_matrix(
+        assembly, net_rows, net_cols, net_vals, N, M, inverse, timings,
+    )
+    low_rank = _LowRank.build(terms, inverse, M) if terms else None
+    unsym_terms = low_rank
+    base_csc = L_csc
 
     # --- Linear solve -----------------------------------------------------
     _t0 = time.monotonic()
@@ -4196,6 +5712,10 @@ def solve(prob: problem.Problem,
         or (isinstance(e, problem.VoltageSource) and e.has_remote_sense)
         for net in filtered_networks for e in net.elements
     )
+    if terms is not None and low_rank is None:
+        # Every unsymmetric term vanished on the contracted system (a zero
+        # gain, a sense point on its own output pad): it is symmetric.
+        matrix_is_symmetric = True
     # Direct sparse LU first - fast (~1 s on a 400K matrix) and exact when
     # the system is well-conditioned, which it almost always is. The MNA
     # matrix here is symmetric indefinite: Laplacian (PSD) + lumped Resistor
@@ -4255,33 +5775,71 @@ def solve(prob: problem.Problem,
             return "voltage-source current variable (MNA Lagrange row)"
         return "ground-reference variable (an isolated subsystem)"
 
-    v_solve, solver_method, solver_iterations, residual_norm = _solve_robust(
-        L_csc, r_solve, symmetric=matrix_is_symmetric,
-        row_describer=_describe_solver_row,
-    )
-    # Expand the reduced solution back to the full N-variable space so every
-    # downstream consumer (per-layer ZeroForms, diagnostics) is unchanged -
-    # the vertices in a pad group all receive their patch's single solved
-    # potential.
-    v = v_solve[inverse] if inverse is not None else v_solve
-    _record_stage(timings, "Linear solve", _t0,
-                  f" (method={solver_method}, iter={solver_iterations}, N={M})")
+    def _try_low_rank(matrix) -> "tuple[np.ndarray, float] | None":
+        """Solve through the symmetric factor. A failure abandons that route
+        for the rest of this solve and releases the factor for the LU."""
+        nonlocal low_rank
+        solved = _solve_low_rank(matrix, r_solve, low_rank)
+        if solved is None:
+            low_rank = None
+            _free_cpu_factors()
+        return solved
+
+    def _initial_solve(factor: "_HeldUnsymFactor | None" = None, gpu=None,
+                       solved=None):
+        if solved is not None:
+            reduced, norm = solved
+            method, iters = _LOW_RANK_METHOD, 1
+        elif gpu is None:
+            reduced, method, iters, norm = _solve_robust(
+                L_csc, r_solve, symmetric=matrix_is_symmetric,
+                row_describer=_describe_solver_row, forward_factor=factor,
+            )
+        else:
+            reduced, iters, norm = gpu.x, 1, gpu.norm
+            method = "cudss-sym" if matrix_is_symmetric else "cudss"
+        # Expand to full nodes: a pad's vertices share a single potential.
+        full = reduced[inverse] if inverse is not None else reduced
+        _record_stage(timings, "Linear solve", _t0,
+                      f" (method={method}, iter={iters}, N={M})")
+        return full, method, norm
 
     # --- Coupled electro-thermal loop (opt-in) ----------------------------
     # Re-solves with per-triangle conductance derived from the previous
     # iteration's power density. Everything geometric is reused: the meshes,
     # the vertex indexer, the KDTrees, the node indexing, the network stamps
     # and the contraction map are all unchanged, because only the copper's
-    # conductance moves. Per iteration we rebuild just the mesh Laplacian
-    # values, restitch the COO triple and refactorise.
+    # conductance moves. Per iteration we recompute just the mesh Laplacian
+    # values, sum them into the fixed CSC pattern and refactorise
+    # numerically (PARDISO keeps the analysis of the unchanged pattern).
     thermal_iterations = 0
     thermal_converged = True
+    clamped_any = False
+    # The LU of the last thermal iterate, kept for the transposed adjoints.
+    thermal_lu: _HeldUnsymFactor | None = None
     tri_rise: np.ndarray | None = None
     # The per-triangle conductance the final L_csc was assembled with (only
     # when the thermal loop ran; otherwise it is each mesh's layer value).
     final_tri_cond: np.ndarray | None = None
     max_rise_c = 0.0
-    if thermal is not None and thermal.enabled and meshes:
+    # Do not carry a second native factorisation into a different solve.
+    # The symmetric path evicts a previous LU under its own lock.
+    cudss_skipped = "thermal" if requested_gpu and run_thermal else ""
+    if not requested_gpu or run_thermal:
+        _drop_gpu_cache()
+        if requested_gpu:
+            log.info("Using CPU factors for the coupled electro-thermal solve.")
+    if ((not _HAVE_PARDISO and not requested_gpu) or
+            (not matrix_is_symmetric and low_rank is None
+             and (_sym_solver is not None or run_thermal))):
+        _free_cpu_factors()
+    if run_thermal:
+        # L changes in this loop. Never pass the initial LU to the final
+        # adjoints. Isothermal solves instead run immediately before them.
+        solved = _try_low_rank(L_csc) if low_rank is not None else None
+        if solved is None and unsym_terms is not None:
+            L_csc = unsym_terms.full_matrix(L_csc)
+        v, solver_method, residual_norm = _initial_solve(solved=solved)
         _t0 = time.monotonic()
         log.info("Starting coupled electro-thermal iteration")
         xys_all, tris_all, tri_mesh_ids = global_triangle_arrays(meshes, vindex)
@@ -4308,7 +5866,6 @@ def solve(prob: problem.Problem,
             # p is W/mm²; h is W/(m²·K) → 1e6 mm²/m². R_th [K·mm²/W] = 1e6/h.
             r_th = (1.0e6 / h) if h > 0.0 else 0.0
             tri_rise = np.zeros(tris_all.shape[0], dtype=DTYPE)
-            clamped_any = False
             board = getattr(thermal, "board", None)
             if board is not None:
                 # Per-triangle area, centroid and thermal layer, fixed for
@@ -4334,90 +5891,128 @@ def solve(prob: problem.Problem,
                         "board thermal model; its heat is left out.",
                         SolverWarning, stacklevel=2)
                 layer_index_of = {id(lay): i for i, lay in enumerate(prob.layers)}
+                # Each iteration uses the same grid. A custom board may
+                # only implement the original one-shot lookup.
+                prepare = getattr(board, "prepare_triangles", None)
+                rise_for = (prepare(tri_tlayer, tri_cx, tri_cy) if prepare is not None
+                            else partial(board.rise_for, tri_tlayer, tri_cx, tri_cy))
+                del _p0, _p1, _p2, tri_tlayer, tri_cx, tri_cy
+            del tri_mesh_ids
 
-            for _it in range(int(thermal.max_iterations)):
-                # Power density from the *current* solution and the
-                # conductance that produced it.
-                cur_cond = base_tri_cond * (
-                    amb_factor / (1.0 + alpha * (amb + tri_rise - 20.0))
-                )
-                p_areal = triangle_power_density(
-                    xys_all, tris_all, cur_cond, v,
-                )
-                if board is not None:
-                    pt_l, pt_x, pt_y, pt_w = _lumped_heat_sources(
-                        filtered_networks, node_indexer, v, layer_index_of,
-                        _pl_map)
-                    raw_rise = board.rise_for(
-                        tri_tlayer, tri_cx, tri_cy, p_areal * tri_area,
-                        pt_l, pt_x, pt_y, pt_w)
-                else:
-                    raw_rise = p_areal * r_th
-                n_clamped = int(np.count_nonzero(raw_rise > thermal.max_rise_c))
-                if n_clamped:
-                    clamped_any = True
-                    np.clip(raw_rise, 0.0, thermal.max_rise_c, out=raw_rise)
-                new_rise = (
-                    thermal.relaxation * raw_rise
-                    + (1.0 - thermal.relaxation) * tri_rise
-                )
-                delta = float(np.max(np.abs(new_rise - tri_rise))) \
-                    if new_rise.size else 0.0
-                tri_rise = new_rise
-                thermal_iterations = _it + 1
+            # Only the copper's conductance changes from one iteration to the
+            # next, so the triangles' cotangent weights, every matrix entry's
+            # position and its slot in the CSC are fixed: work them out once,
+            # and per iteration just rescale the weights and sum them into
+            # place. The unchanged pattern also lets PARDISO keep its
+            # analysis and refactorise numerically only.
+            lap_geom = _laplace_geometry(
+                assembly, xys_all, tris_all, base_tri_cond, _layer_cond)
+            _et_rows = np.concatenate([
+                assembly.mesh_rows, np.asarray(net_rows, dtype=lap_geom.idx_dtype)])
+            _et_cols = np.concatenate([
+                assembly.mesh_cols, np.asarray(net_cols, dtype=lap_geom.idx_dtype)])
+            if inverse is not None:
+                _et_rows = inverse[_et_rows]
+                _et_cols = inverse[_et_cols]
+            refill = _CscRefill(_et_rows, _et_cols, M, template=base_csc)
+            del _et_rows, _et_cols
+            net_vals_arr = np.asarray(net_vals, dtype=DTYPE)
+            _depth = int(getattr(thermal, "acceleration_depth", 0) or 0)
+            accel = (_Anderson(_depth, float(thermal.relaxation))
+                     if _depth > 0 else None)
 
-                # Re-assemble with the updated conductance and re-solve.
-                upd_cond = base_tri_cond * (
-                    amb_factor / (1.0 + alpha * (amb + tri_rise - 20.0))
-                )
-                mesh_rows_t, mesh_cols_t, mesh_vals_t = \
-                    process_mesh_laplace_operators(
-                        meshes, _layer_cond.tolist(), vindex,
-                        tri_conductance=upd_cond,
+            try:
+                for _it in range(int(thermal.max_iterations)):
+                    # Power density from the *current* solution and the
+                    # conductance that produced it.
+                    cur_cond = base_tri_cond * (
+                        amb_factor / (1.0 + alpha * (amb + tri_rise - 20.0))
                     )
-                all_vals_t = np.concatenate([
-                    mesh_vals_t, np.asarray(net_vals, dtype=DTYPE),
-                ])
-                all_rows_t = np.concatenate([
-                    mesh_rows_t, np.asarray(net_rows, dtype=mesh_rows_t.dtype),
-                ])
-                all_cols_t = np.concatenate([
-                    mesh_cols_t, np.asarray(net_cols, dtype=mesh_cols_t.dtype),
-                ])
-                if inverse is not None:
-                    rows_t = inverse[all_rows_t]
-                    cols_t = inverse[all_cols_t]
-                else:
-                    rows_t, cols_t = all_rows_t, all_cols_t
-                L_t = scipy.sparse.coo_matrix(
-                    (all_vals_t, (rows_t, cols_t)), shape=(M, M), dtype=DTYPE,
-                ).tocsc()
-                v_solve, solver_method, solver_iterations, residual_norm = \
-                    _solve_robust(
-                        L_t, r_solve, symmetric=matrix_is_symmetric,
-                        row_describer=_describe_solver_row,
+                    p_areal = triangle_power_density(
+                        xys_all, tris_all, cur_cond, v,
                     )
-                v = v_solve[inverse] if inverse is not None else v_solve
-                L_csc = L_t
-                final_tri_cond = upd_cond
+                    if board is not None:
+                        pt_l, pt_x, pt_y, pt_w = _lumped_heat_sources(
+                            filtered_networks, node_indexer, v, layer_index_of,
+                            _pl_map)
+                        raw_rise = rise_for(p_areal * tri_area, pt_l, pt_x, pt_y, pt_w)
+                    else:
+                        raw_rise = p_areal * r_th
+                    n_clamped = int(np.count_nonzero(raw_rise > thermal.max_rise_c))
+                    if n_clamped:
+                        clamped_any = True
+                        np.clip(raw_rise, 0.0, thermal.max_rise_c, out=raw_rise)
+                    new_rise = (
+                        thermal.relaxation * raw_rise
+                        + (1.0 - thermal.relaxation) * tri_rise
+                    )
+                    # How far the plain relaxed step moves: the convergence
+                    # measure, whichever step is then taken.
+                    delta = float(np.max(np.abs(new_rise - tri_rise))) \
+                        if new_rise.size else 0.0
+                    moved = delta
+                    if accel is not None and delta >= thermal.tolerance_c:
+                        new_rise = accel.step(tri_rise, raw_rise - tri_rise)
+                        np.clip(new_rise, 0.0, thermal.max_rise_c, out=new_rise)
+                        moved = float(np.max(np.abs(new_rise - tri_rise)))
+                    tri_rise = new_rise
+                    thermal_iterations = _it + 1
 
-                max_rise_c = float(np.max(tri_rise)) if tri_rise.size else 0.0
-                log.info(
-                    "  thermal iter %d: max rise %.2f K (moved %.3f K)",
-                    thermal_iterations, max_rise_c, delta,
-                )
-                if delta < thermal.tolerance_c:
-                    break
-            else:
-                thermal_converged = False
-                warnings.warn(
-                    f"Electro-thermal iteration did not converge in "
-                    f"{thermal.max_iterations} iterations (last change "
-                    f"{delta:.3f} K > tolerance {thermal.tolerance_c} K). "
-                    f"The reported temperature rise and IR drop are the last "
-                    f"iterate, not a converged answer.",
-                    SolverWarning, stacklevel=2,
-                )
+                    # Re-assemble with the updated conductance and re-solve.
+                    upd_cond = base_tri_cond * (
+                        amb_factor / (1.0 + alpha * (amb + tri_rise - 20.0))
+                    )
+                    L_t = refill.thermal_matrix(lap_geom, upd_cond, net_vals_arr)
+                    solved = _try_low_rank(L_t) if low_rank is not None else None
+                    if solved is not None:
+                        v_solve, residual_norm = solved
+                        solver_method = _LOW_RANK_METHOD
+                    else:
+                        if unsym_terms is not None:
+                            L_t = unsym_terms.full_matrix(L_t)
+                        if not matrix_is_symmetric and _HAVE_PARDISO:
+                            # One analysis for the whole loop: each iteration has
+                            # new values on the same pattern.
+                            _A_t = L_t.tocsr()
+                            if thermal_lu is None or not thermal_lu.refactor(_A_t):
+                                if thermal_lu is not None:
+                                    thermal_lu.free()
+                                thermal_lu = _HeldUnsymFactor(_A_t)
+                            del _A_t
+                        v_solve, solver_method, _, residual_norm = \
+                            _solve_robust(
+                                L_t, r_solve, symmetric=matrix_is_symmetric,
+                                row_describer=_describe_solver_row,
+                                forward_factor=thermal_lu,
+                            )
+                        if thermal_lu is not None and solver_method != "pardiso":
+                            thermal_lu.free()
+                            thermal_lu = None
+                    v = v_solve[inverse] if inverse is not None else v_solve
+                    L_csc = L_t
+                    final_tri_cond = upd_cond
+
+                    max_rise_c = float(np.max(tri_rise)) if tri_rise.size else 0.0
+                    log.info(
+                        "  thermal iter %d: max rise %.2f K (moved %.3f K)",
+                        thermal_iterations, max_rise_c, moved,
+                    )
+                    if delta < thermal.tolerance_c:
+                        break
+                else:
+                    thermal_converged = False
+                    warnings.warn(
+                        f"Electro-thermal iteration did not converge in "
+                        f"{thermal.max_iterations} iterations (last change "
+                        f"{delta:.3f} K > tolerance {thermal.tolerance_c} K). "
+                        f"The reported temperature rise and IR drop are the last "
+                        f"iterate, not a converged answer.",
+                        SolverWarning, stacklevel=2,
+                    )
+            except BaseException:
+                if thermal_lu is not None:
+                    thermal_lu.free()
+                raise
             if clamped_any:
                 warnings.warn(
                     f"Electro-thermal: one or more triangles hit the "
@@ -4427,6 +6022,9 @@ def solve(prob: problem.Problem,
                     f"too low - treat the hot spots as suspect.",
                     SolverWarning, stacklevel=2,
                 )
+            # The slot map and weights are as large as the COO triple; free
+            # them before the adjoint solves.
+            del refill, lap_geom
         _record_stage(
             timings, "Electro-thermal iteration", _t0,
             f" ({thermal_iterations} iter, max rise {max_rise_c:.2f} K)",
@@ -4440,7 +6038,7 @@ def solve(prob: problem.Problem,
     # pdnsolver.sensitivity). Solved against the final L_csc, so thermal
     # conductances are held at their converged values.
     sensitivity: dict[str, dict] = {}
-    adjoint_fields: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    adjoint_fields: dict[str, _AdjointField] = {}
     targets = []
     for key, elem in prob.sensitivity_targets:
         if not isinstance(elem, problem.CurrentSource):
@@ -4450,45 +6048,131 @@ def solve(prob: problem.Problem,
         if i_f is None or i_t is None or i_f == i_t:
             continue  # its network was dropped (dead terminal)
         targets.append((key, elem, i_f, i_t))
-    if targets:
-        _t0 = time.monotonic()
-        log.info("Solving %d adjoint system(s) for copper sensitivity",
-                 len(targets))
-        n_vert = vindex.n_vertices
-        for b0 in range(0, len(targets), _ADJOINT_BATCH):
-            batch = targets[b0:b0 + _ADJOINT_BATCH]
-            G = np.zeros((M, len(batch)), dtype=DTYPE)
-            for j, (_key, _elem, i_f, i_t) in enumerate(batch):
-                # The contraction sums rows the same way it sums r.
-                rf = inverse[i_f] if inverse is not None else i_f
-                rt = inverse[i_t] if inverse is not None else i_t
-                G[rf, j] += 1.0
-                G[rt, j] -= 1.0
-            lam_red = _solve_transposed_multi(
-                L_csc, G, matrix_is_symmetric,
-                row_describer=_describe_solver_row,
-            )
-            offs = vindex.mesh_vertex_offsets
-            counts = np.diff(offs)
-            for j, (key, elem, i_f, i_t) in enumerate(batch):
-                col = lam_red[:, j]
-                full = (col[inverse] if inverse is not None else col)[:n_vert]
-                # Store float32 deltas from a float64 per-mesh mean: the ROI
-                # reads differences between neighbouring vertices, which a
-                # plain float32 of a large absolute λ would round away.
-                sums = np.zeros(len(counts), dtype=DTYPE)
-                nz = counts > 0
-                if n_vert:
-                    sums[nz] = np.add.reduceat(full, offs[:-1][nz])
-                means = np.divide(sums, np.maximum(counts, 1))
-                delta = (full - np.repeat(means, counts)).astype(np.float32)
-                adjoint_fields[key] = (delta, means)
+    sensitivity_skipped = ""
+    # Group only after mapping terminals onto the contracted system. The
+    # number of distinct columns sets the batch and factor lifetimes.
+    groups = tuple(getattr(prob, "sensitivity_groups", ()) or ())
+    units = _adjoint_units(targets, inverse, groups, share=_ADJOINT_SHARE_TERMINALS)
+    batch_size = max(1, int(_ADJOINT_BATCH))
+    trim = _ADJOINT_TRIM_FIELDS
+    # After a thermal loop on the LU route the last iterate's factor is
+    # already here: its transpose serves the adjoints.
+    held: _HeldUnsymFactor | None = thermal_lu
+    held_forward = True
+    gpu = None
+    try:
+        if requested_gpu and not run_thermal:
+            try:
+                from fypa import _cudss
+            except ImportError as exc:
+                log.warning("cuDSS backend unavailable (%s). Using CPU.", exc)
+            else:
+                if L_csc.shape[0] < _cudss._MIN_DOF:
+                    cudss_skipped = "small"
+                gpu = _cudss.forward(
+                    L_csc, r_solve, matrix_is_symmetric, run_thermal,
+                    _csr_fingerprint, _available_memory,
+                    _DIRECT_SOLVE_REL_TOL, _DIRECT_SOLVE_ABS_TOL_FLOOR)
+        if gpu is not None and (_sym_solver is not None or _unsym_cache is not None):
+            _free_cpu_factors()
+        solved = None
+        if not run_thermal and gpu is None and low_rank is not None:
+            solved = _try_low_rank(L_csc)
+            if solved is None:
+                L_csc = unsym_terms.full_matrix(L_csc)
+        if (gpu is None and not matrix_is_symmetric and _HAVE_PARDISO
+                and low_rank is None and held is None
+                and (not run_thermal or len(units) > batch_size)):
+            _configure_mkl_threads()
+            try:
+                if run_thermal:
+                    held, held_forward = _HeldUnsymFactor(L_csc.T), False
+                else:
+                    held = _take_forward_factor(L_csc)
+            except Exception as e:
+                log.warning("Could not hold PARDISO factor (%s) - "
+                            "factorising per batch.", e)
+        if not run_thermal:
+            v, solver_method, residual_norm = _initial_solve(held, gpu, solved)
+            if held is not None and solver_method != "pardiso":
+                held.free()
+                held = None
+        # A near-singular forward system also makes Lᵀ unreliable.
+        forward_ok = residual_norm <= max(
+            _DIRECT_SOLVE_ABS_TOL_FLOOR,
+            _DIRECT_SOLVE_REL_TOL * float(np.linalg.norm(r_solve)))
+        if targets and not forward_ok:
+            sensitivity_skipped = (
+                f"the solve did not reach its accuracy tolerance "
+                f"(method {solver_method}): the board matrix is near-singular, "
+                f"so copper-sensitivity results would be unreliable")
+            log.warning(
+                "Skipping the %d copper-sensitivity solve(s): %s. Fix the copper "
+                "the worst-residual list points at and solve again.",
+                len(targets), sensitivity_skipped)
+        elif targets:
+            _t0 = time.monotonic()
+            group_of = {k: name for name, keys in groups for k in keys}
+            n_batches = -(-len(units) // batch_size)
+            log.info("Solving %d adjoint system(s) for copper sensitivity "
+                     "(%d load(s), %d batch(es) of up to %d)", len(units),
+                     len(targets), n_batches, batch_size)
+            for key, elem, i_f, i_t in targets:
                 sensitivity[key] = {
                     "objective_v": float(v[i_f] - v[i_t]),
                     "current_a": float(elem.current),
                 }
+                if key in group_of:
+                    sensitivity[key]["field_group"] = group_of[key]
+            kept = total = 0
+            cache_fields = n_batches == 1 and (
+                gpu is not None
+                or solver_method in {"pardiso-sym", "pardiso", _LOW_RANK_METHOD})
+            for b0 in range(0, len(units), batch_size):
+                chunk = units[b0:b0 + batch_size]
+                columns = tuple(rhs for rhs, _keys in chunk)
+                fields = _adjoint_fields(
+                    L_csc, columns, matrix_is_symmetric, inverse,
+                    vindex.mesh_vertex_offsets, trim=trim,
+                    row_describer=_describe_solver_row,
+                    factor=held, transpose_factor=held_forward,
+                    cache=cache_fields, gpu_result=gpu, low_rank=low_rank,
+                )
+                if gpu is not None and gpu.failed:
+                    solver_method = ("cudss-sym+cpu-adjoint" if matrix_is_symmetric
+                                     else "cudss+cpu-adjoint")
+                if held is not None and held._solver is None:
+                    held = None  # A rejected factor was freed during recovery.
+                log.info("Copper sensitivity: batch %d/%d done (%d/%d "
+                         "systems, %.0fs elapsed)", b0 // batch_size + 1,
+                         n_batches, b0 + len(chunk), len(units),
+                         time.monotonic() - _t0)
+                for (_, keys), (per_mesh, means) in zip(chunk, fields, strict=True):
+                    # Reuse a field within this result. Never expose a cached
+                    # array to edits made through a previous or future result.
+                    if cache_fields:
+                        per_mesh = [d.copy() if d is not None else None for d in per_mesh]
+                    if trim:
+                        total += len(per_mesh)
+                        kept += sum(d is not None for d in per_mesh)
+                    for key in keys:
+                        adjoint_fields[key] = per_mesh, means
+                del fields
+            if trim:
+                log.info("Copper sensitivity: fields kept on %d of %d mesh "
+                         "slot(s); the rest are flat", kept, total)
+        if (held is not None and not run_thermal and forward_ok
+                and _cache_forward_factor(held)):
+            held = None  # Exclusive ownership returned to the cache.
+    finally:
+        if gpu is not None:
+            gpu.finish()
+        if held is not None:
+            held.free()
+    if targets and forward_ok:
         _record_stage(timings, "Adjoint (sensitivity) solves", _t0,
-                      f" ({len(targets)} target(s))")
+                      f" ({len(units)} system(s) for {len(targets)} "
+                      f"load(s))")
 
     # --- Solver diagnostics ----------------------------------------------
     # The residual is measured against the system actually solved (reduced
@@ -4508,8 +6192,14 @@ def solve(prob: problem.Problem,
         residual_norm=residual_norm,
         method=solver_method,
         thermal_iterations=thermal_iterations,
+        thermal_ambient_c=float(thermal.ambient_c) if thermal_iterations else None,
+        thermal_spreading=bool(thermal_iterations and getattr(thermal, "board", None) is not None),
         thermal_converged=thermal_converged,
+        thermal_clamped=clamped_any,
         max_temperature_rise_c=max_rise_c,
+        sensitivity_skipped=sensitivity_skipped,
+        cudss_skipped=cudss_skipped or (
+            "retry" if requested_gpu and not solver_method.startswith("cudss") else ""),
     )
     _record_stage(timings, "Solver diagnostics", _t0)
 
