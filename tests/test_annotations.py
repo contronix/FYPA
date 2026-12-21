@@ -1603,6 +1603,40 @@ def test_series_nested_pcb_placement_and_indexed_channels():
     assert ("FB1_CH2", 1, 2) in labels
 
 
+
+def test_not_fitted_repeated_placement_is_skipped():
+    # A variant lists the PCB placement (R55 on a repeated sheet → R55.2), not
+    # the schematic designator: that one placement must drop out, the rest stay.
+    proj = _minimal_proj(
+        nets=(RawNet("A"), RawNet("B"), RawNet("C"), RawNet("D")),
+        sch_components=(
+            RawSchComponent(
+                designator="R55", schdoc_name="Rail.SchDoc",
+                parameters={"PDN_ROLE": "SERIES", "PDN_R": "0.01",
+                            "PDN_P_PINS": "1", "PDN_N_PINS": "2"},
+                pin_designators=("1", "2"),
+            ),
+        ),
+        pcb_components=(
+            RawPcbComponent(
+                designator="R55.1", center=Pt2D(0, 0), rotation_deg=0.0,
+                layer_name="TOP", footprint="0402", source_designator="R55",
+            ),
+            RawPcbComponent(
+                designator="R55.2", center=Pt2D(5, 0), rotation_deg=0.0,
+                layer_name="TOP", footprint="0402", source_designator="R55",
+            ),
+        ),
+        pads=(
+            _pad(0, "1", 0), _pad(0, "2", 1, 1),
+            _pad(1, "1", 2, 2), _pad(1, "2", 3, 3),
+        ),
+    )
+    result = parse_annotations(proj, enabled_layers=[1],
+                               skip_designators={"R55.2"})
+    series = [d for d in result.directives if isinstance(d, ResistorSpec)]
+    assert [d.designator for d in series] == ["R55.1"]
+
 def test_bridge_pairs_indexed_series_nets():
     # A multi-channel SERIES part bridges a different net pair per channel;
     # iteration must yield every channel's pair, not stop at the first.
