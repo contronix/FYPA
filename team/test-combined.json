@@ -3,16 +3,12 @@
   "testBranch": "test/combined",
   "deleteTestBranchFirst": true,
   "extraFeatureBranches": [
-    "feature/3d-component-models",
     "feature/sink-v-tol",
-    "fix/altium-monkey-harness-frac",
     "fix/multipart-sheet-local-nets",
     "feature/sense-own-pin",
-    "feature/adaptive-round-speedup",
     "feature/solve-progress-nonblocking",
     "feature/paraview-layer-z",
     "fix/pcb-eco-pdn-params",
-    "fix/save-stale-solve-cache",
     "fix/variant-dnp-repeated-channels"
   ]
 }
