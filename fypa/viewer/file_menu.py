@@ -339,6 +339,14 @@ class _FileMenuMixin:
             lambda: self.view_3d_box.toggle())
         view_menu.addAction(self._act_view_3d)
 
+        # CanvasControls connects and updates this alongside its Bodies button.
+        self._act_bodies3d = QAction("3D bodies [hidden]", self)
+        self._act_bodies3d.setEnabled(False)
+        self._act_bodies3d.setStatusTip(
+            "Show or hide component models on both board faces. "
+            "Showing models switches the board to 3D.")
+        view_menu.addAction(self._act_bodies3d)
+
         self._act_relief = QAction(self)
         self._act_relief.setStatusTip(
             "3D mode: raise the copper by its heatmap value so voltage drop "

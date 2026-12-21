@@ -281,7 +281,8 @@ def test_realistic_board_keeps_board_features_and_shows_progress(monkeypatch):
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
-def test_side_opacity_keeps_model_visibility_and_defers_translucent_draws(monkeypatch):
+@pytest.fixture
+def model_viewer(monkeypatch):
     pytest.importorskip("PySide6")
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setenv("FYPA_COPPER_BACKGROUND", "0")
@@ -303,22 +304,50 @@ def test_side_opacity_keeps_model_visibility_and_defers_translucent_draws(monkey
     sol.problem.layers = [LeanLayer("Top|VCC", 10., box(0, 0, 50, 40), 1)]
     w = PdnViewer(sol, metadata={"directives": []})
     try:
-        w.view_3d_box.setChecked(True)
-        scene = w._canvas.scene
-        vertices = np.zeros((3, 8), np.float32)
-        models = {"U1": ("top", vertices, False), "U2": ("bottom", vertices, True)}
-        scene.data["models"] = models
-        w._models.populate(models)
-        w._model_opacity["top"].setValue(35)
-        lit = w._gl_viewer._lit
-        assert [d.key for d in lit.draws] == [("model", "U2")]
-        assert [d.rgba[3] for d in lit.translucent_models] == [.35]
-        w._model_opacity["top"].setValue(0)
-        assert not lit.translucent_models and w._models.visible("U1")
-        w._model_opacity["top"].setValue(100)
-        assert len(lit.draws) == 2 and not lit.translucent_models
+        yield w
     finally:
         w._shutdown_copper_layers()
         app.removeEventFilter(w)
         w.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def test_bodies_menu_enters_3d_and_tracks_the_canvas(model_viewer):
+    w = model_viewer
+    action = w._act_bodies3d
+    assert not action.isEnabled()
+    assert action.text() == "3D bodies [hidden]"
+    w.metadata["components"] = [{"designator": "U1"}]
+    w._canvas.scene.data["models"] = {}
+    w._canvas.sync()
+    assert action.isEnabled() and not w.view_3d_box.isChecked()
+    action.trigger()
+    assert w.view_3d_box.isChecked() and w._canvas.bodies
+    assert action.text() == "3D bodies [shown]"
+    w._canvas.buttons["bodies"].click()
+    assert action.text() == "3D bodies [hidden]"
+    action.trigger()
+    assert w._canvas.buttons["bodies"].isChecked()
+    action.trigger()
+    assert w.view_3d_box.isChecked() and not w._canvas.bodies
+    w.metadata.pop("components")
+    w._canvas.sync()
+    assert not action.isEnabled()
+
+
+def test_side_opacity_keeps_model_visibility_and_defers_translucent_draws(model_viewer):
+    w = model_viewer
+    w.view_3d_box.setChecked(True)
+    scene = w._canvas.scene
+    vertices = np.zeros((3, 8), np.float32)
+    models = {"U1": ("top", vertices, False), "U2": ("bottom", vertices, True)}
+    scene.data["models"] = models
+    w._models.populate(models)
+    w._model_opacity["top"].setValue(35)
+    lit = w._gl_viewer._lit
+    assert [d.key for d in lit.draws] == [("model", "U2")]
+    assert [d.rgba[3] for d in lit.translucent_models] == [.35]
+    w._model_opacity["top"].setValue(0)
+    assert not lit.translucent_models and w._models.visible("U1")
+    w._model_opacity["top"].setValue(100)
+    assert len(lit.draws) == 2 and not lit.translucent_models

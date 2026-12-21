@@ -233,8 +233,9 @@ In Copper mode press **R** for a manufactured view of the outer layers.
 Select the bottom layer to see its face in 2D. In 3D use the orientation cube
 to turn the board over, and switch between perspective and orthographic
 projection. Realistic uses the board thickness. Returning to Layers restores
-the spacing slider. The 3D models panel controls individual bodies or a whole
-side. Use **Top opacity** and **Bottom opacity** to see the heatmap through
+the spacing slider. **View → 3D bodies** switches the models on both sides
+on or off. Showing them from 2D switches to 3D. The 3D models panel controls
+individual bodies or a whole side. Use **Top opacity** and **Bottom opacity** to see the heatmap through
 the models on either face. At zero the models on that face disappear without
 changing the individual visibility choices. The **Model colours** box draws each STEP model in the colours its file
 gives it (faces the file leaves uncoloured stay grey); clear it for plain grey

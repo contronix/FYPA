@@ -35,6 +35,7 @@ class CanvasControls(QObject):
         self.tags = prefs.view_option("callouts", True)
         self.iso = prefs.view_option("contours", True)
         self.bodies = prefs.view_option("bodies", True)
+        win._act_bodies3d.triggered.connect(self.toggle_bodies)
         gl.set_projection("orthographic" if prefs.view_option("ortho") else "perspective")
         self.mode = self.button(gl)
         self.more = self.button(gl)
@@ -121,9 +122,15 @@ class CanvasControls(QObject):
         self.gl.update()
 
     def toggle_bodies(self):
-        self.bodies = not self.bodies
+        # From 2D the menu always means show, even if the last 3D view
+        # had bodies enabled. Keep the individual parts and opacities.
+        three = self.w.view_3d_box.isChecked()
+        self.bodies = not (three and self.bodies)
         prefs.save_view_option("bodies", self.bodies)
-        self.sync()
+        if three:
+            self.sync()
+        else:
+            self.w.view_3d_box.setChecked(True)  # toggled calls sync
 
     def toggle_projection(self):
         on = self.gl.projection() != "orthographic"
@@ -363,11 +370,15 @@ class CanvasControls(QObject):
                 (),
             )
         )
+        available = parts and not editing
+        w._act_bodies3d.setEnabled(available)
+        w._act_bodies3d.setText("3D bodies [shown]" if available and three and self.bodies
+                                else "3D bodies [hidden]")
         show(
             "bodies",
             "chip" if self.bodies else "chip_hidden",
             "Bodies",
-            three and parts and not editing,
+            three and available,
             self.bodies,
         )
         ortho = self.gl.projection() == "orthographic"
