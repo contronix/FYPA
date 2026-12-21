@@ -1953,7 +1953,13 @@ def _instance_pdn_params(
     The bracketed keys are dropped from the result, so calling this again on
     its own output is a no-op apart from re-applying the sheet overrides.
     """
-    merged = dict(comp.parameters)
+    # shortcut: a PDN key deleted in the schematic lives on until the next ECO.
+    merged = {
+        k: v for k, v in proj.pcb_components[pcb_index].parameters.items()
+        if _INDEXED_KEY_RE.match(k.strip())
+        and _ci_get(comp.parameters, k) is None
+    } if 0 <= pcb_index < len(proj.pcb_components) else {}
+    merged.update(comp.parameters)
     selected: dict[str, tuple[str, str]] = {}
     if _has_instance_keys(merged):
         selected = _instance_selector_overrides(merged, proj, pcb_index)
